@@ -1264,34 +1264,92 @@ console.log("\n[23] UI 精修与交互增强回归");
   ok("设置说明收进 14 枚 (i) 图标且无分号与末尾标点", alignCheck.tipCount === 14 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
 
   const firstTipBtn = p.locator('.set-card[data-section="service"] .info-tip');
+  await firstTipBtn.evaluate((btn) => {
+    window.__tipEvents = [];
+    const record = (event) => {
+      window.__tipEvents.push({ event, at: Math.round(performance.now()) });
+      if (window.__tipEvents.length > 40) window.__tipEvents.shift();
+    };
+    for (const type of ["mouseenter", "mouseleave", "focus", "blur", "click"]) {
+      btn.addEventListener(type, () => record(type));
+    }
+    new MutationObserver(() => record(document.getElementById("ui-tooltip").hidden ? "hidden" : "shown"))
+      .observe(document.getElementById("ui-tooltip"), { attributes: true, attributeFilter: ["hidden"] });
+  });
+  // 每次同时读取显示、定位和辅助属性，失败时保留鼠标/焦点事件顺序。
+  const readTipState = () => p.evaluate(() => {
+    const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
+    const tip = document.getElementById("ui-tooltip");
+    const rect = tip.getBoundingClientRect();
+    return {
+      visible: !tip.hidden && getComputedStyle(tip).display !== "none",
+      text: tip.textContent,
+      describedBy: btn.getAttribute("aria-describedby"),
+      expanded: btn.getAttribute("aria-expanded"),
+      x: rect.x, y: rect.y, width: rect.width, right: rect.right, bottom: rect.bottom,
+      viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+      focused: document.activeElement === btn,
+      buttonTop: btn.getBoundingClientRect().top,
+      mainTop: document.querySelector(".main").getBoundingClientRect().top,
+      scrollTop: document.querySelector(".main").scrollTop,
+      events: window.__tipEvents,
+    };
+  });
+  const tipIsOpen = (state) => state.visible && state.describedBy === "ui-tooltip" && state.expanded === "true";
+  const tipIsClosed = (state) => !state.visible && state.describedBy === null && state.expanded === "false";
   await firstTipBtn.click();
-  // 显示、动画定位与辅助属性须在同一帧一起满足，避免多次跨进程读取拼出过期状态。
   let tipState;
   const tipReady = await until(async () => {
-    tipState = await p.evaluate(() => {
-      const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
-      const tip = document.getElementById("ui-tooltip");
-      const rect = tip.getBoundingClientRect();
-      return {
-        visible: !tip.hidden && getComputedStyle(tip).display !== "none",
-        text: tip.textContent,
-        describedBy: btn.getAttribute("aria-describedby"),
-        expanded: btn.getAttribute("aria-expanded"),
-        x: rect.x, y: rect.y, width: rect.width, right: rect.right, bottom: rect.bottom,
-        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
-      };
-    });
+    tipState = await readTipState();
     return tipState.visible && tipState.width > 40 && tipState.x >= 0 && tipState.y >= 0 &&
       tipState.right <= tipState.viewportWidth && tipState.bottom <= tipState.viewportHeight &&
       tipState.text.includes("MinerU") && tipState.describedBy === "ui-tooltip" && tipState.expanded === "true";
   });
   ok("点击 (i) 弹出说明浮层且不越界并设置 aria-describedby", !!tipReady, JSON.stringify(tipState));
   await p.mouse.move(0, 0);
-  ok("点击钉住的说明浮层在鼠标移出后保持打开",
-    await p.locator("#ui-tooltip").isVisible() && (await firstTipBtn.getAttribute("aria-describedby")) === "ui-tooltip");
+  tipState = await readTipState();
+  ok("点击钉住的说明浮层在鼠标移出后保持打开", tipIsOpen(tipState), JSON.stringify(tipState));
+
+  // 明确跨过 90ms 悬停延迟，重现旧实现把已固定状态改回普通悬停的缺陷。
+  await firstTipBtn.hover();
+  await p.evaluate(() => new Promise(resolve => setTimeout(resolve, 150)));
+  await p.mouse.move(0, 0);
+  tipState = await readTipState();
+  ok("已固定的说明浮层重新悬停再移出后仍保持打开", tipIsOpen(tipState), JSON.stringify(tipState));
+  await firstTipBtn.click();
+  tipState = await readTipState();
+  ok("再次点击同一图标关闭固定的说明浮层", tipIsClosed(tipState), JSON.stringify(tipState));
+
+  await firstTipBtn.click();
   await p.keyboard.press("Escape");
   await until(() => p.locator("#ui-tooltip").isHidden());
-  ok("Esc 关闭说明浮层并移除 aria-describedby", (await p.locator("#ui-tooltip").isHidden()) && (await firstTipBtn.getAttribute("aria-describedby")) === null);
+  tipState = await readTipState();
+  ok("Esc 关闭说明浮层并移除 aria-describedby", tipIsClosed(tipState), JSON.stringify(tipState));
+
+  await p.mouse.move(0, 0);
+  await firstTipBtn.hover();
+  const hoverOpened = await until(() => p.locator("#ui-tooltip").isVisible());
+  await p.mouse.move(0, 0);
+  tipState = await readTipState();
+  ok("普通悬停的说明浮层在鼠标移出后关闭", !!hoverOpened && tipIsClosed(tipState), JSON.stringify(tipState));
+
+  await firstTipBtn.click();
+  await p.locator("#cfg-mineru-token").click();
+  tipState = await readTipState();
+  ok("点击其他位置关闭固定的说明浮层", tipIsClosed(tipState), JSON.stringify(tipState));
+
+  await firstTipBtn.focus();
+  tipState = await readTipState();
+  ok("键盘聚焦图标显示说明浮层", tipIsOpen(tipState), JSON.stringify(tipState));
+  await p.keyboard.press("Enter");
+  await firstTipBtn.hover();
+  await p.evaluate(() => new Promise(resolve => setTimeout(resolve, 150)));
+  await p.mouse.move(0, 0);
+  tipState = await readTipState();
+  ok("键盘 Enter 固定后重新悬停不会取消固定", tipIsOpen(tipState), JSON.stringify(tipState));
+  await p.keyboard.press("Tab");
+  tipState = await readTipState();
+  ok("键盘 Tab 离开图标关闭说明浮层", tipIsClosed(tipState), JSON.stringify(tipState));
 
   // 点击钉住后滚动使图标进入顶部标题栏遮挡区（高于 .main 可视顶边），应立即收起浮层
   await firstTipBtn.click();

@@ -1587,7 +1587,8 @@ function bindInfoTips() {
       activeBtn.removeAttribute("aria-describedby");
     }
     activeBtn = btn;
-    pinnedBtn = pin ? btn : null;
+    // 同一图标的悬停或聚焦不能撤销点击固定；只有关闭或切换图标才清除。
+    pinnedBtn = pin || pinnedBtn === btn ? btn : null;
     btn.classList.add("open");
     btn.setAttribute("aria-expanded", "true");
     btn.setAttribute("aria-describedby", "ui-tooltip");
@@ -1613,7 +1614,7 @@ function bindInfoTips() {
     btn.innerHTML = INFO_ICON_SVG;
     btn.setAttribute("aria-expanded", "false");
     btn.addEventListener("mouseenter", () => {
-      if (pinnedBtn && pinnedBtn !== btn) return;
+      if (pinnedBtn) return;
       clearTimeout(hoverTimer);
       hoverTimer = setTimeout(() => showTip(btn, false), 90);
     });
