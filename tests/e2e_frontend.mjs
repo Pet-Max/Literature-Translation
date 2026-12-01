@@ -1265,9 +1265,30 @@ console.log("\n[23] UI 精修与交互增强回归");
 
   const firstTipBtn = p.locator('.set-card[data-section="service"] .info-tip');
   await firstTipBtn.click();
-  await until(() => p.locator("#ui-tooltip").isVisible());
-  const tipBox = await p.locator("#ui-tooltip").boundingBox();
-  ok("点击 (i) 弹出说明浮层且不越界并设置 aria-describedby", !!(tipBox && tipBox.width > 40 && tipBox.x >= 0 && tipBox.y >= 0 && (await p.locator("#ui-tooltip").textContent()).includes("MinerU") && (await firstTipBtn.getAttribute("aria-describedby")) === "ui-tooltip"));
+  // 显示、动画定位与辅助属性须在同一帧一起满足，避免多次跨进程读取拼出过期状态。
+  let tipState;
+  const tipReady = await until(async () => {
+    tipState = await p.evaluate(() => {
+      const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
+      const tip = document.getElementById("ui-tooltip");
+      const rect = tip.getBoundingClientRect();
+      return {
+        visible: !tip.hidden && getComputedStyle(tip).display !== "none",
+        text: tip.textContent,
+        describedBy: btn.getAttribute("aria-describedby"),
+        expanded: btn.getAttribute("aria-expanded"),
+        x: rect.x, y: rect.y, width: rect.width, right: rect.right, bottom: rect.bottom,
+        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+      };
+    });
+    return tipState.visible && tipState.width > 40 && tipState.x >= 0 && tipState.y >= 0 &&
+      tipState.right <= tipState.viewportWidth && tipState.bottom <= tipState.viewportHeight &&
+      tipState.text.includes("MinerU") && tipState.describedBy === "ui-tooltip" && tipState.expanded === "true";
+  });
+  ok("点击 (i) 弹出说明浮层且不越界并设置 aria-describedby", !!tipReady, JSON.stringify(tipState));
+  await p.mouse.move(0, 0);
+  ok("点击钉住的说明浮层在鼠标移出后保持打开",
+    await p.locator("#ui-tooltip").isVisible() && (await firstTipBtn.getAttribute("aria-describedby")) === "ui-tooltip");
   await p.keyboard.press("Escape");
   await until(() => p.locator("#ui-tooltip").isHidden());
   ok("Esc 关闭说明浮层并移除 aria-describedby", (await p.locator("#ui-tooltip").isHidden()) && (await firstTipBtn.getAttribute("aria-describedby")) === null);
