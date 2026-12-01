@@ -1644,8 +1644,10 @@ function bindInfoTips() {
   mainEl?.addEventListener("scroll", () => {
     if (!activeBtn || tipEl.hidden) return;
     const r = activeBtn.getBoundingClientRect();
+    // 滚动取整与小数布局可相差半像素，上沿留 1px 余量，避免误清除点击固定。
+    const topTolerance = 1;
     // 图标滚入标题栏遮挡区（高于 .main 可视顶边）或超出视口底部时立即收起，防浮层悬停在标题栏上
-    if (r.top < visibleTop() || r.top > window.innerHeight) {
+    if (r.top < visibleTop() - topTolerance || r.top > window.innerHeight) {
       hideTip(true);
       return;
     }

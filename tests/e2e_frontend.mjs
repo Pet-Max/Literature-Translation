@@ -1273,6 +1273,7 @@ console.log("\n[23] UI 精修与交互增强回归");
     for (const type of ["mouseenter", "mouseleave", "focus", "blur", "click"]) {
       btn.addEventListener(type, () => record(type));
     }
+    document.querySelector(".main").addEventListener("scroll", () => record("scroll"));
     new MutationObserver(() => record(document.getElementById("ui-tooltip").hidden ? "hidden" : "shown"))
       .observe(document.getElementById("ui-tooltip"), { attributes: true, attributeFilter: ["hidden"] });
   });
@@ -1350,6 +1351,44 @@ console.log("\n[23] UI 精修与交互增强回归");
   await p.keyboard.press("Tab");
   tipState = await readTipState();
   ok("键盘 Tab 离开图标关闭说明浮层", tipIsClosed(tipState), JSON.stringify(tipState));
+
+  // 用真实坐标和滚动重现 CI 的半像素边界；不依赖本机字体恰好产生小数坐标。
+  const savedTipTransform = await firstTipBtn.evaluate(btn => btn.style.transform);
+  for (const clippedPixels of [0.5, 1.5]) {
+    await firstTipBtn.focus();
+    await p.keyboard.press("Escape");
+    const clickPoint = await p.evaluate(async () => {
+      const main = document.querySelector(".main");
+      const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
+      main.scrollTop += Math.round(btn.getBoundingClientRect().top - main.getBoundingClientRect().top);
+      const delta = btn.getBoundingClientRect().top - main.getBoundingClientRect().top;
+      btn.style.transform = `translateY(${0.5 - delta}px)`;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const rect = btn.getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    });
+    // 直接点击已聚焦图标的坐标，避免 locator 自动滚动改变待测边界。
+    await p.mouse.click(clickPoint.x, clickPoint.y);
+    const scrolled = await p.evaluate(clipped => new Promise(resolve => {
+      const main = document.querySelector(".main");
+      const before = main.scrollTop;
+      const onScroll = () => resolve(true);
+      main.addEventListener("scroll", onScroll, { once: true });
+      main.scrollTop += clipped + 0.5;
+      if (main.scrollTop === before) {
+        main.removeEventListener("scroll", onScroll);
+        resolve(false);
+      }
+    }), clippedPixels);
+    await p.mouse.move(0, 0);
+    tipState = await readTipState();
+    const atBoundary = Math.abs(tipState.buttonTop - tipState.mainTop + clippedPixels) < 0.01;
+    ok(clippedPixels === 0.5 ? "图标高出容器 0.5px 时滚动不取消点击固定" : "图标高出容器 1.5px 时滚动仍关闭说明浮层",
+      scrolled && atBoundary && (clippedPixels === 0.5 ? tipIsOpen(tipState) : tipIsClosed(tipState)), JSON.stringify(tipState));
+    await p.keyboard.press("Escape");
+    await firstTipBtn.evaluate((btn, transform) => { btn.style.transform = transform; }, savedTipTransform);
+  }
+  await p.evaluate(() => { document.querySelector(".main").scrollTop = 0; });
 
   // 点击钉住后滚动使图标进入顶部标题栏遮挡区（高于 .main 可视顶边），应立即收起浮层
   await firstTipBtn.click();
