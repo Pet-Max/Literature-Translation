@@ -23,7 +23,7 @@ runs:
 
     - name: go test -race (unit + fuzz seeds + pipeline E2E)
       shell: pwsh
-      run: go test -race ./...
+      run: go test -race -count=1 -timeout=10m ./...
       env:
         CGO_ENABLED: "1"
 

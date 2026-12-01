@@ -1,11 +1,12 @@
 package app
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,25 @@ func newTestApp() *App {
 	a.cfg.Store(config.Default())
 	a.queue = NewTaskQueue(func(*Task) error { return nil })
 	return a
+}
+
+func waitForPDFInspection(t *testing.T, a *App, ready func([]Task) bool) []Task {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		list := a.QueueList()
+		if ready(list) {
+			return list
+		}
+		select {
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for async PDF inspection: tasks=%+v logs=%+v", a.QueueList(), a.GetLogTail())
+		case <-tick.C:
+		}
+	}
 }
 
 // TestQueueAddRouting 验证三档模式 × 文件语言的路由表。
@@ -95,25 +115,69 @@ func TestQueueAddRouting(t *testing.T) {
 	})
 	t.Run("pdf_async_lang_inspection", func(t *testing.T) {
 		a := newApp()
-		enPDF := filepath.Join("..", "samples", "example-document-en.pdf")
-		scanPDF := filepath.Join(dir, "scan.pdf")
-		writeBlankPDF(t, scanPDF)
-		ts, err := a.QueueAddPDF([]string{enPDF, scanPDF}, "auto")
-		if err != nil || len(ts) != 2 {
-			t.Fatalf("QueueAddPDF failed: %v", err)
-		}
-		deadline := time.Now().Add(45 * time.Second)
-		for time.Now().Before(deadline) {
-			list := a.QueueList()
-			if len(list) == 2 && list[0].SourceLang != "" && list[1].SourceLang != "" {
-				if list[0].SourceLang != "en" || list[1].SourceLang != "scan" {
-					t.Fatalf("unexpected source_lang: en=%q scan=%q", list[0].SourceLang, list[1].SourceLang)
-				}
-				return
+		enPDF := writeTemp(t, dir, "en.pdf", "PDF fixture")
+		scanPDF := writeTemp(t, dir, "scan.pdf", "PDF fixture")
+		started := make(chan string, 2)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		t.Cleanup(unblock)
+		a.pdfInspector = func(path string) (int, string, error) {
+			started <- path
+			switch path {
+			case enPDF:
+				<-release
+				return 201, "Quantum mechanics in nanoscience and engineering.", nil
+			case scanPDF:
+				return 1, "", nil
+			default:
+				return 0, "", fmt.Errorf("unexpected PDF: %s", path)
 			}
-			time.Sleep(50 * time.Millisecond)
 		}
-		t.Fatalf("timed out waiting for async PDF language inspection: %+v", a.QueueList())
+		type addResult struct {
+			tasks []Task
+			err   error
+		}
+		added := make(chan addResult, 1)
+		go func() {
+			ts, err := a.QueueAddPDF([]string{enPDF, scanPDF}, "auto")
+			added <- addResult{ts, err}
+		}()
+		select {
+		case result := <-added:
+			if result.err != nil || len(result.tasks) != 2 {
+				t.Fatalf("QueueAddPDF failed: tasks=%+v err=%v", result.tasks, result.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("QueueAddPDF blocked on PDF inspection: logs=%+v", a.GetLogTail())
+		}
+		select {
+		case path := <-started:
+			if path != enPDF {
+				t.Fatalf("first inspected PDF = %q, want %q", path, enPDF)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("PDF inspection did not start: logs=%+v", a.GetLogTail())
+		}
+		if list := a.QueueList(); list[0].SourceLang != "" || list[1].SourceLang != "" {
+			t.Fatalf("blocked inspection should not update languages: %+v", list)
+		}
+		select {
+		case path := <-started:
+			t.Fatalf("PDF inspection should be serial, but %q started before the first completed", path)
+		default:
+		}
+		unblock()
+		list := waitForPDFInspection(t, a, func(list []Task) bool {
+			return len(list) == 2 && list[0].SourceLang != "" && list[1].SourceLang != ""
+		})
+		if list[0].SourceLang != "en" || list[0].Pages != 201 || list[0].Parts != 2 ||
+			list[1].SourceLang != "scan" || list[1].Pages != 1 || list[1].Parts != 1 {
+			t.Fatalf("unexpected inspection results: %+v", list)
+		}
+		if path := <-started; path != scanPDF {
+			t.Fatalf("second inspected PDF = %q, want %q", path, scanPDF)
+		}
 	})
 	t.Run("detect_text_lang", func(t *testing.T) {
 		cases := []struct {
@@ -135,28 +199,45 @@ func TestQueueAddRouting(t *testing.T) {
 	})
 }
 
-// writeBlankPDF 生成无文本层的单页 PDF，模拟扫描件。
-func writeBlankPDF(t *testing.T, path string) {
-	t.Helper()
-	var buf bytes.Buffer
-	var offsets []int
-	obj := func(body string) {
-		offsets = append(offsets, buf.Len())
-		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", len(offsets), body)
-	}
-	buf.WriteString("%PDF-1.4\n")
-	obj("<< /Type /Catalog /Pages 2 0 R >>")
-	obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
-	obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>")
-	obj("<< /Length 0 >>\nstream\n\nendstream")
-	xrefStart := buf.Len()
-	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
-	for _, off := range offsets {
-		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
-	}
-	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xrefStart)
-	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
+func TestQueueAddPDFInspectionFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantLog string
+	}{
+		{"error", errors.New("PDFium initialization failed"), "PDFium initialization failed"},
+		{"zero_pages", nil, "文档页数无效：0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			badPDF := writeTemp(t, dir, "bad.pdf", "PDF fixture")
+			goodPDF := writeTemp(t, dir, "good.pdf", "PDF fixture")
+			a := newTestApp()
+			a.pdfInspector = func(path string) (int, string, error) {
+				if path == badPDF {
+					return 0, "", tc.err
+				}
+				return 1, "Quantum mechanics in nanoscience.", nil
+			}
+			if ts, err := a.QueueAddPDF([]string{badPDF, goodPDF}, "auto"); err != nil || len(ts) != 2 {
+				t.Fatalf("precheck failure should not block queueing: tasks=%+v err=%v", ts, err)
+			}
+			list := waitForPDFInspection(t, a, func(list []Task) bool {
+				return len(list) == 2 && list[1].SourceLang != ""
+			})
+			if list[0].Status != StatusPending || list[0].SourceLang != "" || list[0].Pages != 0 || list[0].Err != "" {
+				t.Fatalf("failed precheck should leave the task pending: %+v", list[0])
+			}
+			if list[1].SourceLang != "en" || list[1].Pages != 1 {
+				t.Fatalf("failed precheck prevented the next PDF from being inspected: %+v", list[1])
+			}
+			logs := a.GetLogTail()
+			if len(logs) != 1 || logs[0].Level != "warn" ||
+				!strings.Contains(logs[0].Msg, "bad.pdf") || !strings.Contains(logs[0].Msg, "耗时") ||
+				!strings.Contains(logs[0].Msg, tc.wantLog) {
+				t.Fatalf("missing precheck diagnostic: %+v", logs)
+			}
+		})
 	}
 }
 

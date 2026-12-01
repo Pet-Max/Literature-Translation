@@ -49,6 +49,8 @@ type App struct {
 	qPending     []Task
 	qFlushTimer  *time.Timer
 	pdfInspectMu sync.Mutex // 串行化入队 PDF 预检，避免多文件并行触发冷启动 WASM 编译
+	// 测试可在启动预检前注入；nil 时使用真实 PDFium 检查，运行中不修改。
+	pdfInspector func(string) (int, string, error)
 }
 
 // LogLine 日志页的一条记录。
@@ -648,9 +650,19 @@ func (a *App) InspectMDFiles(paths []string) []MDFileInfo {
 func (a *App) inspectAndUpdatePDFTask(id, p string, logExtra bool) {
 	a.pdfInspectMu.Lock()
 	defer a.pdfInspectMu.Unlock()
-	pages, sampleText, perr := pdftext.InspectPDF(p)
+	inspect := a.pdfInspector
+	if inspect == nil {
+		inspect = pdftext.InspectPDF
+	}
+	started := time.Now()
+	pages, sampleText, perr := inspect(p)
 	if perr != nil || pages <= 0 {
-		// 预检失败或空页不阻断入队也不额外报错，留待实际解析阶段兜底处理
+		// 预检失败不阻断入队，记录原因后留待实际解析阶段兜底处理。
+		if perr == nil {
+			perr = fmt.Errorf("文档页数无效：%d", pages)
+		}
+		a.logEmit("warn", fmt.Sprintf("%s：PDF 预检失败（耗时 %s，不影响入队）：%v",
+			filepath.Base(p), time.Since(started).Round(time.Millisecond), perr))
 		return
 	}
 	var size int64
