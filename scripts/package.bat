@@ -2,7 +2,7 @@
 REM package.bat - produces two local artifacts from one payload:
 REM   portable  build\bin\Literature-Translation-<ver>-windows-amd64-portable.zip
 REM   installer build\bin\Literature-Translation-Setup-<ver>-windows-amd64.exe (needs Inno Setup 6)
-REM payload: main exe + LICENSE (v1.2.0: translation engine is embedded Go, no runtime/engine)
+REM payload: main exe + LICENSE (translation engine is built in)
 setlocal
 cd /d "%~dp0.."
 chcp 65001 >nul
@@ -13,21 +13,21 @@ set VER=%VER:"=%
 set VERNUM=%VER:v=%
 echo packaging %VER%
 
-echo [1/4] building main exe ...
+echo [1/5] building main exe ...
 call scripts\build.bat
 if errorlevel 1 exit /b 1
 
-echo [2/4] staging payload ...
+echo [2/5] staging payload ...
 set STAGE=build\package\Literature-Translation
 if exist "build\package" rmdir /s /q "build\package"
 mkdir "%STAGE%"
 copy /y "build\bin\Literature-Translation.exe" "%STAGE%\" >nul
 copy /y LICENSE "%STAGE%\" >nul
 
-echo [3/4] portable zip ...
+echo [3/5] portable zip ...
 powershell -NoProfile -Command "Compress-Archive -Force -Path 'build\package\Literature-Translation' -DestinationPath 'build\bin\Literature-Translation-%VER%-windows-amd64-portable.zip'"
 
-echo [4/4] installer (Inno Setup) ...
+echo [4/5] installer (Inno Setup) ...
 set ISCC="%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist %ISCC% set ISCC="%ProgramFiles%\Inno Setup 6\ISCC.exe"
 if not exist %ISCC% set ISCC="%LocalAppData%\Programs\Inno Setup 6\ISCC.exe"

@@ -16,7 +16,7 @@ import (
 	htmltoken "golang.org/x/net/html"
 )
 
-// Resolve existing parents too, so junctions cannot hide a nested destination.
+// 对已存在的父级目录同样解析真实路径，避免目录联接点（junction）隐藏嵌套目标位置。
 func resolvedPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {

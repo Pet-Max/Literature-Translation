@@ -390,7 +390,7 @@ func TestE2ECheckpointResume(t *testing.T) {
 		t.Errorf("失败段应保留英文原文（ZZFAILZZ）")
 	}
 
-	// Simulate an existing Schema 1 archive. Its valid segment cache remains usable.
+	// 模拟已存在的 Schema 1 归档。其中的有效分段缓存仍可继续复用。
 	metaPath := filepath.Join(plan.ProcessDir, "run.json")
 	metaBytes, err := os.ReadFile(metaPath)
 	if err != nil {

@@ -10,7 +10,16 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PREVIEW_DIR = path.join(ROOT, "gui_preview"); // 只放 gui_shim.js
 const DIST_DIR = path.resolve(ROOT, "..", "frontend", "dist");
 const RENDER_ASSETS = path.resolve(ROOT, "..", "internal", "render", "assets");
+const VERSION_FILE = path.resolve(ROOT, "..", "internal", "version", "version.go");
 export const PREVIEW_PORT = 8890;
+
+// 从 internal/version/version.go 动态读取运行时版本号，避免测试与 mock 硬编码版本号
+export function readAppVersion() {
+  const src = fs.readFileSync(VERSION_FILE, "utf8");
+  const m = src.match(/const\s+Version\s*=\s*"([^"]+)"/);
+  if (!m) throw new Error(`无法从 ${VERSION_FILE} 读取版本号`);
+  return m[1];
+}
 
 const MIME = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -43,7 +52,13 @@ export function startOverlayServer(port = PREVIEW_PORT) {
           res.end(html);
         });
       }
-      if (p === "/gui_shim.js") return send(res, path.join(PREVIEW_DIR, "gui_shim.js"));
+      if (p === "/gui_shim.js") {
+        return fs.readFile(path.join(PREVIEW_DIR, "gui_shim.js"), "utf8", (err, code) => {
+          if (err) { res.writeHead(404); return res.end("not found"); }
+          res.writeHead(200, { "Content-Type": MIME[".js"] });
+          res.end(`window.__APP_VERSION__ = ${JSON.stringify(readAppVersion())};\n${code}`);
+        });
+      }
       if (p.startsWith("/assets/")) {
         const file = path.join(RENDER_ASSETS, p.slice("/assets".length));
         if (!guard(RENDER_ASSETS, file)) { res.writeHead(403); return res.end(); }

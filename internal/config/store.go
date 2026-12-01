@@ -15,8 +15,8 @@ import (
 
 var storeMu sync.Mutex
 
-// WithSnapshot holds the same process and OS lock as writers. Resource snapshots
-// can therefore copy a selected font before another process unregisters it.
+// WithSnapshot 持有与写入方相同的进程内锁与系统文件锁，
+// 确保拷贝所选字体资源快照期间不会被其他进程注销删除。
 func WithSnapshot(use func(*Config) error) error {
 	return locked(func(_ string) error {
 		c, err := Load()
@@ -54,8 +54,8 @@ func Update(edit func(*Config) error) (*Config, error) {
 	return UpdateWithRollback(edit, nil)
 }
 
-// UpdateWithRollback re-reads disk under the cross-process lock; rollback runs
-// before releasing that lock so another import cannot reuse its file name.
+// UpdateWithRollback 在跨进程锁内重读磁盘配置；若编辑或落盘失败则先执行
+// rollback 再释放锁，避免并发导入复用同一字体文件名。
 func UpdateWithRollback(edit func(*Config) error, rollback func()) (result *Config, err error) {
 	err = locked(func(p string) (err error) {
 		defer func() {
@@ -180,8 +180,8 @@ func LoadingState() LoadState {
 	return s
 }
 
-// Recover never discards the damaged original. Destructive rebuilding is an
-// explicit UI choice, and the exclusive backup must succeed before replacement.
+// Recover 永不直接丢弃损坏的原配置。破坏性重建只能由 UI 显式触发，
+// 且必须先完成独占备份后才允许覆盖原文件。
 func Recover(action string) (*Config, error) {
 	err := locked(func(p string) error {
 		if action == "reload" {

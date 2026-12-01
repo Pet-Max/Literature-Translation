@@ -58,6 +58,10 @@ export function IronRules() {
   return window['go']['app']['App']['IronRules']();
 }
 
+export function InspectMDFiles(arg1) {
+  return window['go']['app']['App']['InspectMDFiles'](arg1);
+}
+
 export function OpenPath(arg1) {
   return window['go']['app']['App']['OpenPath'](arg1);
 }

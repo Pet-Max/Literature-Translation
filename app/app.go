@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"literature-translation/internal/config"
 	"literature-translation/internal/fonts"
@@ -44,9 +45,10 @@ type App struct {
 	logBuffer     []LogLine // 环形保留最近 500 条
 	logMu         sync.Mutex
 	// 任务队列落盘：状态节点回调注入队列，2 秒去抖写盘，退出强制刷盘
-	qPersistMu  sync.Mutex
-	qPending    []Task
-	qFlushTimer *time.Timer
+	qPersistMu   sync.Mutex
+	qPending     []Task
+	qFlushTimer  *time.Timer
+	pdfInspectMu sync.Mutex // 串行化入队 PDF 预检，避免多文件并行触发冷启动 WASM 编译
 }
 
 // LogLine 日志页的一条记录。
@@ -232,7 +234,8 @@ func (a *App) flushQueueNow() {
 }
 
 // restoreQueue 启动时从 queue.json 恢复任务列表（重置语义在
-// TaskQueue.loadTasks：非终态重置为等待，终态原样保留）。
+// TaskQueue.loadTasks：非终态重置为等待，终态原样保留），
+// 恢复后为缺少语言标签的旧任务补检。
 func (a *App) restoreQueue() {
 	path := queuePath()
 	if path == "" {
@@ -251,6 +254,32 @@ func (a *App) restoreQueue() {
 		a.pushLog("info", "已恢复上次任务列表")
 	}
 	a.queue.loadTasks(tasks)
+	a.backfillRestoredTasks(tasks)
+}
+
+// backfillRestoredTasks 为旧版 queue.json 恢复的任务补全缺失的 SourceLang 标签（一次性迁移）。
+// 只补检状态为「等待」的任务，跳过已完成/失败的历史任务以减少启动 IO；MD 补检结束后落盘一次。
+func (a *App) backfillRestoredTasks(tasks []Task) {
+	var jobs []Task
+	mdUpdated := false
+	for _, t := range tasks {
+		if t.Status != StatusPending || t.SourceLang != "" || t.SourcePath == "" {
+			continue
+		}
+		if t.Kind != "pdf" {
+			if lang, _ := detectMDLang(t.SourcePath); lang != "" {
+				if _, ok := a.queue.MutateByID(t.ID, func(x *Task) { x.SourceLang = lang }); ok {
+					mdUpdated = true
+				}
+			}
+			continue
+		}
+		jobs = append(jobs, t)
+	}
+	if mdUpdated {
+		a.queue.persist()
+	}
+	a.inspectPDFTasksAsync(jobs, false, "恢复任务语言预检异常（不影响任务）")
 }
 
 // BeforeClose 在正常退出前通知前端提交尚未落盘的设置更改。
@@ -526,6 +555,151 @@ func translateParseState(state string) string {
 	return state
 }
 
+// MDFileInfo 描述 MD 入队前的语言预检结果（供前端在「翻译」模式弹出二次确认）。
+type MDFileInfo struct {
+	Path      string  `json:"path"`
+	Name      string  `json:"name"`
+	IsChinese bool    `json:"is_chinese"`
+	CJKRatio  float64 `json:"cjk_ratio"`
+}
+
+// mdSampleLimit 读取 MD 样本的字节上限，与 pipeline.FileIsChinese 的 64KB 采样口径一致。
+const mdSampleLimit = 64 * 1024
+
+// detectTextLang 识别文本样本的主语言（zh / ja / ko / en，无有效字母时返回空串）。
+// 中文判定与 pipeline.IsChineseText 使用同一阈值，以保证与 RunPDF、QueueAddMD 结论一致；
+// 非中文再按字符占比区分：假名 ≥5 且占比 >15% 判为日文，谚文 ≥5 且占比 >30% 判为韩文。
+func detectTextLang(text string) string {
+	if pipeline.IsChineseText(text) {
+		return "zh"
+	}
+	han, kana, hangul, otherLetters := 0, 0, 0, 0
+	for _, r := range text {
+		switch {
+		case unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
+			kana++
+		case unicode.Is(unicode.Hangul, r):
+			hangul++
+		case unicode.Is(unicode.Han, r):
+			han++
+		case unicode.IsLetter(r):
+			otherLetters++
+		}
+	}
+	total := han + kana + hangul + otherLetters
+	if total == 0 {
+		return ""
+	}
+	if kana >= 5 && float64(kana)/float64(han+kana+otherLetters) > 0.15 {
+		return "ja"
+	}
+	if hangul >= 5 && float64(hangul)/float64(total) > 0.30 {
+		return "ko"
+	}
+	return "en"
+}
+
+// readMDSample 读取 MD 文件头部最多 mdSampleLimit 字节的样本文本。
+func readMDSample(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, mdSampleLimit))
+	if err != nil {
+		return "", false
+	}
+	return string(data), true
+}
+
+// detectMDLang 读取 MD 头部样本并返回主语言标签及是否为中文。
+func detectMDLang(path string) (lang string, isZh bool) {
+	text, ok := readMDSample(path)
+	if !ok {
+		return "", false
+	}
+	lang = detectTextLang(text)
+	return lang, lang == "zh"
+}
+
+// InspectMDFiles 预检一组 MD 文件的语言倾向（返回顺序与输入一致）。
+func (a *App) InspectMDFiles(paths []string) []MDFileInfo {
+	out := make([]MDFileInfo, 0, len(paths))
+	for _, p := range paths {
+		var isZh bool
+		var ratio float64
+		if text, ok := readMDSample(p); ok {
+			isZh = pipeline.IsChineseText(text)
+			ratio = pipeline.CJKRatio(text)
+		}
+		out = append(out, MDFileInfo{
+			Path:      p,
+			Name:      filepath.Base(p),
+			IsChinese: isZh,
+			CJKRatio:  ratio,
+		})
+	}
+	return out
+}
+
+// inspectAndUpdatePDFTask 在 pdfInspectMu 锁内串行抽取 PDF 页数与前部/中部抽样文本，
+// 估算分片数并识别语言标签（无文本层时记为 "scan"），随后回写任务状态、推送前端并落盘。
+func (a *App) inspectAndUpdatePDFTask(id, p string, logExtra bool) {
+	a.pdfInspectMu.Lock()
+	defer a.pdfInspectMu.Unlock()
+	pages, sampleText, perr := pdftext.InspectPDF(p)
+	if perr != nil || pages <= 0 {
+		// 预检失败或空页不阻断入队也不额外报错，留待实际解析阶段兜底处理
+		return
+	}
+	var size int64
+	if st, serr := os.Stat(p); serr == nil {
+		size = st.Size()
+	}
+	parts := pipeline.EstimateParts(pages, size)
+	lang := detectTextLang(sampleText)
+	if lang == "" {
+		lang = "scan"
+	}
+	if tk, ok := a.queue.MutateByID(id, func(x *Task) {
+		x.Pages = pages
+		x.Parts = parts
+		x.SourceLang = lang
+	}); ok {
+		a.emitTask(tk)
+		a.queue.persist()
+	}
+	if logExtra && parts > 1 {
+		a.pushLog("info", fmt.Sprintf("%s：%d 页，超出单次解析上限，解析时将自动分为 %d 片接续",
+			filepath.Base(p), pages, parts))
+	}
+	if logExtra && lang == "zh" {
+		a.pushLog("info", fmt.Sprintf("%s：检测到中文 PDF 文本层，无需翻译", filepath.Base(p)))
+	}
+}
+
+// inspectPDFTasksAsync 在后台单 goroutine 中串行预检多个 PDF（页数、分片计划与语言标签），
+// 复用预热后的 WASM 实例以避免多文件并发触发重复编译，并通过 recover 兜底内部 panic。
+func (a *App) inspectPDFTasksAsync(tasks []Task, logExtra bool, recoverPrefix string) {
+	if len(tasks) == 0 {
+		return
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				a.pushLog("warn", fmt.Sprintf("%s：%v", recoverPrefix, r))
+			}
+		}()
+		for _, t := range tasks {
+			if a.queueCtx != nil && a.queueCtx.Err() != nil {
+				return
+			}
+			a.inspectAndUpdatePDFTask(t.ID, t.SourcePath, logExtra)
+		}
+	}()
+}
+
 // QueueAddPDF 入队 PDF 全流程任务（可一次传多个）。
 // 仅自动档收 PDF：翻译档跳过解析、导出档只出 PDF，均拒绝。
 func (a *App) QueueAddPDF(paths []string, mode string) ([]Task, error) {
@@ -537,69 +711,52 @@ func (a *App) QueueAddPDF(paths []string, mode string) ([]Task, error) {
 	}
 	mode = "auto"
 	out := []Task{}
+	var inspectJobs []Task
 	for _, p := range paths {
 		t, err := a.queue.Add("pdf", p, mode)
 		if err != nil {
+			a.afterQueueChange()
+			a.inspectPDFTasksAsync(inspectJobs, true, "入队预览异常（不影响任务）")
 			return out, err
 		}
 		out = append(out, t)
-		// 入队预告：页数与分片计划。异步预读——PageCount 需整读 PDF，
-		// 大文件在同步路径上会拖慢入队响应；预检失败不打扰，解析阶段兜底。
-		// 裸 goroutine 的 panic 会带崩整个应用（任务路径有 runTaskSafe
-		// 兜底，这里没有）——pdfium/wasm 内部异常兜底为日志
-		go func(id, p string) {
-			defer func() {
-				if r := recover(); r != nil {
-					a.pushLog("warn", fmt.Sprintf("入队预览异常（不影响任务）：%v", r))
-				}
-			}()
-			pages, perr := pdftext.PageCount(p)
-			if perr != nil || pages <= 0 {
-				return
-			}
-			var size int64
-			if st, serr := os.Stat(p); serr == nil {
-				size = st.Size()
-			}
-			parts := pipeline.EstimateParts(pages, size)
-			if tk, ok := a.queue.MutateByID(id, func(x *Task) {
-				x.Pages = pages
-				x.Parts = parts
-			}); ok {
-				a.emitTask(tk)
-			}
-			if parts > 1 {
-				a.pushLog("info", fmt.Sprintf("%s：%d 页，超出单次解析上限，解析时将自动分为 %d 片接续",
-					filepath.Base(p), pages, parts))
-			}
-		}(t.ID, p)
+		// 同源 PDF 去重返回已预检任务时不再重复打开 WASM 解析与刷日志
+		if t.Pages == 0 || t.SourceLang == "" {
+			inspectJobs = append(inspectJobs, t)
+		}
 	}
 	a.afterQueueChange()
+	a.inspectPDFTasksAsync(inspectJobs, true, "入队预览异常（不影响任务）")
 	return out, nil
 }
 
 // QueueAddMD 入队 MD 任务，按模式与语言路由：
-// 翻译档 = 英文 MD 专线（中文拒收）；导出档 = MD 转 PDF 专线；
-// 自动档 = 中文导出 / 英文翻译。
+// 翻译档 = 英文 MD（中文未确认前拒收，force_translate 强制入队翻译）；
+// 导出档 = MD 转 PDF 专线；自动档 = 中文导出 / 英文翻译。
 func (a *App) QueueAddMD(paths []string, mode string) ([]Task, error) {
 	out := []Task{}
 	for _, p := range paths {
+		lang, isZh := detectMDLang(p)
 		kind := "md"
+		taskMode := mode
 		switch mode {
 		case "export":
 			kind = "export"
+		case "force_translate":
+			kind = "md"
+			taskMode = "translate"
 		case "translate":
-			if pipeline.FileIsChinese(p) {
+			if isZh {
 				a.afterQueueChange() // 此前文件可能已入队，先广播再报错，避免前端列表隐身
 				return out, fmt.Errorf("翻译模式仅收英文 MD；中文 MD（%s）请用导出", filepath.Base(p))
 			}
 		default: // auto：中文 → 仅导出
-			mode = "auto"
-			if pipeline.FileIsChinese(p) {
+			taskMode = "auto"
+			if isZh {
 				kind = "export"
 			}
 		}
-		t, err := a.queue.Add(kind, p, mode)
+		t, err := a.queue.AddWithLang(kind, p, taskMode, lang)
 		if err != nil {
 			return out, err
 		}

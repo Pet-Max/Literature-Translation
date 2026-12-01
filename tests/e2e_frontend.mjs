@@ -4,7 +4,9 @@
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
-import { startOverlayServer, PREVIEW_PORT } from "./overlay_server.mjs";
+import { startOverlayServer, PREVIEW_PORT, readAppVersion } from "./overlay_server.mjs";
+
+const APP_VERSION = readAppVersion();
 
 const require = createRequire(import.meta.url);
 const pw = require("playwright-core");
@@ -71,7 +73,7 @@ console.log("\n[1] 初始渲染");
   ok("模拟路径不含控制字符", mockPaths.every(value => !/[\u0000-\u001f]/.test(value)));
   ok("任务计数文案", (await page.locator("#queue-count").textContent()) === "4 个任务");
   ok("默认模式=自动", await page.locator('.mode-btn[data-mode="auto"]').evaluate((el) => el.classList.contains("active")));
-  await until(() => page.locator("#sidebar-status").textContent().then((t) => t.includes("v1.4.3")));
+  await until(() => page.locator("#sidebar-status").textContent().then((t) => t.includes(APP_VERSION)));
   ok("版本状态显示已配置", (await page.locator("#sidebar-status").textContent()).includes("已配置"));
 }
 
@@ -107,7 +109,7 @@ console.log("\n[3] 设置视图");
   await until(() => page.locator("#save-layout").textContent().then(t=>t.includes("已保存")));
   ok("开关自动保存", await page.evaluate(()=>MOCK_CFG.export.bilingual) === true);
 
-  // 开关圆角：.switch i 有 5 个（5 个 toggle-row），取第一个断言（strict 模式下必须 first()）
+  // 开关圆角：.switch i 有 6 个（6 个 toggle-row），取第一个断言（strict 模式下必须 first()）
   const sw = await page.locator(".switch i").first().evaluate((el) => getComputedStyle(el).borderRadius);
   ok("开关胶囊圆角 999px", sw === "999px", sw);
 
@@ -165,7 +167,7 @@ console.log("\n[3] 设置视图");
   await until(() => page.locator("#about-status").evaluate((el) => !el.hidden));
   ok("检查更新行内状态=已是最新", (await page.locator("#about-status").textContent())=== "✓ 已是最新");
   ok("检查成功时无独立结果行", await page.locator("#update-result").isHidden());
-  ok("当前版本行填充", (await page.locator("#about-version").textContent()).includes("v1.4.3"));
+  ok("当前版本行填充", (await page.locator("#about-version").textContent()).includes(APP_VERSION));
 }
 
 // ============ [4] 日志视图 ============
@@ -282,7 +284,7 @@ console.log("\n[8] FontList→null 回归");
   page2.on("pageerror", (e) => errors2.push(String(e)));
   await page2.goto(PAGE_URL + "?fontnull", { waitUntil: "load" });
   // 修复后 null 按空列表处理：应用照常走完初始化链，状态栏到达「已配置」
-  await until(() => page2.locator("#sidebar-status").textContent().then((t) => t.includes("v1.4.3")));
+  await until(() => page2.locator("#sidebar-status").textContent().then((t) => t.includes(APP_VERSION)));
   const st2 = await page2.locator("#sidebar-status").textContent();
   ok("null 字体列表下状态正常", st2.includes("已配置"), st2);
   ok("状态栏无「启动中/异常」残留", !st2.includes("启动中") && !st2.includes("异常"), st2);
@@ -298,7 +300,7 @@ console.log("\n[9] 检查更新失败路径");
   const page3 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   await page3.addInitScript(() => { try { localStorage.clear(); } catch {} });
   await page3.goto(PAGE_URL + "?updatefail", { waitUntil: "load" });
-  await until(() => page3.locator("#sidebar-status").textContent().then((t) => t.includes("v1.4.3")));
+  await until(() => page3.locator("#sidebar-status").textContent().then((t) => t.includes(APP_VERSION)));
   await page3.click('.nav-item[data-view="settings"]');
   await until(() => page3.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
   await page3.click("#btn-check-update");
@@ -310,7 +312,7 @@ console.log("\n[9] 检查更新失败路径");
   const page4 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   await page4.addInitScript(() => { try { localStorage.clear(); } catch {} });
   await page4.goto(PAGE_URL, { waitUntil: "load" });
-  await until(() => page4.locator("#sidebar-status").textContent().then((t) => t.includes("v1.4.3")));
+  await until(() => page4.locator("#sidebar-status").textContent().then((t) => t.includes(APP_VERSION)));
   await page4.click('.nav-item[data-view="settings"]');
   await until(() => page4.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
   // 先人为暴露一个"上轮失败残留"，再点成功，验证 stale 清理
@@ -728,7 +730,7 @@ console.log("\n[14] 侧栏服务配置状态");
   await p.evaluate(()=>flushSettings());
   ok("保存成功后无需重启即显示已配置",(await status()).includes("已配置") && !(await status()).includes("就绪"));
   ok("已配置明确说明仍需验证连接与任务",(await sidebar.getAttribute("title")).includes("仍需验证"));
-  ok("状态保留版本并支持辅助技术读取",(await status()).includes("v1.4.3") && await sidebar.getAttribute("role")==="status" && await sidebar.getAttribute("aria-live")==="polite" && (await sidebar.getAttribute("aria-label")).includes("已配置"));
+  ok("状态保留版本并支持辅助技术读取",(await status()).includes(APP_VERSION) && await sidebar.getAttribute("role")==="status" && await sidebar.getAttribute("aria-live")==="polite" && (await sidebar.getAttribute("aria-label")).includes("已配置"));
   await p.evaluate(()=>window.__settingsMock.delay=0);
 
   await edit({"cfg-mineru-token":'""'});await p.evaluate(()=>flushSettings());
@@ -776,7 +778,7 @@ console.log("\n[14] 侧栏服务配置状态");
   await p.evaluate(()=>applyTheme("light"));await p.waitForTimeout(200);
   await p.screenshot({path:"output/playwright/settings-sidebar-status-v7.png"});
   await p.reload({waitUntil:"load"});await until(()=>status().then(t=>t.includes("已配置")));
-  ok("重载后按持久化配置正确显示状态",(await status()).includes("已配置") && (await status()).includes("v1.4.3"));
+  ok("重载后按持久化配置正确显示状态",(await status()).includes("已配置") && (await status()).includes(APP_VERSION));
   ok("侧栏状态回归无运行时错误",errors.length===0,errors.join(" | "));
   await p.close();
 }
@@ -1109,6 +1111,263 @@ console.log("\n[22] UI 布局与新增交互回归");
   ok("确认删除后移除字体并回退默认", await p.locator("#font-remove").isHidden() && await p.evaluate(() => MOCK_CFG.user_fonts.length === 0 && MOCK_CFG.export.font_preset === "lxgw"));
 
   ok("新增 UI 回归无运行时错误", errors.length === 0, errors.join(" | "));
+  await p.close();
+}
+
+// ============ [23] 任务卡角标/无悬停放大、设置左对齐、(i) 提示与翻译模式二次确认 ============
+console.log("\n[23] UI 精修与交互增强回归");
+{
+  const p = await browser.newPage({ viewport: { width: 1040, height: 800 } });
+  const errors = []; p.on("pageerror", e => errors.push(String(e)));
+  await p.goto(PAGE_URL, { waitUntil: "load" });
+  await until(() => p.evaluate(() => window.__settingsMock.ready));
+
+  // 1) 任务卡悬停无上浮/缩放/光环
+  const firstCard = p.locator("#queue-list .task").first();
+  await firstCard.hover();
+  await p.waitForTimeout(260);
+  const hoverStyle = await firstCard.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { transform: cs.transform, boxShadow: cs.boxShadow };
+  });
+  ok("任务卡悬停无位移/缩放", hoverStyle.transform === "none", hoverStyle.transform);
+  ok("任务卡悬停无外光环阴影", hoverStyle.boxShadow === "none", hoverStyle.boxShadow);
+
+  // 2) 左侧语言+类型角标渲染
+  await p.evaluate(() => {
+    MOCK_TASKS.splice(0, MOCK_TASKS.length,
+      { id: "B_EN_PDF", code: "A", kind: "pdf", source_lang: "en", source_path: "D:\\Demo\\en.pdf", status: "等待", stage: "待开始", done: 0, total: 0, failed: 0, refs_kept: 0, out_pdf: "", zh_md: "", work_dir: "", err: "" },
+      { id: "B_ZH_PDF", code: "B", kind: "pdf", source_lang: "zh", source_path: "D:\\Demo\\zh.pdf", status: "等待", stage: "待开始", done: 0, total: 0, failed: 0, refs_kept: 0, out_pdf: "", zh_md: "", work_dir: "", err: "" },
+      { id: "B_SCAN_PDF", code: "C", kind: "pdf", source_lang: "scan", source_path: "D:\\Demo\\scan.pdf", status: "等待", stage: "待开始", done: 0, total: 0, failed: 0, refs_kept: 0, out_pdf: "", zh_md: "", work_dir: "", err: "" },
+      { id: "B_EN_MD", code: "D", kind: "md", source_lang: "en", source_path: "D:\\Demo\\en.md", status: "等待", stage: "待开始", done: 0, total: 0, failed: 0, refs_kept: 0, out_pdf: "", zh_md: "", work_dir: "", err: "" },
+      { id: "B_ZH_MD", code: "E", kind: "export", source_lang: "zh", source_path: "D:\\Demo\\zh.md", status: "等待", stage: "待开始", done: 0, total: 0, failed: 0, refs_kept: 0, out_pdf: "", zh_md: "", work_dir: "", err: "" },
+    );
+    renderQueue();
+  });
+  await until(() => p.locator("#task-B_ZH_MD").count().then(n => n === 1));
+  const badges = await p.evaluate(() => {
+    const read = (id) => {
+      const tile = document.querySelector(`#task-${id} .codetile`);
+      const code = tile.querySelector(".codetile-code");
+      const kind = tile.querySelector(".codetile-kind");
+      return {
+        top: code.textContent,
+        bottom: kind.textContent,
+        cls: tile.className,
+        fits: code.scrollWidth <= code.clientWidth + 1,
+        meta: document.querySelector(`#task-${id} .task-meta`).textContent,
+      };
+    };
+    return {
+      enPdf: read("B_EN_PDF"),
+      zhPdf: read("B_ZH_PDF"),
+      scanPdf: read("B_SCAN_PDF"),
+      enMd: read("B_EN_MD"),
+      zhMd: read("B_ZH_MD"),
+    };
+  });
+  ok("英文 PDF 角标", badges.enPdf.top === "英文" && badges.enPdf.bottom === "PDF" && badges.enPdf.fits);
+  ok("中文 PDF 角标与警示样式", badges.zhPdf.top === "中文" && badges.zhPdf.bottom === "PDF" && badges.zhPdf.cls.includes("warn") && badges.zhPdf.meta.includes("疑似中文文献 · 开始后将跳过翻译"));
+  ok("扫描 PDF 角标", badges.scanPdf.top === "扫描" && badges.scanPdf.bottom === "PDF" && badges.scanPdf.fits);
+  ok("英文 MD 角标", badges.enMd.top === "英文" && badges.enMd.bottom === "MD" && badges.enMd.cls.includes("md"));
+  ok("中文 MD 角标与绿色样式", badges.zhMd.top === "中文" && badges.zhMd.bottom === "MD" && badges.zhMd.cls.includes("ok"));
+
+  // 3) 翻译模式下中文/双语 MD 二次确认弹窗
+  await p.click('.mode-btn[data-mode="translate"]');
+  await p.evaluate(() => {
+    MOCK_TASKS.splice(0, MOCK_TASKS.length);
+    renderQueue();
+    addPaths(["D:\\Demo\\en_batch.md", "D:\\Demo\\paper_zh.md"]);
+  });
+  await until(() => p.locator("#modal-scrim").isVisible());
+  ok("翻译模式中文 MD 弹出确认框", (await p.locator("#modal-title").textContent()) === "检测到中文或双语 MD" && await p.locator("#modal-btns button").count() === 3);
+  ok("同批英文 MD 未被阻断且已入队", await p.evaluate(() => MOCK_TASKS.some(t => t.source_path.endsWith("en_batch.md") && t.kind === "md")));
+  await p.locator("#modal-btns button").nth(1).click(); // 仍强制翻译
+  await until(() => p.evaluate(() => MOCK_TASKS.some(t => t.source_path.endsWith("paper_zh.md"))));
+  ok("选择仍强制翻译则以翻译任务入队", await p.evaluate(() => {
+    const t = MOCK_TASKS.find(x => x.source_path.endsWith("paper_zh.md"));
+    return t && t.kind === "md" && t.mode === "translate" && t.source_lang === "zh";
+  }));
+
+  await p.evaluate(() => { addPaths(["D:\\Demo\\paper2_zh.md"]); });
+  await until(() => p.locator("#modal-scrim").isVisible());
+  await p.locator("#modal-btns button").nth(0).click(); // 改用导出（仅排版）
+  await until(() => p.evaluate(() => MOCK_TASKS.some(t => t.source_path.endsWith("paper2_zh.md"))));
+  ok("选择改用导出则以导出任务入队", await p.evaluate(() => {
+    const t = MOCK_TASKS.find(x => x.source_path.endsWith("paper2_zh.md"));
+    return t && t.kind === "export" && t.source_lang === "zh";
+  }));
+
+  await p.evaluate(() => { addPaths(["D:\\Demo\\paper3_zh.md"]); });
+  await until(() => p.locator("#modal-scrim").isVisible());
+  await p.locator("#modal-btns button").nth(2).click(); // 取消
+  await until(() => p.locator("#modal-scrim").isHidden());
+  ok("选择取消则不入队", await p.evaluate(() => !MOCK_TASKS.some(x => x.source_path.endsWith("paper3_zh.md"))));
+
+  // 连续并发 addPaths 排队：第二个中文 MD 的确认弹窗不会被第一个压掉
+  await p.evaluate(() => {
+    addPaths(["D:\\Demo\\seq1_zh.md"]);
+    addPaths(["D:\\Demo\\seq2_zh.md"]);
+  });
+  await until(() => p.locator("#modal-scrim").isVisible());
+  ok("连续拖入首批中文 MD 弹出确认", (await p.locator("#modal-body").textContent()).includes("seq1_zh.md"));
+  await p.locator("#modal-btns button").nth(2).click(); // 取消第一批
+  await until(() => p.locator("#modal-scrim").isVisible().then(async (vis) => vis && (await p.locator("#modal-body").textContent()).includes("seq2_zh.md")));
+  ok("关闭首批后自动弹出次批中文 MD 确认", (await p.locator("#modal-body").textContent()).includes("seq2_zh.md"));
+  await p.locator("#modal-btns button").nth(0).click(); // 次批改用导出
+  await until(() => p.locator("#modal-scrim").isHidden() && p.evaluate(() => MOCK_TASKS.some(x => x.source_path.endsWith("seq2_zh.md"))));
+  ok("连续拖入次批选择改用导出成功入队", await p.evaluate(() => MOCK_TASKS.some(x => x.source_path.endsWith("seq2_zh.md") && x.kind === "export")));
+
+  // 混合拖入：MD 入队抛错时不跳过同批 PDF
+  await p.click('.mode-btn[data-mode="auto"]');
+  await p.evaluate(() => {
+    const orig = App.QueueAddMD;
+    App.QueueAddMD = async () => { throw new Error("模拟 MD 异常"); };
+    addPaths(["D:\\Demo\\bad.md", "D:\\Demo\\mixed_good.pdf"]).finally(() => { App.QueueAddMD = orig; });
+  });
+  await until(() => p.locator("#modal-scrim").isVisible());
+  ok("混合拖入 MD 报错时 PDF 仍正常入队", await p.evaluate(() => MOCK_TASKS.some(x => x.source_path.endsWith("mixed_good.pdf"))) && (await p.locator("#modal-body").textContent()).includes("模拟 MD 异常"));
+  await p.locator("#modal-btns button").first().click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+
+  // 4) 设置页表单左对齐、前往 MinerU API 管理位置与 (i) 图标浮层
+  await p.click('.nav-item[data-view="settings"]');
+  await until(() => p.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
+  const alignCheck = await p.evaluate(() => {
+    const labels = [...document.querySelectorAll(".fgrid > label")];
+    const allLeft = labels.length >= 9 && labels.every((l) => getComputedStyle(l).textAlign === "left");
+    const singleLine = labels.every((l) => l.getBoundingClientRect().height <= 24);
+    const serviceCard = document.querySelector('.set-card[data-section="service"]');
+    const h3Bottom = serviceCard.querySelector("h3").getBoundingClientRect().bottom;
+    const linkEl = document.querySelector("#mineru-link");
+    const linkTop = linkEl.getBoundingClientRect().top;
+    const linkText = linkEl.textContent.trim();
+    const gridTop = serviceCard.querySelector(".fgrid").getBoundingClientRect().top;
+    const concOptions = [...document.querySelectorAll("#cfg-llm-conc option")].map((o) => o.textContent.trim());
+    const tipButtons = [...document.querySelectorAll(".info-tip")];
+    const allHaveSvg = tipButtons.every((b) => b.querySelector("svg"));
+    const tips = tipButtons.map((b) => (b.dataset.tip || "").trim());
+    const tipsPunctValid = tips.length > 0 && tips.every((t) => !/[;；]/.test(t) && !/[。；;.,!?！？]$/.test(t));
+    return {
+      allLeft, singleLine,
+      linkBelowTitle: linkTop >= h3Bottom - 2 && linkTop < gridTop,
+      linkText,
+      concOptions,
+      tipCount: tipButtons.length,
+      allHaveSvg,
+      tipsPunctValid,
+    };
+  });
+  ok("设置页表单标签全部左对齐且单行不折行", alignCheck.allLeft && alignCheck.singleLine, JSON.stringify(alignCheck));
+  ok("前往 MinerU API 管理链接文本及位置正确", alignCheck.linkBelowTitle && alignCheck.linkText.includes("前往 MinerU API 管理"), JSON.stringify(alignCheck));
+  ok("并发段数选项文案层次完整", JSON.stringify(alignCheck.concOptions) === JSON.stringify(["1（最稳）", "3（推荐）", "5（高速）", "8（极速 · 易限流）"]), JSON.stringify(alignCheck.concOptions));
+  ok("设置说明收进 14 枚 (i) 图标且无分号与末尾标点", alignCheck.tipCount === 14 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
+
+  const firstTipBtn = p.locator('.set-card[data-section="service"] .info-tip');
+  await firstTipBtn.click();
+  await until(() => p.locator("#ui-tooltip").isVisible());
+  const tipBox = await p.locator("#ui-tooltip").boundingBox();
+  ok("点击 (i) 弹出说明浮层且不越界并设置 aria-describedby", !!(tipBox && tipBox.width > 40 && tipBox.x >= 0 && tipBox.y >= 0 && (await p.locator("#ui-tooltip").textContent()).includes("MinerU") && (await firstTipBtn.getAttribute("aria-describedby")) === "ui-tooltip"));
+  await p.keyboard.press("Escape");
+  await until(() => p.locator("#ui-tooltip").isHidden());
+  ok("Esc 关闭说明浮层并移除 aria-describedby", (await p.locator("#ui-tooltip").isHidden()) && (await firstTipBtn.getAttribute("aria-describedby")) === null);
+
+  // 点击钉住后滚动使图标进入顶部标题栏遮挡区（高于 .main 可视顶边），应立即收起浮层
+  await firstTipBtn.click();
+  await until(() => p.locator("#ui-tooltip").isVisible());
+  await p.evaluate(() => {
+    const main = document.querySelector(".main");
+    const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
+    const mainTop = main.getBoundingClientRect().top;
+    const rect = btn.getBoundingClientRect();
+    main.scrollTop += Math.ceil(rect.top - mainTop + 10);
+  });
+  await until(() => p.locator("#ui-tooltip").isHidden());
+  ok("图标滚入标题栏下方后自动关闭浮层并移除 aria-describedby",
+    (await p.locator("#ui-tooltip").isHidden()) && (await firstTipBtn.getAttribute("aria-describedby")) === null);
+  await p.evaluate(() => { document.querySelector(".main").scrollTop = 0; });
+
+  // 5) 9 个设置内容框统一 280px 等宽、长内容单行横向滚动与非密码 title 溢出预览
+  const controlIds = [
+    "cfg-mineru-token", "cfg-mineru-mode", "cfg-mineru-lang",
+    "cfg-llm-url", "cfg-llm-key", "cfg-llm-model", "cfg-llm-conc",
+    "cfg-font", "cfg-outdir",
+  ];
+  const boxCheck = await p.evaluate((ids) => {
+    const rects = ids.map((id) => {
+      const r = document.getElementById(id).getBoundingClientRect();
+      return { id, left: Math.round(r.left * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 };
+    });
+    const baseLeft = rects[0].left;
+    const allAligned = rects.every((x) => Math.abs(x.left - baseLeft) <= 1);
+    const all280 = rects.every((x) => Math.abs(x.width - 280) <= 1);
+    return { allAligned, all280, rects };
+  }, controlIds);
+  ok("设置页 9 个内容框左缘一致且统一为 280px 等宽", boxCheck.allAligned && boxCheck.all280, JSON.stringify(boxCheck));
+
+  const longUrl = "https://example.invalid/very/long/openai-compatible/proxy/endpoint/v1/chat/completions";
+  const longModel = "claude-sonnet-4-5-20260929-thinking-enterprise-preview-extended";
+  const longDir = "D:\\Research\\Papers\\Literature-Translation\\Archives\\2026\\Quantum-Optics-Export";
+  const longSecret = "sk-very-long-secret-token-0123456789abcdef0123456789abcdef0123456789";
+  await p.fill("#cfg-llm-url", longUrl);
+  await p.fill("#cfg-llm-model", longModel);
+  await p.fill("#cfg-outdir", longDir);
+  await p.fill("#cfg-mineru-token", longSecret);
+  await p.fill("#cfg-llm-key", longSecret);
+  const overflowCheck = await p.evaluate(() => {
+    const checkScrollable = (id) => {
+      const el = document.getElementById(id);
+      const r = el.getBoundingClientRect();
+      el.scrollLeft = el.scrollWidth;
+      return {
+        width: Math.round(r.width * 10) / 10,
+        height: Math.round(r.height * 10) / 10,
+        overflows: el.scrollWidth > el.clientWidth + 1,
+        scrolled: el.scrollLeft > 0,
+        title: el.getAttribute("title"),
+        value: el.value,
+      };
+    };
+    return {
+      url: checkScrollable("cfg-llm-url"),
+      model: checkScrollable("cfg-llm-model"),
+      outdir: checkScrollable("cfg-outdir"),
+      tokenTitle: document.getElementById("cfg-mineru-token").getAttribute("title"),
+      keyTitle: document.getElementById("cfg-llm-key").getAttribute("title"),
+    };
+  });
+  ok("超长内容保持单行 280px 不撑宽且可向右滚动查看",
+    ["url", "model", "outdir"].every((k) => overflowCheck[k].width <= 281 && overflowCheck[k].height <= 38 && overflowCheck[k].overflows && overflowCheck[k].scrolled),
+    JSON.stringify(overflowCheck));
+  ok("非密码溢出框写入悬停 title 预览且密码框绝不暴露 title",
+    overflowCheck.url.title === longUrl && overflowCheck.model.title === longModel && overflowCheck.outdir.title === longDir &&
+    overflowCheck.tokenTitle === null && overflowCheck.keyTitle === null,
+    JSON.stringify(overflowCheck));
+  await p.fill("#cfg-llm-url", "https://api.deepseek.com");
+  ok("内容缩短恢复非溢出后清除 title 提示", (await p.locator("#cfg-llm-url").getAttribute("title")) === null);
+
+  await p.click("#font-import");
+  await p.evaluate(() => flushSettings());
+  await p.setViewportSize({ width: 880, height: 800 });
+  const narrowCheck = await p.evaluate((ids) => {
+    const fontRect = document.getElementById("cfg-font").getBoundingClientRect();
+    const removeRect = document.getElementById("font-remove").getBoundingClientRect();
+    const outRect = document.getElementById("cfg-outdir").getBoundingClientRect();
+    const openRect = document.getElementById("btn-outdir-open").getBoundingClientRect();
+    const widths = ids.map((id) => Math.round(document.getElementById(id).getBoundingClientRect().width * 10) / 10);
+    return {
+      removeVisible: !document.getElementById("font-remove").hidden,
+      fontSameLine: Math.abs(removeRect.top - fontRect.top) <= 6,
+      outdirSameLine: Math.abs(openRect.top - outRect.top) <= 6,
+      all280: widths.every((w) => Math.abs(w - 280) <= 1),
+      widths,
+    };
+  }, controlIds);
+  ok("880px 窄窗显示删除字体与目录双按钮时仍全部单行且维持 280px",
+    narrowCheck.removeVisible && narrowCheck.fontSameLine && narrowCheck.outdirSameLine && narrowCheck.all280,
+    JSON.stringify(narrowCheck));
+
+  ok("新增精修交互回归无运行时错误", errors.length === 0, errors.join(" | "));
   await p.close();
 }
 

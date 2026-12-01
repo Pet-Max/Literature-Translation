@@ -1,6 +1,6 @@
 package config
 
-// Clone owns all slices and draft pointers, so published configurations are immutable.
+// Clone 深拷贝所有切片与草稿指针，确保对外发布的配置快照不可变。
 func (c *Config) Clone() *Config {
 	if c == nil {
 		return Default()

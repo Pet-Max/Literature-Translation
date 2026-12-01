@@ -12,11 +12,17 @@ const logPending = []; // log:line 事件到达太快时先排队
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const escAttr = (s) => esc(s).replace(/"/g, "&quot;").replace(/'/g, "&#39;"); // 用于属性位（含单引号）
-const fileCode = (path) => {
-  const base = path.split(/[\\/]/).pop().replace(/\.(md|pdf)$/i, "");
-  const m = base.match(/^([A-Za-z]+\d+)/);
-  return (m ? m[1] : base).slice(0, 6);
-};
+const LANG_LABELS = { zh: "中文", en: "英文", ja: "日文", ko: "韩文", scan: "扫描" };
+function taskBadge(t) {
+  const isPdf = t.kind === "pdf";
+  const bottom = isPdf ? "PDF" : "MD";
+  let top = LANG_LABELS[t.source_lang] || "";
+  if (!top) top = isPdf ? "文献" : t.kind === "export" ? "中文" : "英文";
+  let cls = isPdf ? "" : " md";
+  if (isPdf && t.source_lang === "zh") cls = " warn";
+  else if (!isPdf && t.source_lang === "zh") cls = " ok";
+  return { top, bottom, cls };
+}
 
 // ------------------------------------------------ 视图切换
 
@@ -29,6 +35,7 @@ function bindNav() {
       document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
       $("view-" + btn.dataset.view).classList.add("active");
       if (btn.dataset.view === "logs") renderLog();
+      if (btn.dataset.view === "settings") syncOverflowTitles();
     });
   });
 }
@@ -109,7 +116,7 @@ function visibleStages(t) {
 }
 
 function taskCard(t) {
-  const code = fileCode(t.source_path);
+  const badge = taskBadge(t);
   const fileName = t.source_path.split(/[\\/]/).pop();
   const isPaused = t.status === "等待" && /已暂停/.test(t.stage || "");
   // 区分三种暂停来源：解析暂停 / 翻译暂停（含 0 段起步暂停）/ 排版暂停（复用 pause_stage 或文案前缀）
@@ -196,16 +203,19 @@ function taskCard(t) {
       </div>`;
   }
 
-  // 状态相关的 meta 文案（信息，不做装饰）；kind 标注实际走的路径
-  const kindLabel = {
-    pdf: "PDF 原文 · 完整流程",
-    md: "英文 MD · 翻译+排版",
-    export: "中文 MD · 仅排版",
-  }[t.kind] || "英文 MD · 翻译+排版";
+  // 状态相关的 meta 文案（信息，不做装饰）；kind 与 source_lang 标注实际走的路径
+  const langPrefix = LANG_LABELS[t.source_lang] || "";
+  const kindLabel = t.kind === "pdf"
+    ? `${langPrefix ? langPrefix + " " : ""}PDF · 完整流程`
+    : t.kind === "export"
+      ? `${langPrefix || "中文"} MD · 仅排版`
+      : `${langPrefix || "英文"} MD · ${t.source_lang === "zh" ? "强制翻译+排版" : "翻译+排版"}`;
   let metaHtml;
   const splitLabel = t.status === "等待" ? `将自动分 ${t.parts} 片` : `分 ${t.parts} 片解析`;
   const splitTag = t.pages > 0 && t.parts > 1 && t.status !== "完成"
     ? `<span class="meta-tag">${t.pages} 页 · ${splitLabel}</span>` : "";
+  const zhPdfTag = t.kind === "pdf" && t.source_lang === "zh" && t.status === "等待"
+    ? `<span class="meta-tag warn">疑似中文文献 · 开始后将跳过翻译</span>` : "";
   if (t.status === "完成") {
     const failPart = t.failed > 0 && t.kind !== "export" ? ` · ${t.failed} 段失败保留英文` : "";
     const baseText = t.kind === "export" ? "排版完成" : `${t.done} 段译文${failPart}`;
@@ -221,7 +231,7 @@ function taskCard(t) {
                          : `${kindLabel} · 未能开始（详见错误信息）`;
     metaHtml = `<span>${esc(text)}</span>${splitTag}`;
   } else {
-    metaHtml = `<span>${esc(`${kindLabel} · ${t.stage || t.status}`)}</span>${splitTag}`;
+    metaHtml = `<span>${esc(`${kindLabel} · ${t.stage || t.status}`)}</span>${splitTag}${zhPdfTag}`;
   }
 
   let sideActions = "";
@@ -259,12 +269,11 @@ function taskCard(t) {
     ? `<div class="warn-note">有 ${t.failed} 段经多轮重试仍未通过校验，成品对应位置保留英文原文。点「重跑」补翻：已翻好的段走断点复用，只重翻失败段。</div>` : "";
   const enterCls = cardSeen[t.id] ? "" : " enter";
   cardSeen[t.id] = true;
-  const kindTileLabel = t.kind === "pdf" ? "PDF" : t.kind === "export" ? "中文" : "MD";
   return `
   <div class="task${enterCls}" id="task-${t.id}">
-    <div class="codetile${t.kind !== "pdf" ? " md" : ""}" title="${escAttr(t.source_path)}">
-      <div class="codetile-code">${esc(code)}</div>
-      <div class="codetile-kind">${kindTileLabel}</div>
+    <div class="codetile${badge.cls}" title="${escAttr(t.source_path)}">
+      <div class="codetile-code">${esc(badge.top)}</div>
+      <div class="codetile-kind">${badge.bottom}</div>
     </div>
     <div class="task-main">
       <div class="task-top">
@@ -402,34 +411,82 @@ async function pickFiles() {
   }
 }
 
-// 入队模式（会话级，不落盘）：auto 自动路由 | translate 强制翻译 | export 仅排版
+// 入队模式（会话级，不落盘）：auto 自动路由 | translate 仅翻译（中文/双语 MD 入队前二次确认）| export 仅排版
 let MODE = "auto";
 
-async function addPaths(paths) {
+// addChain 保证多次拖入/选档按顺序执行：前一批入队（含二次确认弹窗）完成后，后一批才开始
+let addChain = Promise.resolve();
+
+function addPaths(paths) {
+  const run = () => _doAddPaths(paths);
+  addChain = addChain.then(run, run);
+  return addChain;
+}
+
+async function _doAddPaths(paths) {
   const pdfs = [], mds = [];
   for (const p of paths || []) {
     if (/\.pdf$/i.test(p)) pdfs.push(p);
-    else if (/\.md$/i.test(p)) mds.push(p); // 中文 md（含 _zh.md）由后端按语言/模式路由
+    else if (/\.md$/i.test(p)) mds.push(p); // 自动/导出档由后端按语言路由；翻译档先经 InspectMDFiles 预检，中文/双语 MD 弹窗确认
   }
-  const jobs = [];
-  if (mds.length) jobs.push(App.QueueAddMD(mds, MODE));
-  if (pdfs.length) {
-    if (MODE === "export") {
-      localLog("warn", `导出模式仅支持 MD：已跳过 ${pdfs.length} 个 PDF`);
-      await showModal({
-        icon: "warn",
-        title: "导出模式仅支持 MD 文件",
-        body: `已跳过 <b>${pdfs.length} 个 PDF</b>。PDF 请用「自动」模式处理。`,
-      });
-    } else {
-      jobs.push(App.QueueAddPDF(pdfs, MODE));
+  const errors = [];
+  // MD 与 PDF 各自 try/catch，互不影响（混合拖入时一方报错不跳过另一方）
+  if (mds.length) {
+    try {
+      if (MODE === "translate" && typeof App.InspectMDFiles === "function") {
+        const infos = (await App.InspectMDFiles(mds)) || [];
+        const normalMds = infos.filter((x) => !x.is_chinese).map((x) => x.path);
+        const zhInfos = infos.filter((x) => x.is_chinese);
+        if (normalMds.length) await App.QueueAddMD(normalMds, "translate");
+        if (zhInfos.length) {
+          const listHtml = zhInfos.length === 1
+            ? `「<b>${esc(zhInfos[0].name)}</b>」的中文占比较高（约 ${Math.round((zhInfos[0].cjk_ratio || 0) * 100)}%），疑似中文或双语对照 MD。`
+            : `以下 ${zhInfos.length} 个文档的中文占比较高，疑似中文或双语对照 MD：<br>` +
+              zhInfos.slice(0, 3).map((x) => `• <b>${esc(x.name)}</b>（约 ${Math.round((x.cjk_ratio || 0) * 100)}%）`).join("<br>") +
+              (zhInfos.length > 3 ? `<br>等共 ${zhInfos.length} 个文件。` : "");
+          const choice = await showModal({
+            icon: "warn",
+            title: "检测到中文或双语 MD",
+            body: `${listHtml}<br><br>在「翻译」模式下继续可能会对已译内容重复翻译；建议改用「导出（仅排版）」，也可选择仍强制翻译。`,
+            buttons: [
+              { label: "改用导出（仅排版）" },
+              { label: "仍强制翻译", kind: "ghost" },
+              { label: "取消", kind: "ghost" },
+            ],
+          });
+          const zhPaths = zhInfos.map((x) => x.path);
+          if (choice === 0) await App.QueueAddMD(zhPaths, "export");
+          else if (choice === 1) await App.QueueAddMD(zhPaths, "force_translate");
+        }
+      } else {
+        await App.QueueAddMD(mds, MODE);
+      }
+    } catch (e) {
+      localLog("error", "MD 入队失败：" + e);
+      errors.push(e);
     }
   }
-  Promise.all(jobs).then(() => renderQueue()).catch(async (e) => {
-    localLog("error", "任务入队失败：" + e);
-    await showModal({ icon: "warn", title: "任务入队失败", body: esc(String(e)) });
-    renderQueue(); // 部分文件可能已入队，失败路径同样要刷新
-  });
+  if (pdfs.length) {
+    try {
+      if (MODE === "export") {
+        localLog("warn", `导出模式仅支持 MD：已跳过 ${pdfs.length} 个 PDF`);
+        await showModal({
+          icon: "warn",
+          title: "导出模式仅支持 MD 文件",
+          body: `已跳过 <b>${pdfs.length} 个 PDF</b>。PDF 请用「自动」模式处理。`,
+        });
+      } else {
+        await App.QueueAddPDF(pdfs, MODE);
+      }
+    } catch (e) {
+      localLog("error", "PDF 入队失败：" + e);
+      errors.push(e);
+    }
+  }
+  if (errors.length) {
+    await showModal({ icon: "warn", title: "任务入队失败", body: errors.map((e) => esc(String(e))).join("<br>") });
+  }
+  renderQueue(); // 部分文件可能已入队，失败路径同样要刷新
 }
 
 function positionModePill() {
@@ -523,6 +580,7 @@ async function loadSettings(config = null) {
   await loadFontSection();
   renderGlossary();
   renderRules();
+  syncOverflowTitles();
 }
 
 function renderGlossary() {
@@ -898,7 +956,7 @@ function updateRuleCount(ta) {
 // startRuleRename 名称就地改名：随时可改、立即落盘，与内容编辑态无关。
 function startRuleRename(i) {
   if (ruleEditing) {
-    // The editor's input events already retained the draft.
+    // 编辑器内的输入改动已通过 input 事件即时存入草稿。
     ruleEditing = false; ruleOpen = -1; renderRules();
   }
   const nameEl = document.querySelector(`.rule-card[data-ri="${i}"] .r-name`);
@@ -1233,7 +1291,7 @@ function showModal(opt) {
 
 // 空闲态图标：心电图（存活检测隐喻）；结果态沿用 ◌/✓/ⓘ/!/✕ 字形与配色
 const ECG_ICON = '<svg class="ecg" viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10H5.9L7.5 6.4L10.1 13.9L11.7 10H18.5"/></svg>';
-// Tests always use current inputs and ignore responses for superseded inputs.
+// 测试始终读取当前输入值，并忽略已过期输入对应的迟到响应。
 function bindConnTests() {
   document.querySelectorAll(".conn-dot").forEach((dot) => {
     const kind = dot.dataset.conn;
@@ -1491,10 +1549,144 @@ function bindSidebarStatusClick() {
   });
 }
 
+const INFO_ICON_SVG = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M10 9.2v4.3"/><circle cx="10" cy="6.5" r=".8" fill="currentColor" stroke="none"/></svg>';
+
+// bindInfoTips 为设置页的 (i) 说明图标注入统一矢量图标并挂载悬停/聚焦/点击提示浮层。
+function bindInfoTips() {
+  const tipEl = $("ui-tooltip");
+  if (!tipEl) return;
+  const mainEl = document.querySelector(".main");
+  const visibleTop = () => (mainEl ? mainEl.getBoundingClientRect().top : 0);
+  let activeBtn = null;
+  let pinnedBtn = null;
+  let hoverTimer = 0;
+
+  function positionTip(btn) {
+    const rect = btn.getBoundingClientRect();
+    tipEl.style.left = "0px";
+    tipEl.style.top = "0px";
+    const tw = tipEl.offsetWidth;
+    const th = tipEl.offsetHeight;
+    const pad = 10;
+    const topPad = Math.max(pad, visibleTop() + 6);
+    let left = rect.left + rect.width / 2 - tw / 2;
+    left = Math.max(pad, Math.min(window.innerWidth - tw - pad, left));
+    let top = rect.top - th - 8;
+    if (top < topPad) top = Math.min(window.innerHeight - th - pad, rect.bottom + 8);
+    tipEl.style.left = Math.round(left) + "px";
+    tipEl.style.top = Math.round(top) + "px";
+  }
+
+  function showTip(btn, pin = false) {
+    clearTimeout(hoverTimer);
+    const text = btn?.dataset.tip;
+    if (!text) return;
+    if (activeBtn && activeBtn !== btn) {
+      activeBtn.classList.remove("open");
+      activeBtn.setAttribute("aria-expanded", "false");
+      activeBtn.removeAttribute("aria-describedby");
+    }
+    activeBtn = btn;
+    pinnedBtn = pin ? btn : null;
+    btn.classList.add("open");
+    btn.setAttribute("aria-expanded", "true");
+    btn.setAttribute("aria-describedby", "ui-tooltip");
+    tipEl.textContent = text;
+    tipEl.hidden = false;
+    positionTip(btn);
+  }
+
+  function hideTip(force = false) {
+    clearTimeout(hoverTimer);
+    if (!force && pinnedBtn && activeBtn === pinnedBtn) return;
+    if (activeBtn) {
+      activeBtn.classList.remove("open");
+      activeBtn.setAttribute("aria-expanded", "false");
+      activeBtn.removeAttribute("aria-describedby");
+    }
+    activeBtn = null;
+    pinnedBtn = null;
+    tipEl.hidden = true;
+  }
+
+  document.querySelectorAll(".info-tip").forEach((btn) => {
+    btn.innerHTML = INFO_ICON_SVG;
+    btn.setAttribute("aria-expanded", "false");
+    btn.addEventListener("mouseenter", () => {
+      if (pinnedBtn && pinnedBtn !== btn) return;
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => showTip(btn, false), 90);
+    });
+    btn.addEventListener("mouseleave", () => {
+      clearTimeout(hoverTimer);
+      if (pinnedBtn !== btn) hideTip(false);
+    });
+    btn.addEventListener("focus", () => showTip(btn, false));
+    btn.addEventListener("blur", () => {
+      if (pinnedBtn === btn) pinnedBtn = null;
+      hideTip(true);
+    });
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (pinnedBtn === btn) hideTip(true);
+      else showTip(btn, true);
+    });
+  });
+
+  document.addEventListener("pointerdown", (e) => {
+    if (pinnedBtn && !e.target.closest(".info-tip")) hideTip(true);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && activeBtn) hideTip(true);
+  });
+  mainEl?.addEventListener("scroll", () => {
+    if (!activeBtn || tipEl.hidden) return;
+    const r = activeBtn.getBoundingClientRect();
+    // 图标滚入标题栏遮挡区（高于 .main 可视顶边）或超出视口底部时立即收起，防浮层悬停在标题栏上
+    if (r.top < visibleTop() || r.top > window.innerHeight) {
+      hideTip(true);
+      return;
+    }
+    positionTip(activeBtn);
+  }, { passive: true });
+  window.addEventListener("resize", () => {
+    if (activeBtn && !tipEl.hidden) positionTip(activeBtn);
+  });
+}
+
+const OVERFLOW_PREVIEW_IDS = ["cfg-llm-url", "cfg-llm-model", "cfg-outdir"];
+
+// 仅对非密码单行输入框在文本水平溢出时写入 title，便于悬停看全值且避免泄露密钥。
+function syncOverflowTitle(el) {
+  if (!el) return;
+  if (el.value && el.scrollWidth > el.clientWidth + 1) el.title = el.value;
+  else el.removeAttribute("title");
+}
+
+function syncOverflowTitles() {
+  for (const id of OVERFLOW_PREVIEW_IDS) syncOverflowTitle($(id));
+}
+
+// 隐藏视图下 DOM 宽度（scrollWidth / clientWidth）均为 0，故同时在切入设置页、加载配置及悬停/聚焦时重算。
+function bindOverflowTitles() {
+  for (const id of OVERFLOW_PREVIEW_IDS) {
+    const el = $(id);
+    if (!el) continue;
+    const sync = () => syncOverflowTitle(el);
+    el.addEventListener("input", sync);
+    el.addEventListener("mouseenter", sync);
+    el.addEventListener("focus", sync);
+  }
+  window.addEventListener("resize", syncOverflowTitles);
+}
+
 window.addEventListener("DOMContentLoaded", async () => {
   try {
     bindTheme();
     bindPasswordToggles();
+    bindInfoTips();
+    bindOverflowTitles();
     bindOutputDirActions();
     bindSidebarStatusClick();
     bindFetchModels();

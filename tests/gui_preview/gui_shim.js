@@ -4,28 +4,30 @@ const _bs = String.fromCharCode(92);
 
 // ?empty：空队列演示态（README 预览图用）
 const EMPTY = new URLSearchParams(location.search).has("empty");
-// ?fontnull：FontList 返回 null（Go nil 切片的 JSON 形态），回归 v1.0.1 修复
+// ?fontnull：FontList 返回 null（Go nil 切片的 JSON 形态），回归 FontList 返回 null 时的前端兼容
 const FONTNULL = new URLSearchParams(location.search).has("fontnull");
 // ?updatefail：CheckUpdate 抛错（reject），覆盖检查更新失败路径
 const UPDATEFAIL = new URLSearchParams(location.search).has("updatefail");
+// MOCK_VERSION 由 overlay_server.mjs 从 internal/version/version.go 动态注入；孤立打开时回退占位
+const MOCK_VERSION = window.__APP_VERSION__ || "v0.0.0";
 
 const MOCK_TASKS = [
   {
-    id: "T0", code: "K003", kind: "md",
+    id: "T0", code: "K003", kind: "md", source_lang: "en",
     source_path: "D:" + _bs + "Demo" + _bs + "Library" + _bs + "K003_example.md",
     status: "等待", stage: "等待处理",
     done: 0, total: 0, failed: 0, refs_kept: 0,
     out_pdf: "", zh_md: "", work_dir: "", err: "",
   },
   {
-    id: "T1", code: "L044", kind: "md",
+    id: "T1", code: "L044", kind: "md", source_lang: "en",
     source_path: "D:" + _bs + "Demo" + _bs + "Library" + _bs + "L044_example.md",
     status: "翻译中", stage: "翻译中",
     done: 12, total: 34, failed: 0, refs_kept: 0,
     out_pdf: "", zh_md: "", work_dir: "", err: "",
   },
   {
-    id: "T2", code: "L001", kind: "pdf",
+    id: "T2", code: "L001", kind: "pdf", source_lang: "en",
     source_path: "D:" + _bs + "Demo" + _bs + "Library" + _bs + "L001_example.pdf",
     status: "完成", stage: "完成",
     done: 37, total: 37, failed: 0, refs_kept: 26,
@@ -34,7 +36,7 @@ const MOCK_TASKS = [
     work_dir: "D:" + _bs + "Demo" + _bs + "Library" + _bs + "L001", err: "",
   },
   {
-    id: "T3", code: "L016", kind: "pdf",
+    id: "T3", code: "L016", kind: "pdf", source_lang: "en",
     source_path: "D:" + _bs + "Demo" + _bs + "Library" + _bs + "L016_example.pdf",
     status: "失败", stage: "解析中",
     done: 0, total: 0, failed: 0, refs_kept: 0,
@@ -80,7 +82,7 @@ const MOCK_CFG = {
   user_fonts: [],
 };
 
-// Persist a detached mock configuration across reloads, with injectable failures/delays.
+// 将模拟配置持久化在当前会话中，并支持注入保存失败与延迟。
 const cloneMock = v => JSON.parse(JSON.stringify(v));
 const savedMock = sessionStorage.getItem("literature-settings-mock");
 if (savedMock) Object.assign(MOCK_CFG, JSON.parse(savedMock));
@@ -93,11 +95,25 @@ const waitMock = () => new Promise(r => setTimeout(r,mockState.delay));
 const cleanMock = s => String(s || "").trim().replace(/^"|"$/g, "").replace(/^bearer\s+/i, "").trim();
 const mockApp = {
   QueueList: async () => TASKS,
-  QueueAddPDF: async () => [],
+  QueueAddPDF: async (paths, mode) => {
+    if (mode === "export") throw new Error("导出模式仅支持 MD 文件");
+    if (mode === "translate") throw new Error("翻译模式跳过解析，仅收 MD；PDF 请用自动档");
+    for (const p of paths || []) {
+      TASKS.push({id:"T"+Date.now()+Math.random(),code:"X002",kind:"pdf",mode:"auto",source_lang:"en",source_path:p,status:"等待",stage:"待开始",done:0,total:0,failed:0,refs_kept:0,out_pdf:"",zh_md:"",work_dir:"",err:""});
+    }
+    return [];
+  },
+  InspectMDFiles: async (paths) => (paths || []).map((p) => {
+    const zh = /中文|_zh/.test(p);
+    return { path: p, name: p.split(/[\\/]/).pop(), is_chinese: zh, cjk_ratio: zh ? 0.45 : 0.0 };
+  }),
   QueueAddMD: async (paths, mode) => {
     for (const p of paths || []) {
-      const zh = /中文|_zh/.test(p) || mode === "export";
-      TASKS.push({id:"T"+Date.now()+Math.random(),code:"X001",kind:mode === "export" || zh ? "export":"md",mode:mode || "auto",source_path:p,status:"等待",stage:"待开始",done:0,total:0,failed:0,refs_kept:0,out_pdf:"",zh_md:"",work_dir:"",err:""});
+      const zh = /中文|_zh/.test(p);
+      const kind = mode === "export" ? "export" : mode === "force_translate" ? "md" : (zh && mode !== "translate" ? "export" : "md");
+      if (mode === "translate" && zh) throw new Error("翻译模式仅收英文 MD；中文 MD 请用导出");
+      const taskMode = mode === "force_translate" ? "translate" : (mode || "auto");
+      TASKS.push({id:"T"+Date.now()+Math.random(),code:"X001",kind,mode:taskMode,source_lang:zh?"zh":"en",source_path:p,status:"等待",stage:"待开始",done:0,total:0,failed:0,refs_kept:0,out_pdf:"",zh_md:"",work_dir:"",err:""});
     }
     return [];
   },
@@ -145,10 +161,10 @@ const mockApp = {
     const models=cloneMock(mockState.models || ["glm-4.6","glm-5.3-flash","glm-5.3","deepseek-v3"]);
     mockState.calls.push({method:"models",url,key}); await waitMock(); return models;
   },
-  Version: async () => "v1.4.3",
+  Version: async () => MOCK_VERSION,
   CheckUpdate: async () => UPDATEFAIL
     ? Promise.reject("无法连接 GitHub（检查网络后重试）: Get \"https://api.github.com/repos/Pet-Max/Literature-Translation/releases/latest\": dial tcp 203.0.113.9:443: i/o timeout")
-    : {has_update:false,current:"v1.4.3",latest:"v1.4.3",url:""},
+    : {has_update:false,current:MOCK_VERSION,latest:MOCK_VERSION,url:""},
   IronRules: async () => MOCK_IRON,
   GeneralRules: async () => MOCK_GENERAL,
   PickFiles: async () => [],

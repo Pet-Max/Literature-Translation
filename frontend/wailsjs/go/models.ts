@@ -116,6 +116,7 @@ export namespace app {
 	    code: string;
 	    kind: string;
 	    mode: string;
+	    source_lang?: string;
 	    source_path: string;
 	    status: string;
 	    stage: string;
@@ -143,6 +144,7 @@ export namespace app {
 	        this.code = source["code"];
 	        this.kind = source["kind"];
 	        this.mode = source["mode"];
+	        this.source_lang = source["source_lang"];
 	        this.source_path = source["source_path"];
 	        this.status = source["status"];
 	        this.stage = source["stage"];
@@ -177,6 +179,24 @@ export namespace app {
 		    }
 		    return a;
 		}
+	}
+	export class MDFileInfo {
+	    path: string;
+	    name: string;
+	    is_chinese: boolean;
+	    cjk_ratio: number;
+
+	    static createFrom(source: any = {}) {
+	        return new MDFileInfo(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.path = source["path"];
+	        this.name = source["name"];
+	        this.is_chinese = source["is_chinese"];
+	        this.cjk_ratio = source["cjk_ratio"];
+	    }
 	}
 	export class UpdateInfo {
 	    has_update: boolean;

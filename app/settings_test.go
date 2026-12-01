@@ -249,7 +249,7 @@ func TestRulesDraftAndIncompleteGlossaryPersist(t *testing.T) {
 	if len([]rune(*a.GetConfig().Rules.Presets[0].DraftText)) != 4100 {
 		t.Fatal("draft truncated")
 	}
-	// Updating the active name alone preserves every applied version and draft.
+	// 仅更新激活预设名时，保留各预设已应用正文与草稿。
 	if _, err := a.UpdateSettings(patchJSON(t, `{"rules":{"active":"demo"}}`)); err != nil {
 		t.Fatal(err)
 	}

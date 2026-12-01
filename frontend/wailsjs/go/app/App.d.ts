@@ -31,6 +31,8 @@ export function GetLogTail():Promise<Array<app.LogLine>>;
 
 export function IronRules():Promise<string>;
 
+export function InspectMDFiles(arg1:Array<string>):Promise<Array<app.MDFileInfo>>;
+
 export function OpenPath(arg1:string):Promise<void>;
 
 export function PickDirectory():Promise<string>;

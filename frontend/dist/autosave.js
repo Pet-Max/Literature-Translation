@@ -326,7 +326,7 @@ async function checkConfigRecovery() {
   const panel = $("config-recovery");
   panel.hidden = state.ready;
   $("config-recovery-message").textContent = state.message || "";
-  for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button')) el.disabled = settingsRecoveryBlocked;
+  for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button:not(.info-tip)')) el.disabled = settingsRecoveryBlocked;
   panel.querySelector('[data-recover="restore_backup"]').disabled = !state.has_backup;
   if (settingsRecoveryBlocked) {
     settingsReady = false;

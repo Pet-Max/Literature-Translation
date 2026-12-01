@@ -102,7 +102,7 @@ func (tr localMinerUTransport) RoundTrip(r *http.Request) (*http.Response, error
 	return tr.base.RoundTrip(r)
 }
 
-// Runs the public PDF entry used by CLI, including parse, translate and local PDF printing.
+// 覆盖 CLI 调用的公开 PDF 全链路入口：解析、翻译与本地 PDF 打印。
 func TestPDFActualPipelineSourceSnapshot(t *testing.T) {
 	t.Setenv("APPDATA", t.TempDir())
 	for _, replace := range []bool{false, true} {

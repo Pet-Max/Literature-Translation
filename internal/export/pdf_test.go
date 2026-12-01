@@ -15,7 +15,7 @@ import (
 func TestPrintUsesOneAdaptedPage(t *testing.T) {
 	d := t.TempDir()
 	html := render.Build(`A valid equation $E=mc^2$.`, render.Options{Title: "single page"})
-	// window.name survives navigation; a second load would discard the adapted DOM.
+	// window.name 在页面跳转间保留；若发生二次加载，会丢弃已适配的 DOM。
 	html = strings.Replace(html, "<head>", `<head><script>window.name=String(Number(window.name||0)+1);</script>`, 1)
 	html = strings.Replace(html, "</body>", `<script>const originalFit=fitWideFormulas;fitWideFormulas=function(){originalFit();if(Number(window.name)>1){window.__renderStats={errors:['page reloaded']};}};</script></body>`, 1)
 	if _, e := PrintPDF(context.Background(), d, html, filepath.Join(d, "single.pdf"), "", nil); e != nil {

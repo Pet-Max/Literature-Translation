@@ -230,7 +230,7 @@ func parsePDF(ctx context.Context, token, pdfPath, modelVersion, language, workD
 		}
 	}
 
-	// Extract and validate only this response, then publish on the same volume.
+	// 仅解压并校验当前响应内容，再在同一磁盘卷内原子发布。
 	if err := os.MkdirAll(workDir, 0755); err != nil {
 		return nil, err
 	}
@@ -587,7 +587,7 @@ func downloadZip(ctx context.Context, url, dir string) error {
 	return nil
 }
 
-// locate accepts one full.md, or one unambiguous Markdown document.
+// locate 仅接受唯一一个 full.md，或目录内唯一明确的 Markdown 文档。
 func locate(dir string) (*Result, error) {
 	var full, all []string
 	err := filepath.Walk(dir, func(p string, info os.FileInfo, err error) error {
@@ -651,7 +651,7 @@ func getJSON(ctx context.Context, token, url string, out *apiResp) error {
 	return err
 }
 
-// Check cancellation while decompressing large entries, not only between files.
+// 解压大条目过程中持续检查上下文取消，而非仅在文件边界检查。
 type contextReader struct {
 	ctx    context.Context
 	reader io.Reader

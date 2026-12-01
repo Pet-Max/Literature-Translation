@@ -2,9 +2,9 @@
 // 版本号来源。
 // 改版本需同步本文件 + wails.json + build/windows/winres.json +
 // build/windows/wails.exe.manifest + build/installer/installer.iss +
-// frontend/dist/index.html，并按 build.bat 头部说明重生成 syso。
+// frontend/dist/index.html + CHANGELOG.md，并按 build.bat 头部说明重生成 syso。
 package version
 
-const Version = "v1.4.3"
+const Version = "v1.4.4"
 
 func Display() string { return Version }

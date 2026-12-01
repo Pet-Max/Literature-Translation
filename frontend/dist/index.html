@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'">
 <title>Literature Translation</title>
-<link rel="stylesheet" href="./styles.css?v=1.4.3">
+<link rel="stylesheet" href="./styles.css?v=1.4.4">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">
@@ -105,8 +105,8 @@
         </div>
       </div>
       <div class="set-card" data-section="service">
-        <h3>服务连接</h3>
-        <div class="card-hint">MinerU 解析与翻译模型的凭据和参数 · 凭据旁的小图标可测试连通 · <a class="mini-link" id="mineru-link" href="https://mineru.net/apiManage/token">前往 API 管理 ↗</a></div>
+        <h3><span class="card-title-group">服务连接<button type="button" class="info-tip" data-tip="MinerU 解析与翻译模型的凭据和参数。凭据框右侧图标可测试连通性" aria-label="服务连接说明"></button></span></h3>
+        <div class="card-sublink"><a class="mini-link" id="mineru-link" href="https://mineru.net/apiManage/token">前往 MinerU API 管理 ↗</a></div>
         <div class="fgrid">
           <label for="cfg-mineru-token">API Token</label><div class="conn-wrap"><input class="in mono has-eye" type="password" id="cfg-mineru-token" placeholder="mineru.net「API 管理」页生成"><button type="button" class="eye-btn" data-toggle-pw="cfg-mineru-token" title="显示/隐藏 Token" aria-label="显示或隐藏 API Token" aria-pressed="false"></button><button class="conn-dot idle" data-conn="mineru" title="测试连接" aria-label="测试 MinerU 连接"><svg class="ecg" viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10H5.9L7.5 6.4L10.1 13.9L11.7 10H18.5"/></svg></button></div>
           <label for="cfg-mineru-mode">解析模式</label><div><select class="in f-ctrl-md" id="cfg-mineru-mode">
@@ -129,42 +129,37 @@
           </div>
           <label for="cfg-llm-conc">并发段数</label><div><select class="in f-ctrl-md" id="cfg-llm-conc">
             <option value="1">1（最稳）</option><option value="3">3（推荐）</option>
-            <option value="5">5（最快）</option><option value="8">8</option>
+            <option value="5">5（高速）</option><option value="8">8（极速 · 易限流）</option>
           </select></div>
         </div>
       </div>
 
       <div class="set-card" data-section="rules">
-        <h3>翻译规则</h3>
-        <div class="card-hint">发给模型的翻译要求，可建多套预设切换 · 编辑自动存草稿，应用后对后续启动的任务生效</div>
+        <h3><span class="card-title-group">翻译规则<button type="button" class="info-tip" data-tip="发给模型的翻译要求，可建多套预设切换。编辑自动存草稿，点「应用到新任务」后对后续启动的任务生效" aria-label="翻译规则说明"></button></span></h3>
         <div class="rule-list" id="rule-list"></div>
         <button class="btn ghost-sm" id="btn-rule-add" style="margin-top:10px">＋ 新建预设</button>
       </div>
 
       <div class="set-card" data-section="glossary">
-        <h3>术语表</h3>
-        <div class="card-hint">原文术语 → 统一译名 · 随每段翻译指令下发，保证全篇译名一致</div>
+        <h3><span class="card-title-group">术语表<button type="button" class="info-tip" data-tip="原文术语 → 统一译名。随每段翻译指令下发，保证全篇译名一致" aria-label="术语表说明"></button></span></h3>
         <div class="glossary" id="glossary-box"></div>
         <button class="btn ghost-sm g-add" id="g-add" style="margin-top:10px">＋ 添加术语</button>
         <button class="btn ghost-sm" id="g-reset" style="margin-top:10px;margin-left:8px" title="清除全部术语，还原为出厂示例">恢复默认</button>
       </div>
 
       <div class="set-card" data-section="layout">
-        <h3>排版选项</h3>
-        <div class="card-hint">译文版面样式、配色与解析损伤修复</div>
+        <h3><span class="card-title-group">排版选项<button type="button" class="info-tip" data-tip="译文版面样式、配色与解析损伤修复设置" aria-label="排版选项说明"></button></span></h3>
         <div class="zhbg-row">
-          <span class="t-name">中文底色</span>
-          <span class="t-desc">页面颜色与文字颜色，正文、标题、目录一起变</span>
+          <span class="t-name">中文底色</span><button type="button" class="info-tip" data-tip="页面颜色与文字颜色，正文、标题、目录一起变" aria-label="中文底色说明"></button>
         </div>
         <div class="swatches" id="zhbg-swatches"></div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-bilingual"><i></i></span>
-          <label for="cfg-bilingual" class="t-name">双语对照</label><span class="t-desc">每段译文下方附英文原文，方便对照</span>
+          <label for="cfg-bilingual" class="t-name">双语对照</label><button type="button" class="info-tip" data-tip="每段译文下方附英文原文，方便对照" aria-label="双语对照说明"></button>
         </div>
         <div class="enbg-row" id="enbg-row" hidden>
           <div class="enbg-line">
-            <span class="t-name">英文底色</span>
-            <span class="t-desc">英文原文的配色，开启双语对照后生效</span>
+            <span class="t-name">英文底色</span><button type="button" class="info-tip" data-tip="英文原文的配色，开启双语对照后生效" aria-label="英文底色说明"></button>
           </div>
           <div class="swatches" id="enbg-swatches"></div>
         </div>
@@ -177,29 +172,28 @@
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-toc"><i></i></span>
-          <label for="cfg-toc" class="t-name">生成目录</label><span class="t-desc">按解析出的标题层级</span>
+          <label for="cfg-toc" class="t-name">生成目录</label><button type="button" class="info-tip" data-tip="按解析出的标题层级生成目录" aria-label="生成目录说明"></button>
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-twocolumn"><i></i></span>
-          <label for="cfg-twocolumn" class="t-name">双栏排版</label><span class="t-desc">接近期刊观感，公式多时建议关闭</span>
+          <label for="cfg-twocolumn" class="t-name">双栏排版</label><button type="button" class="info-tip" data-tip="接近期刊观感，公式多时建议关闭" aria-label="双栏排版说明"></button>
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-skiprefs"><i></i></span>
-          <label for="cfg-skiprefs" class="t-name">参考文献保留原文</label><span class="t-desc">学界惯例，检索入口不翻译</span>
+          <label for="cfg-skiprefs" class="t-name">参考文献保留原文</label><button type="button" class="info-tip" data-tip="学界惯例，检索入口不翻译" aria-label="参考文献保留原文说明"></button>
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-repair"><i></i></span>
-          <label for="cfg-repair" class="t-name">拼写校准</label><span class="t-desc">用原 PDF 词表修复解析损伤（推荐开）</span>
+          <label for="cfg-repair" class="t-name">拼写校准</label><button type="button" class="info-tip" data-tip="用原 PDF 词表修复解析损伤（推荐开启）" aria-label="拼写校准说明"></button>
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-repair-symbols"><i></i></span>
-          <label for="cfg-repair-symbols" class="t-name">符号修复</label><span class="t-desc">修复 |00⟩、公式箭头等符号级损伤（推荐开）</span>
+          <label for="cfg-repair-symbols" class="t-name">符号修复</label><button type="button" class="info-tip" data-tip="修复 |00⟩、公式箭头等符号级损伤（推荐开启）" aria-label="符号修复说明"></button>
         </div>
       </div>
 
       <div class="set-card" data-section="output">
-        <h3>输出</h3>
-        <div class="card-hint">译文 PDF 的正文字体（下方预览）与归档目录</div>
+        <h3><span class="card-title-group">输出<button type="button" class="info-tip" data-tip="译文 PDF 的正文字体（下方预览）与归档目录" aria-label="输出说明"></button></span></h3>
         <div class="fgrid">
           <label for="cfg-font">正文字体</label><div class="inline-btns">
             <select class="in f-ctrl-md" id="cfg-font"></select>
@@ -207,7 +201,7 @@
             <button type="button" class="btn danger" id="font-remove" hidden>删除字体</button>
           </div>
           <label for="cfg-outdir">归档目录</label><div class="inline-btns">
-            <input class="in mono" id="cfg-outdir" placeholder="默认 程序目录\Literature Library">
+            <input class="in mono f-ctrl-md" id="cfg-outdir" placeholder="默认 程序目录\Literature Library">
             <button type="button" class="btn" id="btn-outdir-pick">选择目录</button>
             <button type="button" class="btn" id="btn-outdir-open" title="在资源管理器中打开归档目录">打开</button>
           </div>
@@ -220,8 +214,7 @@
       </div>
 
       <div class="set-card">
-        <h3>关于与更新</h3>
-        <div class="card-hint">手动检查 GitHub 新版本 · 应用内不自动更新，安装包请到 Release 页下载</div>
+        <h3><span class="card-title-group">关于与更新<button type="button" class="info-tip" data-tip="手动检查 GitHub 新版本。应用内不自动更新，安装包请到 Release 页下载" aria-label="关于与更新说明"></button></span></h3>
         <div class="about-row">
           <span class="about-ver"><span class="about-ver-label">当前版本</span><span class="about-ver-num" id="about-version">—</span></span>
           <span class="about-status" id="about-status" aria-live="polite" hidden></span>
@@ -262,8 +255,9 @@
     <div class="m-btns" id="modal-btns"></div>
   </div>
 </div>
+<div class="ui-tooltip" id="ui-tooltip" role="tooltip" hidden></div>
 <script defer src="/assets/katex/katex.min.js"></script>
-<script src="/main.js?v=1.4.3"></script>
-<script src="/autosave.js?v=1.4.3"></script>
+<script src="/main.js?v=1.4.4"></script>
+<script src="/autosave.js?v=1.4.4"></script>
 </body>
 </html>

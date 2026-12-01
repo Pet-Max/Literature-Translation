@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-// AssetHandler serves embedded assets and only registered, local font files.
+// AssetHandler 负责提供内置静态资源，并仅放行已注册的本地用户字体文件。
 func AssetHandler(a *App) http.Handler {
 	embedded := render.AssetHandler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

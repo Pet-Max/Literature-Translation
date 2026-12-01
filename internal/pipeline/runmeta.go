@@ -31,8 +31,8 @@ type runMeta struct {
 	References           int               `json:"references"`
 }
 
-// Only non-secret fields enter the fingerprint and metadata. Presentation-only
-// changes can reuse a complete translation; parse/repair/provider changes cannot.
+// 仅非敏感字段参与指纹与元数据。纯粹排版显示类改动可复用已完成译文；
+// 解析、校准或模型接口类改动则会使旧指纹失效。
 // 红线：新增配置字段参与指纹时，默认值须经 `omitempty` 保持零值省略，以免作废
 // 存量默认配置归档的断点与解析复用资格。
 func (p *Pipeline) configFingerprint() string {
@@ -116,7 +116,7 @@ func (p *Pipeline) beginRun(ctx context.Context, source, md, out string, plan *A
 			progress = filepath.Join(filepath.Dir(progress), old.ProgressFile)
 		}
 	} else if e == nil || !os.IsNotExist(e) {
-		// A damaged new manifest must not grant legacy cache reuse.
+		// 损坏的新版元数据文件不得触发旧版缓存复用。
 		progress = strings.TrimSuffix(progress, ".jsonl") + "-" + fingerprint[:16] + ".jsonl"
 	}
 	m := runMeta{Schema: 2, Build: version.Display(), ConfigFingerprint: fingerprint, ProgressFile: filepath.Base(progress)}

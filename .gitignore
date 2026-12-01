@@ -19,6 +19,7 @@ test-results/
 *.out
 *.prof
 *.log
+*.tmp
 __pycache__/
 *.pyc
 
@@ -32,6 +33,9 @@ go.work.sum
 .codex/
 .cursor/
 .gemini/
+.agents/
+.agent/
+.playwright-mcp/
 
 # ============ 本地文档（仅本机留存，不入库） ============
 /CHANGELOG.md

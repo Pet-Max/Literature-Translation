@@ -88,8 +88,7 @@ func TestLocalResourceArchivesAndBoundaries(t *testing.T) {
 	}
 }
 
-// Only referenced files are copied now; a target below the source cannot
-// trigger the old recursive directory-copy behavior.
+// 现在只拷贝正文实际引用的资源文件；即使目标目录位于源文件下方，也不会触发旧版递归复制整目录的行为。
 func TestNestedResourceArchiveIsFinite(t *testing.T) {
 	d := t.TempDir()
 	md := filepath.Join(d, "source.md")
@@ -173,7 +172,7 @@ func TestRunMetadataGuardsAndFingerprints(t *testing.T) {
 		}
 		p.Cfg = original.Clone()
 	}
-	// Source content, resource bytes, translation bytes and completion all matter.
+	// 源文档内容、源资源字节、译文内容与归档资源字节变更都会使缓存失效。
 	for _, file := range []string{source, filepath.Join(d, "same.png"), plan.ZhMDPath, filepath.Join(plan.ZhMDDir, "same.png")} {
 		old, _ := os.ReadFile(file)
 		os.WriteFile(file, []byte("changed"), 0600)
@@ -210,7 +209,7 @@ func TestRunMetadataGuardsAndFingerprints(t *testing.T) {
 	if _, attempted, _, e := p.ResumeExport(ctx, plan); attempted || e != nil {
 		t.Fatal("legacy archive directly exported", e)
 	}
-	// A known provider change selects independent checkpoint storage.
+	// 模型接口地址变更时应切换到独立的断点文件。
 	writeRunMeta(ctx, metadataPath(plan.ZhMDPath, plan), m)
 	p.Cfg.LLM.BaseURL = "https://changed.invalid/v1"
 	path, e := p.beginRun(ctx, source, source, plan.ZhMDPath, plan)

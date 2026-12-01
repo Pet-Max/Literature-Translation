@@ -24,10 +24,11 @@ const (
 
 // Task 队列中的一个翻译任务。
 type Task struct {
-	ID   string `json:"id"`
-	Code string `json:"code"`
-	Kind string `json:"kind"` // pdf | md | export（仅排版）
-	Mode string `json:"mode"` // 入队时的模式档位：auto | translate | export
+	ID         string `json:"id"`
+	Code       string `json:"code"`
+	Kind       string `json:"kind"`                  // pdf | md | export（仅排版）
+	Mode       string `json:"mode"`                  // 入队时的模式档位：auto | translate | export
+	SourceLang string `json:"source_lang,omitempty"` // 源语言标签：en | zh | ja | ko | scan | ""
 	// 上次失败于「排版中」的任务重试时置位：译文已归档且配置未变则跳过
 	// 解析与翻译仅重导出（不烧 MinerU / LLM 配额）。内部瞬态标记，不下发前端。
 	ResumeExport bool `json:"-"`
@@ -211,11 +212,38 @@ func (q *TaskQueue) PendingCount() int {
 
 // Add 入队一个任务（同源路径去重）。mode 记录入队时的模式档位。
 func (q *TaskQueue) Add(kind, path, mode string) (Task, error) {
+	return q.AddWithLang(kind, path, mode, "")
+}
+
+// AddWithLang 入队一个带语言标签的任务（同源路径去重）。
+// 对尚未启动且无运行痕迹的纯等待任务，允许以最新入队模式覆盖 Kind 与 Mode，并在字段变化时落盘。
+func (q *TaskQueue) AddWithLang(kind, path, mode, sourceLang string) (Task, error) {
 	q.mu.Lock()
 	for _, t := range q.tasks {
 		if t.SourcePath == path && (t.Status == StatusPending || t == q.current) {
+			changed := false
+			if t.SourceLang == "" && sourceLang != "" {
+				t.SourceLang = sourceLang
+				changed = true
+			}
+			isFreshPending := t.Status == StatusPending && t != q.current &&
+				t.WorkDir == "" && t.Done == 0 && t.Total == 0 && t.PauseStage == "" &&
+				(t.Stage == "" || t.Stage == "待开始" || t.Stage == "重新排队")
+			if isFreshPending {
+				if kind != "" && t.Kind != kind {
+					t.Kind = kind
+					changed = true
+				}
+				if mode != "" && t.Mode != mode {
+					t.Mode = mode
+					changed = true
+				}
+			}
 			snapshot := *t
 			q.mu.Unlock()
+			if changed {
+				q.persist()
+			}
 			return snapshot, nil
 		}
 	}
@@ -228,6 +256,7 @@ func (q *TaskQueue) Add(kind, path, mode string) (Task, error) {
 		Code:       code,
 		Kind:       kind,
 		Mode:       mode,
+		SourceLang: sourceLang,
 		SourcePath: path,
 		Status:     StatusPending,
 		Stage:      "待开始",

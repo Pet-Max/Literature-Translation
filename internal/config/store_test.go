@@ -87,7 +87,7 @@ func TestDamagedConfigurationRecovery(t *testing.T) {
 	if !LoadingState().Ready {
 		t.Fatal("reset failed")
 	}
-	// A read failure is also a recovery condition, not an absent configuration.
+	// 读取失败同样属于需要恢复的状态，而不是配置缺失。
 	if e = os.Remove(p); e != nil {
 		t.Fatal(e)
 	}
@@ -109,7 +109,7 @@ func TestOverlongAppliedRulePreserved(t *testing.T) {
 	long := strings.Repeat("中", 4100)
 	c := Default()
 	c.Rules.Presets[0].Text = long
-	// Simulate an existing file rather than applying a new invalid rule.
+	// 模拟已落盘的旧配置文件，而非经配置管理接口写入一条超长规则。
 	b := []byte(`{"rules":{"active":"old","presets":[{"name":"old","text":"` + long + `"}]}}`)
 	if e := os.WriteFile(p, b, 0600); e != nil {
 		t.Fatal(e)

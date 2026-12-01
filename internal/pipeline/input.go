@@ -8,7 +8,7 @@ import (
 	"reflect"
 )
 
-// inputSnapshot owns only temporary task inputs, never the user's source files.
+// inputSnapshot 仅管理任务级的临时输入副本，绝不修改用户的原始输入文件。
 type inputSnapshot struct {
 	Path, original, dir, hash string
 	resources                 map[string]string

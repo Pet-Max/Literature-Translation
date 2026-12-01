@@ -1,12 +1,15 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"literature-translation/internal/config"
 )
@@ -20,6 +23,14 @@ func writeTemp(t *testing.T, dir, name, content string) string {
 	return p
 }
 
+// newTestApp 创建默认配置与空执行器的测试 App 实例。
+func newTestApp() *App {
+	a := &App{}
+	a.cfg.Store(config.Default())
+	a.queue = NewTaskQueue(func(*Task) error { return nil })
+	return a
+}
+
 // TestQueueAddRouting 验证三档模式 × 文件语言的路由表。
 func TestQueueAddRouting(t *testing.T) {
 	dir := t.TempDir()
@@ -27,25 +38,20 @@ func TestQueueAddRouting(t *testing.T) {
 	zhMD := writeTemp(t, dir, "zh.md", "功率谱密度对热流的约束。")
 	pdf := writeTemp(t, dir, "any.pdf", "%PDF-1.4 fake")
 
-	newApp := func() *App {
-		a := &App{}
-		a.cfg.Store(config.Default())
-		a.queue = NewTaskQueue(func(*Task) error { return nil })
-		return a
-	}
+	newApp := newTestApp
 
 	t.Run("auto_en_md_to_translate", func(t *testing.T) {
 		a := newApp()
 		ts, err := a.QueueAddMD([]string{enMD}, "auto")
-		if err != nil || len(ts) != 1 || ts[0].Kind != "md" || ts[0].Mode != "auto" {
-			t.Fatalf("want kind=md auto, got %+v err=%v", ts, err)
+		if err != nil || len(ts) != 1 || ts[0].Kind != "md" || ts[0].Mode != "auto" || ts[0].SourceLang != "en" {
+			t.Fatalf("want kind=md auto source_lang=en, got %+v err=%v", ts, err)
 		}
 	})
 	t.Run("auto_zh_md_to_export", func(t *testing.T) {
 		a := newApp()
 		ts, err := a.QueueAddMD([]string{zhMD}, "auto")
-		if err != nil || len(ts) != 1 || ts[0].Kind != "export" {
-			t.Fatalf("want kind=export, got %+v err=%v", ts, err)
+		if err != nil || len(ts) != 1 || ts[0].Kind != "export" || ts[0].SourceLang != "zh" {
+			t.Fatalf("want kind=export source_lang=zh, got %+v err=%v", ts, err)
 		}
 	})
 	t.Run("translate_zh_md_rejected", func(t *testing.T) {
@@ -54,11 +60,25 @@ func TestQueueAddRouting(t *testing.T) {
 			t.Fatal("翻译档 + 中文 MD 应返回错误")
 		}
 	})
+	t.Run("force_translate_zh_md_allowed", func(t *testing.T) {
+		a := newApp()
+		ts, err := a.QueueAddMD([]string{zhMD}, "force_translate")
+		if err != nil || len(ts) != 1 || ts[0].Kind != "md" || ts[0].Mode != "translate" || ts[0].SourceLang != "zh" {
+			t.Fatalf("want kind=md mode=translate source_lang=zh, got %+v err=%v", ts, err)
+		}
+	})
+	t.Run("inspect_md_files", func(t *testing.T) {
+		a := newApp()
+		infos := a.InspectMDFiles([]string{enMD, zhMD})
+		if len(infos) != 2 || infos[0].IsChinese || !infos[1].IsChinese || infos[1].CJKRatio <= 0.30 {
+			t.Fatalf("unexpected InspectMDFiles output: %+v", infos)
+		}
+	})
 	t.Run("export_en_md_forced_export", func(t *testing.T) {
 		a := newApp()
 		ts, err := a.QueueAddMD([]string{enMD}, "export")
-		if err != nil || len(ts) != 1 || ts[0].Kind != "export" {
-			t.Fatalf("want kind=export (forced), got %+v err=%v", ts, err)
+		if err != nil || len(ts) != 1 || ts[0].Kind != "export" || ts[0].SourceLang != "en" {
+			t.Fatalf("want kind=export (forced) source_lang=en, got %+v err=%v", ts, err)
 		}
 	})
 	t.Run("export_pdf_rejected", func(t *testing.T) {
@@ -73,6 +93,71 @@ func TestQueueAddRouting(t *testing.T) {
 			t.Fatal("翻译档 + PDF 应返回错误（跳过解析，仅收 MD）")
 		}
 	})
+	t.Run("pdf_async_lang_inspection", func(t *testing.T) {
+		a := newApp()
+		enPDF := filepath.Join("..", "samples", "example-document-en.pdf")
+		scanPDF := filepath.Join(dir, "scan.pdf")
+		writeBlankPDF(t, scanPDF)
+		ts, err := a.QueueAddPDF([]string{enPDF, scanPDF}, "auto")
+		if err != nil || len(ts) != 2 {
+			t.Fatalf("QueueAddPDF failed: %v", err)
+		}
+		deadline := time.Now().Add(45 * time.Second)
+		for time.Now().Before(deadline) {
+			list := a.QueueList()
+			if len(list) == 2 && list[0].SourceLang != "" && list[1].SourceLang != "" {
+				if list[0].SourceLang != "en" || list[1].SourceLang != "scan" {
+					t.Fatalf("unexpected source_lang: en=%q scan=%q", list[0].SourceLang, list[1].SourceLang)
+				}
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for async PDF language inspection: %+v", a.QueueList())
+	})
+	t.Run("detect_text_lang", func(t *testing.T) {
+		cases := []struct {
+			name string
+			text string
+			want string
+		}{
+			{"en", "Quantum mechanics in nanoscience and engineering.", "en"},
+			{"zh", "纳米科学与工程中的量子力学研究进展。", "zh"},
+			{"ja", "量子力学における基礎方程式とシュレディンガー方程式について説明する。", "ja"},
+			{"ko", "나노과학 및 공학에서의 양자역학 기초 이론과 응용을 다룬다.", "ko"},
+			{"empty", "12345 --- !?", ""},
+		}
+		for _, c := range cases {
+			if got := detectTextLang(c.text); got != c.want {
+				t.Errorf("%s: detectTextLang=%q want %q", c.name, got, c.want)
+			}
+		}
+	})
+}
+
+// writeBlankPDF 生成无文本层的单页 PDF，模拟扫描件。
+func writeBlankPDF(t *testing.T, path string) {
+	t.Helper()
+	var buf bytes.Buffer
+	var offsets []int
+	obj := func(body string) {
+		offsets = append(offsets, buf.Len())
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", len(offsets), body)
+	}
+	buf.WriteString("%PDF-1.4\n")
+	obj("<< /Type /Catalog /Pages 2 0 R >>")
+	obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>")
+	obj("<< /Length 0 >>\nstream\n\nendstream")
+	xrefStart := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(offsets)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets)+1, xrefStart)
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestQueueClaimsAndCancellation(t *testing.T) {
@@ -285,5 +370,111 @@ func TestPauseNowCancelsCurrent(t *testing.T) {
 	}
 	if _, ok := q4.MutateByID("missing", func(x *Task) {}); ok {
 		t.Fatal("MutateByID should return false for unknown id")
+	}
+}
+
+// TestBackfillRestoredTasks 验证启动补检只处理「等待」任务（跳过已完成/失败任务），
+// 且 MD 补检写入 SourceLang 后会落盘一次。
+func TestBackfillRestoredTasks(t *testing.T) {
+	dir := t.TempDir()
+	pendingMD := writeTemp(t, dir, "pending.md", "Quantum mechanics in nanoscience.")
+	doneMD := writeTemp(t, dir, "done.md", "已完成的历史文献不应在启动时重读。")
+
+	a := newTestApp()
+	var persistCalls atomic.Int32
+	a.queue.onPersist = func([]Task) { persistCalls.Add(1) }
+
+	restored := []Task{
+		{ID: "T_PEND", Code: "P1", Kind: "md", Mode: "auto", SourcePath: pendingMD, Status: StatusTranslating},
+		{ID: "T_DONE", Code: "D1", Kind: "md", Mode: "auto", SourcePath: doneMD, Status: StatusDone},
+	}
+	a.queue.loadTasks(restored)
+	beforeBackfill := persistCalls.Load()
+	a.backfillRestoredTasks(restored)
+
+	if persistCalls.Load() != beforeBackfill+1 {
+		t.Fatalf("MD 补检应触发一次落盘: before=%d after=%d", beforeBackfill, persistCalls.Load())
+	}
+	got := a.QueueList()
+	if got[0].SourceLang != "en" {
+		t.Fatalf("等待中的 MD 任务应补检为 en, got %q", got[0].SourceLang)
+	}
+	if got[1].SourceLang != "" {
+		t.Fatalf("已完成任务应跳过补检, got %q", got[1].SourceLang)
+	}
+}
+
+// TestAddWithLangPendingModeSwitchAndPersist 验证同源未启动任务可随新模式更新 Kind/Mode 并落盘，
+// 而已存在进度或暂停状态的任务保持原路由不被覆盖。
+func TestAddWithLangPendingModeSwitchAndPersist(t *testing.T) {
+	dir := t.TempDir()
+	zhMD := writeTemp(t, dir, "zh.md", "# 中文实验记录\n\n本实验研究了热机量子相干效应。")
+
+	a := newTestApp()
+	var persistCalls atomic.Int32
+	a.queue.onPersist = func([]Task) { persistCalls.Add(1) }
+
+	ts, err := a.QueueAddMD([]string{zhMD}, "auto")
+	if err != nil || len(ts) != 1 || ts[0].Kind != "export" || ts[0].Mode != "auto" {
+		t.Fatalf("首次自动入队中文 MD 应为 export/auto, got=%+v err=%v", ts, err)
+	}
+	beforeSwitch := persistCalls.Load()
+	ts, err = a.QueueAddMD([]string{zhMD}, "force_translate")
+	if err != nil || len(ts) != 1 || ts[0].Kind != "md" || ts[0].Mode != "translate" {
+		t.Fatalf("未启动任务切换为 force_translate 应更新为 md/translate, got=%+v err=%v", ts, err)
+	}
+	if persistCalls.Load() != beforeSwitch+1 {
+		t.Fatalf("未启动任务变更路由应触发落盘: before=%d after=%d", beforeSwitch, persistCalls.Load())
+	}
+
+	// 同源空语言标签补齐时同样应落盘一次
+	if _, ok := a.queue.MutateByID(ts[0].ID, func(x *Task) { x.SourceLang = "" }); !ok {
+		t.Fatal("MutateByID 失败")
+	}
+	beforeLang := persistCalls.Load()
+	if _, err := a.QueueAddMD([]string{zhMD}, "force_translate"); err != nil {
+		t.Fatal(err)
+	}
+	if persistCalls.Load() != beforeLang+1 {
+		t.Fatalf("补齐 SourceLang 应触发落盘: before=%d after=%d", beforeLang, persistCalls.Load())
+	}
+
+	// 已进入执行/暂停阶段的任务不得因重拖被篡改路由
+	if _, ok := a.queue.MutateByID(ts[0].ID, func(x *Task) {
+		x.Stage = "翻译已暂停（已完成 1/10 段）"
+		x.Done = 1
+		x.Total = 10
+		x.WorkDir = filepath.Join(dir, "work")
+	}); !ok {
+		t.Fatal("MutateByID 设置暂停状态失败")
+	}
+	pausedOut, err := a.QueueAddMD([]string{zhMD}, "export")
+	if err != nil || len(pausedOut) != 1 || pausedOut[0].Kind != "md" || pausedOut[0].Mode != "translate" {
+		t.Fatalf("已暂停带进度任务不应被覆盖路由, got=%+v err=%v", pausedOut, err)
+	}
+}
+
+// TestQueueAddPDFSkipsAlreadyInspected 验证重复拖入已完成预检的等待 PDF 时，
+// 去重返回现有任务且不再重复异步抽样写日志。
+func TestQueueAddPDFSkipsAlreadyInspected(t *testing.T) {
+	a := newTestApp()
+	zhPDF := filepath.Join("..", "samples", "example-document-cn.pdf")
+	// 直接经队列预置已完成预检的等待任务，避免首轮异步预检竞态干扰日志计数
+	queued, err := a.queue.AddWithLang("pdf", zhPDF, "auto", "zh")
+	if err != nil {
+		t.Fatalf("预置队列任务失败: %v", err)
+	}
+	if _, ok := a.queue.MutateByID(queued.ID, func(x *Task) { x.Pages = 3 }); !ok {
+		t.Fatal("预置 Pages 失败")
+	}
+	beforeLogs := len(a.GetLogTail())
+	dup, err := a.QueueAddPDF([]string{zhPDF}, "auto")
+	if err != nil || len(dup) != 1 || dup[0].ID != queued.ID {
+		t.Fatalf("重复入队去重失败: %+v err=%v", dup, err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	afterLogs := a.GetLogTail()
+	if len(afterLogs) != beforeLogs {
+		t.Fatalf("已预检的重复 PDF 不应再触发预检日志: before=%d after=%d logs=%+v", beforeLogs, len(afterLogs), afterLogs[beforeLogs:])
 	}
 }

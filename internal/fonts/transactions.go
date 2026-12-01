@@ -70,7 +70,7 @@ func Unregister(name string) error {
 	if err != nil {
 		return err
 	}
-	// Files use unique names; a later import cannot be deleted by this cleanup.
+	// 字体文件使用唯一物理名，此处的清理不会误删后续导入的文件。
 	if err = Remove(file); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("已解绑字体，但清理文件失败: %w", err)
 	}

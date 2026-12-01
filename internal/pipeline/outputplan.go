@@ -175,7 +175,7 @@ func copyFileContext(ctx context.Context, src, dst string) error {
 	return os.Rename(tmp, dst)
 }
 
-// contextReader prevents a large local copy from continuing after cancellation.
+// contextReader 在上下文取消后及时中止大文件本地拷贝。
 type contextReader struct {
 	ctx    context.Context
 	reader io.Reader

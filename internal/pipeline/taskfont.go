@@ -8,9 +8,8 @@ import (
 	"path/filepath"
 )
 
-// PrepareTask snapshots config and the selected font while writers are locked.
-// CLI flags are retained when refresh is false. Close releases only this task's
-// private temporary directory, never the shared font library.
+// PrepareTask 在写入锁保护下固定配置与所选字体快照；refresh 为 false 时
+// 保留 CLI 覆盖参数。Close 仅释放当前任务的私有临时目录，不触碰共享字体库。
 func (p *Pipeline) PrepareTask(refresh bool) error {
 	return config.WithSnapshot(func(latest *config.Config) error {
 		if refresh {

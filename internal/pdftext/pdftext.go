@@ -1,7 +1,7 @@
 // Package pdftext 抽取 PDF 文本层（PDFium，webassembly 内嵌运行时）。
 //
 // 在进程内抽取文本，不依赖外部解释器。
-// 用于语言预检与拼写校准：原文本层是干净参照。
+// 用于入队预检（页数与语言抽样）与拼写校准：原文本层是干净参照。
 //
 // 文本抽取遵循以下规范：
 //   - 逐页抽取后以 "\n" 连接；
@@ -19,8 +19,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/klippa-app/go-pdfium"
+	"github.com/klippa-app/go-pdfium/references"
 	"github.com/klippa-app/go-pdfium/requests"
 	"github.com/klippa-app/go-pdfium/webassembly"
 )
@@ -49,31 +51,161 @@ func ensurePool() error {
 	return poolErr
 }
 
-// PageCount 返回 PDF 页数。不依赖文本层：扫描件同样可数。
-// 供超限预检使用（MinerU 单次解析 ≤200 页 / ≤200MB）。
-func PageCount(pdfPath string) (int, error) {
+// withDocument 初始化 PDFium WASM 实例池并打开指定 PDF，把句柄与总页数传给回调后自动清理资源。
+func withDocument(pdfPath string, fn func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error) error {
 	if err := ensurePool(); err != nil {
-		return 0, err
+		return err
 	}
 	pdfBytes, err := os.ReadFile(pdfPath)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	instance, err := pool.GetInstance(2 * time.Minute)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer instance.Close()
 	doc, err := instance.OpenDocument(&requests.OpenDocument{File: &pdfBytes})
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer instance.FPDF_CloseDocument(&requests.FPDF_CloseDocument{Document: doc.Document})
 	count, err := instance.FPDF_GetPageCount(&requests.FPDF_GetPageCount{Document: doc.Document})
 	if err != nil {
-		return 0, err
+		return err
 	}
-	return count.PageCount, nil
+	return fn(instance, doc.Document, count.PageCount)
+}
+
+// extractPageText 抽取单页 PDF 的原生文本层内容；若该页无字符则返回空串。
+func extractPageText(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, idx int) (string, error) {
+	page, err := instance.FPDF_LoadPage(&requests.FPDF_LoadPage{Document: doc, Index: idx})
+	if err != nil {
+		return "", err
+	}
+	defer instance.FPDF_ClosePage(&requests.FPDF_ClosePage{Page: page.Page})
+	textPage, err := instance.FPDFText_LoadPage(&requests.FPDFText_LoadPage{
+		Page: requests.Page{ByReference: &page.Page},
+	})
+	if err != nil {
+		return "", err
+	}
+	defer instance.FPDFText_ClosePage(&requests.FPDFText_ClosePage{TextPage: textPage.TextPage})
+	nChars, err := instance.FPDFText_CountChars(&requests.FPDFText_CountChars{TextPage: textPage.TextPage})
+	if err != nil {
+		return "", err
+	}
+	if nChars.Count <= 0 {
+		return "", nil
+	}
+	got, err := instance.FPDFText_GetText(&requests.FPDFText_GetText{
+		TextPage: textPage.TextPage, StartIndex: 0, Count: nChars.Count,
+	})
+	if err != nil {
+		return "", err
+	}
+	return got.Text, nil
+}
+
+// normalizeText 按包规范合并多页文本：统一换行、还原连字、替换 U+0338= 为 ≠，并还原 U+FFFE 断词。
+func normalizeText(pages []string) string {
+	// pdfium 行尾为 \r\n；统一为 \n
+	text := strings.ReplaceAll(strings.Join(pages, "\n"), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	// 连字码点还原；CM 字体还会把 ≠ 映射为"组合删除符+等号"，一并归一
+	text = ligatures.Replace(text)
+	text = strings.ReplaceAll(text, "\u0338=", "\u2260")
+	// pdfium 的行尾断词合并标记还原为 "-\n"
+	text = strings.ReplaceAll(text, "\uFFFE", "-\n")
+	return text
+}
+
+// PageCount 返回 PDF 页数。不依赖文本层：扫描件同样可数。
+// 供超限预检使用（MinerU 单次解析 ≤200 页 / ≤200MB）。
+func PageCount(pdfPath string) (int, error) {
+	var pages int
+	err := withDocument(pdfPath, func(_ pdfium.Pdfium, _ references.FPDF_DOCUMENT, pageCount int) error {
+		pages = pageCount
+		return nil
+	})
+	return pages, err
+}
+
+const (
+	// InspectPDF 的提前停止阈值：至少采满 3 个非空页且累计至少 4000 个非空白字符后
+	// 即可稳定判定语言，避免对长篇文献无谓继续抽样。
+	inspectMinNonEmptyPages = 3
+	inspectMinNonSpaceRunes = 4000
+)
+
+// InspectPDF 在单次打开文档中返回总页数与前部/中部抽样文本，供入队时
+// 同时预估分片与识别文献语言（扫描件或纯图 PDF 返回空串）。
+func InspectPDF(pdfPath string) (int, string, error) {
+	var pages int
+	var sample string
+	err := withDocument(pdfPath, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error {
+		pages = pageCount
+		if pageCount <= 0 {
+			return nil
+		}
+		indices := samplePageIndices(pageCount)
+		collected := make([]string, 0, len(indices))
+		nonEmptyPages := 0
+		nonSpaceRunes := 0
+		for _, idx := range indices {
+			txt, err := extractPageText(instance, doc, idx)
+			if err != nil {
+				return err
+			}
+			collected = append(collected, txt)
+			pageRunes := 0
+			for _, r := range txt {
+				if !unicode.IsSpace(r) {
+					pageRunes++
+				}
+			}
+			if pageRunes > 0 {
+				nonEmptyPages++
+				nonSpaceRunes += pageRunes
+			}
+			if nonEmptyPages >= inspectMinNonEmptyPages && nonSpaceRunes >= inspectMinNonSpaceRunes {
+				break
+			}
+		}
+		sample = normalizeText(collected)
+		return nil
+	})
+	return pages, sample, err
+}
+
+// samplePageIndices 生成语言预检的抽样页码序列（0 基，去重）：
+// 取前 12 页，总页数超过 12 时追加 1/4、1/2、3/4 处检查点（最多 17 页），兼顾英文前言与正文中文。
+func samplePageIndices(pageCount int) []int {
+	seen := make(map[int]struct{}, 18)
+	indices := make([]int, 0, 18)
+	add := func(idx int) {
+		if idx < 0 || idx >= pageCount {
+			return
+		}
+		if _, ok := seen[idx]; ok {
+			return
+		}
+		seen[idx] = struct{}{}
+		indices = append(indices, idx)
+	}
+	front := 12
+	if pageCount < front {
+		front = pageCount
+	}
+	for i := 0; i < front; i++ {
+		add(i)
+	}
+	if pageCount > front {
+		for _, idx := range []int{pageCount / 4, pageCount/4 + 1, pageCount / 2, pageCount/2 + 1, (3 * pageCount) / 4} {
+			add(idx)
+		}
+	}
+	return indices
 }
 
 // ligatures LaTeX CM 字体的连字码点：文本层里 "effects" 常以 ﬀ (U+FB00)
@@ -86,67 +218,18 @@ var ligatures = strings.NewReplacer(
 
 // ExtractText 抽取 PDF 文本层全文。
 func ExtractText(pdfPath string) (string, error) {
-	if err := ensurePool(); err != nil {
-		return "", err
-	}
-	pdfBytes, err := os.ReadFile(pdfPath)
-	if err != nil {
-		return "", err
-	}
-
-	instance, err := pool.GetInstance(2 * time.Minute)
-	if err != nil {
-		return "", err
-	}
-	defer instance.Close()
-
-	doc, err := instance.OpenDocument(&requests.OpenDocument{File: &pdfBytes})
-	if err != nil {
-		return "", err
-	}
-	defer instance.FPDF_CloseDocument(&requests.FPDF_CloseDocument{Document: doc.Document})
-
-	count, err := instance.FPDF_GetPageCount(&requests.FPDF_GetPageCount{Document: doc.Document})
-	if err != nil {
-		return "", err
-	}
-
-	pages := make([]string, count.PageCount)
-	for i := 0; i < count.PageCount; i++ {
-		page, err := instance.FPDF_LoadPage(&requests.FPDF_LoadPage{Document: doc.Document, Index: i})
-		if err != nil {
-			return "", err
-		}
-		textPage, err := instance.FPDFText_LoadPage(&requests.FPDFText_LoadPage{
-			Page: requests.Page{ByReference: &page.Page},
-		})
-		if err != nil {
-			return "", err
-		}
-		nChars, err := instance.FPDFText_CountChars(&requests.FPDFText_CountChars{TextPage: textPage.TextPage})
-		if err != nil {
-			return "", err
-		}
-		if nChars.Count > 0 {
-			got, err := instance.FPDFText_GetText(&requests.FPDFText_GetText{
-				TextPage: textPage.TextPage, StartIndex: 0, Count: nChars.Count,
-			})
+	var text string
+	err := withDocument(pdfPath, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error {
+		pages := make([]string, pageCount)
+		for i := 0; i < pageCount; i++ {
+			txt, err := extractPageText(instance, doc, i)
 			if err != nil {
-				return "", err
+				return err
 			}
-			pages[i] = got.Text
+			pages[i] = txt
 		}
-		instance.FPDFText_ClosePage(&requests.FPDFText_ClosePage{TextPage: textPage.TextPage})
-		instance.FPDF_ClosePage(&requests.FPDF_ClosePage{Page: page.Page})
-	}
-
-	// pdfium 行尾为 \r\n；统一为 \n
-	text := strings.ReplaceAll(strings.Join(pages, "\n"), "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
-	// 连字码点还原；CM 字体还会把 ≠ 映射为"组合删除符+等号"，一并归一
-	text = ligatures.Replace(text)
-	text = strings.ReplaceAll(text, "\u0338=", "\u2260")
-	// pdfium 的行尾断词合并标记还原为 "-\n"
-	text = strings.ReplaceAll(text, "\uFFFE", "-\n")
-	return text, nil
+		text = normalizeText(pages)
+		return nil
+	})
+	return text, err
 }
