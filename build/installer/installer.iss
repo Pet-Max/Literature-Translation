@@ -4,7 +4,7 @@
 
 #define AppName "Literature Translation"
 #ifndef AppVersion
-#define AppVersion "1.4.4"
+#define AppVersion "1.4.5"
 #endif
 #ifndef PayloadDir
 #define PayloadDir "..\package\Literature-Translation"
@@ -33,8 +33,7 @@ CloseApplications=yes
 DirExistsWarning=no
 
 [Languages]
-; 中文语言包随仓库分发（build\installer\ChineseSimplified.isl）——
-; choco/winget 安装的 Inno 默认语言集不含中文，避免 CI 编译失败
+; 使用仓库内的简体中文语言文件，不依赖构建环境安装的语言包。来源及署名见文件头。
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]

@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'">
 <title>Literature Translation</title>
-<link rel="stylesheet" href="./styles.css?v=1.4.4">
+<link rel="stylesheet" href="./styles.css?v=1.4.5">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">
@@ -108,24 +108,31 @@
         <h3><span class="card-title-group">服务连接<button type="button" class="info-tip" data-tip="MinerU 解析与翻译模型的凭据和参数。凭据框右侧图标可测试连通性" aria-label="服务连接说明"></button></span></h3>
         <div class="card-sublink"><a class="mini-link" id="mineru-link" href="https://mineru.net/apiManage/token">前往 MinerU API 管理 ↗</a></div>
         <div class="fgrid">
-          <label for="cfg-mineru-token">API Token</label><div class="conn-wrap"><input class="in mono has-eye" type="password" id="cfg-mineru-token" placeholder="mineru.net「API 管理」页生成"><button type="button" class="eye-btn" data-toggle-pw="cfg-mineru-token" title="显示/隐藏 Token" aria-label="显示或隐藏 API Token" aria-pressed="false"></button><button class="conn-dot idle" data-conn="mineru" title="测试连接" aria-label="测试 MinerU 连接"><svg class="ecg" viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10H5.9L7.5 6.4L10.1 13.9L11.7 10H18.5"/></svg></button></div>
-          <label for="cfg-mineru-mode">解析模式</label><div><select class="in f-ctrl-md" id="cfg-mineru-mode">
+          <label for="cfg-mineru-token">API Token</label><div class="conn-wrap overflow-field"><input class="in mono has-eye" type="password" id="cfg-mineru-token" placeholder="mineru.net「API 管理」页生成"><button type="button" class="eye-btn" data-toggle-pw="cfg-mineru-token" title="显示/隐藏 Token" aria-label="显示或隐藏 API Token" aria-pressed="false"></button><button class="conn-dot idle" data-conn="mineru" title="测试连接" aria-label="测试 MinerU 连接"><svg class="ecg" viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10H5.9L7.5 6.4L10.1 13.9L11.7 10H18.5"/></svg></button></div>
+          <span class="fgrid-label"><label for="cfg-mineru-mode">解析模式</label><button type="button" class="info-tip" data-tip="PDF 使用 MinerU 的默认语言设置" aria-label="解析模式说明"></button></span><div><select class="in f-ctrl-md" id="cfg-mineru-mode">
             <option value="vlm">精准解析（VLM，公式表格更准）</option>
             <option value="pipeline">快速解析（pipeline，文本层优先）</option>
           </select></div>
-          <label for="cfg-mineru-lang">解析语言</label><div><select class="in f-ctrl-md" id="cfg-mineru-lang">
-            <option value="">英文（默认）</option>
-            <option value="ch">中文 / 中英混排</option>
-            <option value="chinese_cht">繁体中文</option>
-            <option value="japan">日文</option>
-            <option value="korean">韩文</option>
-          </select></div>
-          <label for="cfg-llm-url">模型 API 地址</label><div class="conn-wrap"><input class="in mono" id="cfg-llm-url" placeholder="https://api.deepseek.com"><button class="conn-dot idle" data-conn="llm" title="测试连接" aria-label="测试 LLM 连接"><svg class="ecg" viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10H5.9L7.5 6.4L10.1 13.9L11.7 10H18.5"/></svg></button></div>
-          <label for="cfg-llm-key">API Key</label><div class="pw-wrap"><input class="in mono" type="password" id="cfg-llm-key" placeholder="sk-..."><button type="button" class="eye-btn" data-toggle-pw="cfg-llm-key" title="显示/隐藏 Key" aria-label="显示或隐藏 API Key" aria-pressed="false"></button></div>
+          <label for="cfg-llm-url">模型 API 地址</label><div class="conn-wrap overflow-field"><input class="in mono" id="cfg-llm-url" placeholder="https://api.deepseek.com"><button class="conn-dot idle" data-conn="llm" title="测试连接" aria-label="测试 LLM 连接"><svg class="ecg" viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10H5.9L7.5 6.4L10.1 13.9L11.7 10H18.5"/></svg></button></div>
+          <label for="cfg-llm-key">API Key</label><div class="pw-wrap overflow-field"><input class="in mono" type="password" id="cfg-llm-key" placeholder="sk-..."><button type="button" class="eye-btn" data-toggle-pw="cfg-llm-key" title="显示/隐藏 Key" aria-label="显示或隐藏 API Key" aria-pressed="false"></button></div>
           <label for="cfg-llm-model">模型名</label><div class="inline-btns" style="position:relative">
-            <input class="in mono f-ctrl-md" id="cfg-llm-model" placeholder="deepseek-flash">
-            <button class="btn" id="btn-fetch-models" title="从上游接口拉取可用模型列表">拉取模型</button>
-            <div class="model-pop" id="model-pop" hidden></div>
+            <div class="overflow-field f-ctrl-md"><input class="in mono" id="cfg-llm-model" placeholder="deepseek-flash"></div>
+            <button class="btn" id="btn-fetch-models" aria-controls="model-pop" aria-expanded="false" title="从上游接口拉取可用模型列表">拉取模型</button>
+            <div class="model-pop" id="model-pop" hidden>
+              <div class="mp-head">
+                <div class="mp-search-row">
+                  <div class="mp-search-box">
+                    <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+                    <input type="text" id="model-search" role="combobox" aria-label="搜索模型名称" aria-controls="model-options" aria-expanded="false" aria-autocomplete="list" placeholder="搜索模型名称" autocomplete="off" spellcheck="false">
+                    <button type="button" class="mp-clear" aria-label="清空搜索" hidden>清空</button>
+                  </div>
+                  <button type="button" class="mp-close" aria-label="关闭模型列表">✕</button>
+                </div>
+                <div class="mp-count" role="status" aria-atomic="true"></div>
+              </div>
+              <div class="mp-list" id="model-options" role="listbox" aria-label="模型搜索结果"></div>
+              <p class="mp-empty" hidden>未找到匹配的模型</p>
+            </div>
           </div>
           <label for="cfg-llm-conc">并发段数</label><div><select class="in f-ctrl-md" id="cfg-llm-conc">
             <option value="1">1（最稳）</option><option value="3">3（推荐）</option>
@@ -201,7 +208,7 @@
             <button type="button" class="btn danger" id="font-remove" hidden>删除字体</button>
           </div>
           <label for="cfg-outdir">归档目录</label><div class="inline-btns">
-            <input class="in mono f-ctrl-md" id="cfg-outdir" placeholder="默认 程序目录\Literature Library">
+            <div class="overflow-field f-ctrl-md"><input class="in mono" id="cfg-outdir" placeholder="默认 程序目录\Literature Library"></div>
             <button type="button" class="btn" id="btn-outdir-pick">选择目录</button>
             <button type="button" class="btn" id="btn-outdir-open" title="在资源管理器中打开归档目录">打开</button>
           </div>
@@ -257,7 +264,7 @@
 </div>
 <div class="ui-tooltip" id="ui-tooltip" role="tooltip" hidden></div>
 <script defer src="/assets/katex/katex.min.js"></script>
-<script src="/main.js?v=1.4.4"></script>
-<script src="/autosave.js?v=1.4.4"></script>
+<script src="/main.js?v=1.4.5"></script>
+<script src="/autosave.js?v=1.4.5"></script>
 </body>
 </html>

@@ -58,3 +58,8 @@ nul/
 /config.json
 /queue.json
 /Literature Library/
+.settings-*
+.queue-*
+
+# ============ 本机私有资料（文献、证书、手工打包等，不入库） ============
+/.local/

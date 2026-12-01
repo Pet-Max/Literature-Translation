@@ -92,7 +92,7 @@ func (p *Pipeline) parseOne(ctx context.Context, pdfPath, workDir string, onStat
 	if p.parseOneFn != nil { // 测试注入钩子
 		return p.parseOneFn(ctx, pdfPath, workDir, onState)
 	}
-	return mineru.ParsePDF(ctx, p.Cfg.MinerU.Token, pdfPath, p.Cfg.MinerU.ModelVersion, p.Cfg.MinerU.Language, workDir, onState)
+	return mineru.ParsePDF(ctx, p.Cfg.MinerU.Token, pdfPath, p.Cfg.MinerU.ModelVersion, workDir, onState)
 }
 
 // parseBatch 批量解析默认实现（宽容模式：条目级失败不中止批次）。
@@ -100,7 +100,7 @@ func (p *Pipeline) parseBatch(ctx context.Context, pdfPaths []string, workDir st
 	if p.parseBatchFn != nil { // 测试注入钩子
 		return p.parseBatchFn(ctx, pdfPaths, workDir, onState)
 	}
-	return mineru.ParseFilesBatch(ctx, p.Cfg.MinerU.Token, pdfPaths, p.Cfg.MinerU.ModelVersion, p.Cfg.MinerU.Language, workDir, onState)
+	return mineru.ParseFilesBatch(ctx, p.Cfg.MinerU.Token, pdfPaths, p.Cfg.MinerU.ModelVersion, workDir, onState)
 }
 
 // SegmentFailure 最终翻译失败的段落（engine.SegmentFailure 的别名：
@@ -418,8 +418,7 @@ func (p *Pipeline) TranslateMD(ctx context.Context, mdPath, outPDFOverride strin
 		return nil, err
 	}
 	defer input.Close()
-	// 职责分离红线：SourceHash 必须始终锚定未修改的原始源文件（禁止覆写 input.Path），
-	// InputHash 锚定结构规整后的实际待译件（归档为 plan.EnMDPath），避免 finishRun 错判文件变更。
+	// 规整结果写入另一个文件：SourceHash 核对原始快照，InputHash 核对实际待译输入。
 	translateInput := input.Path
 	if rawMD, rerr := os.ReadFile(input.Path); rerr == nil {
 		if norm, _ := repair.NormalizeStructure(string(rawMD)); norm != string(rawMD) {

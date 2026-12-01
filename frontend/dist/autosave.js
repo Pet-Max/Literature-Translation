@@ -13,7 +13,6 @@ let closingSettings = false;
 const settingsComposing = new Set();
 const settingsFields = {
   "cfg-mineru-token": ["service", "mineru.token"], "cfg-mineru-mode": ["service", "mineru.model_version"],
-  "cfg-mineru-lang": ["service", "mineru.language"],
   "cfg-llm-url": ["service", "llm.base_url"], "cfg-llm-key": ["service", "llm.api_key"],
   "cfg-llm-model": ["service", "llm.model"], "cfg-llm-conc": ["service", "llm.concurrency"],
   "cfg-bilingual": ["layout", "export.bilingual"], "cfg-toc": ["layout", "export.toc"],
@@ -44,7 +43,6 @@ function settingsFieldValue(id) {
   const el = $(id);
   if (el.type === "checkbox") return el.checked;
   if (id === "cfg-llm-conc") return Number(el.value);
-  if (id === "cfg-mineru-lang" && el.value.trim().toLowerCase() === "en") return "";
   return el.value;
 }
 function initSettingsBaseline() {
@@ -258,6 +256,9 @@ async function closeWithSettings() {
 }
 function bindAutosave() {
   document.addEventListener("compositionstart", (e) => {
+    // 仅跟踪写入设置的控件；临时搜索不影响设置保存状态。
+    if (!Object.hasOwn(settingsFields, e.target.id) &&
+        !e.target.matches("#glossary-box input[data-gi], #rule-list textarea[data-rtext], #rule-list input.prename")) return;
     const section = e.target.closest(".set-card[data-section]")?.dataset.section;
     if (!section) return;
     settingsComposing.add(e.target);
@@ -326,7 +327,8 @@ async function checkConfigRecovery() {
   const panel = $("config-recovery");
   panel.hidden = state.ready;
   $("config-recovery-message").textContent = state.message || "";
-  for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button:not(.info-tip)')) el.disabled = settingsRecoveryBlocked;
+  for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button:not(.info-tip, #btn-fetch-models)')) el.disabled = settingsRecoveryBlocked;
+  modelPicker.setRecoveryBlocked(settingsRecoveryBlocked);
   panel.querySelector('[data-recover="restore_backup"]').disabled = !state.has_backup;
   if (settingsRecoveryBlocked) {
     settingsReady = false;

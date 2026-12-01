@@ -502,17 +502,8 @@ func TestRecoveryBlocksBackendAndFontResources(t *testing.T) {
 	}
 }
 
-func TestMinerULanguagePatchAndFontRemove(t *testing.T) {
+func TestFontRemove(t *testing.T) {
 	a := settingsApp(t)
-	c, err := a.UpdateSettings(patchJSON(t, `{"mineru":{"language":"ch"}}`))
-	if err != nil || c.MinerU.Language != "ch" {
-		t.Fatalf("language patch failed: %+v err=%v", c, err)
-	}
-	c, err = a.UpdateSettings(patchJSON(t, `{"mineru":{"language":""}}`))
-	if err != nil || c.MinerU.Language != "" {
-		t.Fatalf("language reset failed: %+v err=%v", c, err)
-	}
-
 	const source = `C:\Windows\Fonts\simhei.ttf`
 	if _, err := os.Stat(source); err != nil {
 		t.Skip("no local CJK font fixture")

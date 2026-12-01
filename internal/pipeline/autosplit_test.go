@@ -3,6 +3,7 @@ package pipeline
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -414,6 +415,59 @@ func TestRetryIncrementalRecovery(t *testing.T) {
 	}
 	if part2Calls != 4 { // 3 轮失败 + 1 次成功（批量逐轮重试）
 		t.Fatalf("片 2 调用次数不符（期望 4），实际 %d", part2Calls)
+	}
+}
+
+func TestSplitRecoveryChecksParserMode(t *testing.T) {
+	for _, scenario := range []string{"different mode", "legacy cache without mode"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := context.Background()
+			rec := &parseRecorder{failPart2: 1}
+			pl := newSplitTestPipeline(t, rec)
+			root := t.TempDir()
+			src, parseDir := filepath.Join(root, "book.pdf"), filepath.Join(root, "parse")
+			writeTestPDF(t, src, 250)
+			if _, err := pl.parseForTask(ctx, src, parseDir); err == nil {
+				t.Fatal("expected interrupted parse after the first part")
+			}
+			if scenario == "different mode" {
+				pl.Cfg.MinerU.ModelVersion = "pipeline"
+			} else {
+				// v1.4.4 identified cuts and parts without recording the parser mode.
+				srcHash := fileSHA256(src)
+				legacyPlan := fmt.Sprintf(`{"src_hash":%q,"cuts":[%d]}`, srcHash, splitPagesPerPart)
+				if err := os.WriteFile(filepath.Join(parseDir, splitPlanFile), []byte(legacyPlan), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				files, err := filepath.Glob(filepath.Join(parseDir, "parts", "part-001", "result-*", "part-fingerprint.txt"))
+				if err != nil || len(files) != 1 {
+					t.Fatalf("first part fingerprint: %v, %v", files, err)
+				}
+				legacyHash := sha256.Sum256([]byte(fmt.Sprintf("%s|1|%d", srcHash, splitPagesPerPart)))
+				if err := os.WriteFile(files[0], []byte(fmt.Sprintf("%x", legacyHash)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			rec.batchCalls, rec.failPart2 = nil, 1
+			if _, err := pl.parseForTask(ctx, src, parseDir); err == nil {
+				t.Fatal("expected second interrupted parse")
+			}
+			if len(rec.batchCalls) != 3 || !strings.HasPrefix(filepath.Base(rec.batchCalls[0]), "probe-") ||
+				!strings.HasPrefix(filepath.Base(rec.batchCalls[1]), "part-001") {
+				t.Fatalf("expected a fresh probe and both uploads, got %v", rec.batchCalls)
+			}
+
+			rec.batchCalls = nil
+			res, err := pl.parseForTask(ctx, src, parseDir)
+			if err != nil {
+				t.Fatalf("same-mode resume failed: %v", err)
+			}
+			if len(rec.batchCalls) != 1 || !strings.HasPrefix(filepath.Base(rec.batchCalls[0]), "part-002") {
+				t.Fatalf("expected the same mode to upload only the missing part, got %v", rec.batchCalls)
+			}
+			assertContiguousRanges(t, partMarkerRanges(t, mustRead(t, res.MDPath)), 250)
+		})
 	}
 }
 

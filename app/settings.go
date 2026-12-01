@@ -19,7 +19,6 @@ type SettingsPatch struct {
 	MinerU *struct {
 		Token        *string `json:"token"`
 		ModelVersion *string `json:"model_version"`
-		Language     *string `json:"language"`
 	} `json:"mineru,omitempty"`
 	LLM *struct {
 		BaseURL     *string `json:"base_url"`

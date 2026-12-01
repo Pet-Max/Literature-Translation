@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,57 @@ func TestFirstLoadEnvironmentAndLegacyRules(t *testing.T) {
 	if e != nil || !strings.Contains(c.Rules.ActiveText(), "legacy supplement") {
 		t.Fatal("missing preset field lost old supplement", e)
 	}
+}
+
+func TestLegacyMinerULanguageDiscardedOnNormalSave(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	path, err := Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := []byte(`{"mineru":{"language":"chinese_cht","model_version":"pipeline","token":"demo-token"},"llm":{"model":"demo-model","api_key":"demo-key","concurrency":3}}`)
+	if err := os.WriteFile(path, legacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(c *Config, concurrency int) {
+		t.Helper()
+		if c.MinerU.ModelVersion != "pipeline" || c.MinerU.Token != "demo-token" ||
+			c.LLM.Model != "demo-model" || c.LLM.APIKey != "demo-key" || c.LLM.Concurrency != concurrency {
+			t.Fatal("legacy config lost unrelated settings")
+		}
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(cfg, 3)
+	if b, err := os.ReadFile(path); err != nil || !bytes.Equal(b, legacy) {
+		t.Fatalf("loading must not rewrite the legacy file: %v", err)
+	}
+
+	_, err = Update(func(c *Config) error { c.LLM.Concurrency = 5; return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted struct{ MinerU map[string]json.RawMessage }
+	if err = json.Unmarshal(b, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := persisted.MinerU["language"]; exists {
+		t.Fatal("normal save retained the retired field")
+	}
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(cfg, 5)
 }
 
 func TestDamagedConfigurationRecovery(t *testing.T) {

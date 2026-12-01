@@ -9,5 +9,5 @@ rem then regenerate and commit the syso BEFORE tagging - release workflow checks
 rem   go run github.com/tc-hib/go-winres@latest make --in build/windows/winres.json --arch amd64
 rem (plain "rsrc -ico ..." regenerates the icon only and would silently drop version info.)
 cd /d "%~dp0.."
-go build -tags desktop,production -ldflags "-H windowsgui" -o "build/bin/Literature-Translation.exe" .
+go build -trimpath -tags desktop,production -ldflags "-H windowsgui" -o "build/bin/Literature-Translation.exe" .
 if %errorlevel%==0 (echo BUILD OK: build\bin\Literature-Translation.exe) else (echo BUILD FAILED)

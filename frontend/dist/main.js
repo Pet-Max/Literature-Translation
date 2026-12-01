@@ -3,6 +3,7 @@ const App = window.go.app.App;
 const rt = window.runtime;
 
 let CFG = null;
+let modelPicker;
 let logFilter = "all";
 let logLines = [];
 const logPending = []; // log:line 事件到达太快时先排队
@@ -35,7 +36,7 @@ function bindNav() {
       document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
       $("view-" + btn.dataset.view).classList.add("active");
       if (btn.dataset.view === "logs") renderLog();
-      if (btn.dataset.view === "settings") syncOverflowTitles();
+      if (btn.dataset.view === "settings") syncOverflowFields();
     });
   });
 }
@@ -539,20 +540,12 @@ async function loadSettings(config = null) {
   CFG.glossary = copySettings(CFG.glossary_rows ?? CFG.glossary ?? []);
   $("cfg-mineru-token").value = CFG.mineru?.token || "";
   $("cfg-mineru-mode").value = CFG.mineru?.model_version || "vlm";
-  // 空串与 "en" 在后端任务指纹（configFingerprint）中等价，统一归一为 "" 以保持默认缓存复用
-  const langSel = $("cfg-mineru-lang");
-  const rawLang = (CFG.mineru?.language || "").trim();
-  const langVal = !rawLang || rawLang.toLowerCase() === "en" ? "" : rawLang;
-  langSel.value = langVal;
-  if (langSel.selectedIndex < 0) {
-    const o = document.createElement("option");
-    o.value = langVal;
-    o.textContent = langVal;
-    langSel.appendChild(o);
-    langSel.value = o.value;
-  }
-  $("cfg-llm-url").value = CFG.llm?.base_url || "";
-  $("cfg-llm-key").value = CFG.llm?.api_key || "";
+  const modelURL = $("cfg-llm-url"), modelKey = $("cfg-llm-key");
+  const url = CFG.llm?.base_url || "", key = CFG.llm?.api_key || "";
+  const credentialsChanged = modelURL.value !== url || modelKey.value !== key;
+  modelURL.value = url;
+  modelKey.value = key;
+  if (credentialsChanged) modelPicker.invalidate();
   $("cfg-llm-model").value = CFG.llm?.model || "";
   const concSel = $("cfg-llm-conc");
   const concurrency = String(CFG.llm?.concurrency || 3);
@@ -580,7 +573,7 @@ async function loadSettings(config = null) {
   await loadFontSection();
   renderGlossary();
   renderRules();
-  syncOverflowTitles();
+  syncOverflowFields();
 }
 
 function renderGlossary() {
@@ -1380,83 +1373,178 @@ function bindCheckUpdate() {
   });
 }
 
-// 拉取模型：从上游 /v1/models 获取列表，弹出带标题栏的可筛选选择框
+// 模型名用于保存配置；弹层内的搜索词只筛选已拉取的模型，互不回写。
 function bindFetchModels() {
   const btn = $("btn-fetch-models");
+  const url = $("cfg-llm-url"), key = $("cfg-llm-key");
   const input = $("cfg-llm-model");
   const pop = $("model-pop");
+  const search = $("model-search");
+  const list = $("model-options");
+  const count = pop.querySelector(".mp-count");
+  const clear = pop.querySelector(".mp-clear");
+  const empty = pop.querySelector(".mp-empty");
+  const idleText = btn.textContent;
   let models = [];
-  let modelVersion = 0;
-  let open = false;
-  let armAt = 0; // 面板打开后延迟武装“点外关闭”，防同一次点击的余波误关
+  let pending = null;
+  let recoveryBlocked = false;
+  let feedbackTimer;
+  let returningFocus = false;
+  let activeOption = null;
 
-  function renderPop(filter) {
-    const f = (filter || "").toLowerCase();
-    const hits = models.filter((m) => !f || m.toLowerCase().includes(f));
-    const cur = input.value.trim();
-    const list = hits.length
-      ? hits.map((m) => `<div class="mp-item${m === cur ? " cur" : ""}" data-m="${escAttr(m)}" title="${escAttr(m)}">${esc(m)}</div>`).join("")
-      : `<div class="mp-empty">没有匹配「${esc(filter)}」的模型</div>`;
-    pop.innerHTML = `<div class="mp-head">
-        <span>共 ${models.length} 个模型 · 点击选择</span>
-        <button class="mp-close" aria-label="关闭">✕</button>
-      </div><div class="mp-list">${list}</div>`;
-    pop.querySelector(".mp-close").addEventListener("click", closePop);
-    pop.querySelectorAll(".mp-item").forEach((it) => {
-      it.addEventListener("click", () => {
-        input.value = it.dataset.m;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-        closePop(); // 不再 focus 输入框：focus 会触发 combobox 重开逻辑，弹层关了又弹回
-      });
-    });
+  function highlight(option) {
+    activeOption?.classList.remove("active");
+    activeOption = option;
+    if (!option) { search.removeAttribute("aria-activedescendant"); return; }
+    option.classList.add("active");
+    search.setAttribute("aria-activedescendant", option.id);
+    option.scrollIntoView({block: "nearest"});
   }
-  function openPop() {
-    open = true;
+  function renderResults() {
+    const filter = search.value.trim().toLowerCase();
+    const loading = pending !== null;
+    const hits = loading ? [] : models.filter(m => !filter || m.toLowerCase().includes(filter));
+    const current = input.value.trim();
+    highlight(null);
+    list.innerHTML = hits.map((m, i) => {
+      const chosen = m === current;
+      return `<div class="mp-item${chosen ? " cur" : ""}" id="model-option-${i}" role="option" aria-selected="${chosen}" data-m="${escAttr(m)}" title="${escAttr(m)}">
+        <span class="mp-name">${esc(m)}</span>${chosen ? '<span class="mp-check" aria-hidden="true">✓</span>' : ""}</div>`;
+    }).join("");
+    list.scrollTop = 0;
+    clear.hidden = search.value === "";
+    count.textContent = loading ? "正在拉取模型…" : `${filter ? `找到 ${hits.length} 个 · ` : ""}共 ${models.length} 个模型`;
+    empty.hidden = loading || hits.length !== 0;
+  }
+  function openPop(focusSearch = false) {
+    search.value = "";
     pop.hidden = false;
-    renderPop(""); // 打开即全量展示；筛选只由用户的键入触发
-    armAt = Date.now() + 300; // 300ms 内的 pointerdown 不视为“点外关闭”
+    btn.setAttribute("aria-expanded", "true");
+    search.setAttribute("aria-expanded", "true");
+    renderResults();
+    if (focusSearch) search.focus({preventScroll: true});
   }
-  function closePop() {
-    open = false;
+  function closePop(returnFocus = false) {
+    if (pop.hidden) return;
+    if (pending) pending.autoOpen = false;
     pop.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+    search.setAttribute("aria-expanded", "false");
+    highlight(null);
+    if (returnFocus) {
+      returningFocus = true;
+      input.focus({preventScroll: true});
+      returningFocus = false;
+    }
+  }
+  function selectModel(option) {
+    input.value = option.dataset.m;
+    closePop(true);
+    input.dispatchEvent(new Event("input", {bubbles: true}));
+  }
+
+  function syncButton() {
+    btn.disabled = recoveryBlocked || pending !== null;
+  }
+  function invalidate() {
+    // 作废的是本地等待状态；旧请求即使晚到也不会再更新界面。
+    pending = null;
+    models = [];
+    closePop();
+    list.replaceChildren();
+    clearTimeout(feedbackTimer);
+    btn.textContent = idleText;
+    syncButton();
+  }
+  function setRecoveryBlocked(blocked) {
+    if (blocked === recoveryBlocked) return;
+    recoveryBlocked = blocked;
+    if (blocked) invalidate();
+    else syncButton();
   }
 
   btn.addEventListener("click", async () => {
-    if (open) { closePop(); return; } // 再点一次 = 收起
-    btn.disabled = true;
-    const old = btn.textContent;
+    if (recoveryBlocked || pending) return;
+    if (!pop.hidden) { closePop(); return; }
+    clearTimeout(feedbackTimer);
+    const request = { url: url.value, key: key.value, autoOpen: true };
+    pending = request;
+    syncButton();
     btn.textContent = "拉取中…";
-    const requestVersion = modelVersion;
+    let fetched, failure = null;
     try {
-      const mine = requestVersion;
-      const url = $("cfg-llm-url").value, key = $("cfg-llm-key").value;
-      const fetched = await App.FetchModelsWithConfig(url, key);
-      if (mine !== modelVersion || url !== $("cfg-llm-url").value || key !== $("cfg-llm-key").value) { btn.disabled = false; btn.textContent = old; return; }
-      models = fetched;
-      localLog("info", `已拉取 ${models.length} 个上游模型`);
-      btn.textContent = `✓ ${models.length} 个`;
-      openPop();
+      fetched = await App.FetchModelsWithConfig(request.url, request.key);
     } catch (e) {
-      if (requestVersion !== modelVersion) { btn.textContent = old; btn.disabled = false; return; }
+      failure = String(e);
+    }
+    if (pending !== request) return;
+    if (request.url !== url.value || request.key !== key.value) { invalidate(); return; }
+    pending = null;
+    syncButton();
+    const focused = document.activeElement;
+    if (failure !== null) {
+      models = [];
+      closePop(pop.contains(focused));
       btn.textContent = "拉取失败";
-      localLog("error", "拉取模型失败：" + e);
-      setTimeout(() => (btn.textContent = old), 1600);
-      btn.disabled = false;
+      localLog("error", "拉取模型失败：" + failure);
+      feedbackTimer = setTimeout(() => { btn.textContent = idleText; }, 1600);
       return;
     }
-    setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 1800);
+    models = fetched;
+    localLog("info", `已拉取 ${models.length} 个上游模型`);
+    btn.textContent = `✓ ${models.length} 个`;
+    feedbackTimer = setTimeout(() => { btn.textContent = idleText; }, 1800);
+    if (!pop.hidden) {
+      // 弹层已打开时只刷新结果，保留搜索词与焦点。
+      renderResults();
+    } else if (request.autoOpen && $("view-settings").classList.contains("active") &&
+        (focused === btn || focused === document.body || focused === input)) {
+      openPop(focused !== input);
+    }
   });
-  ["cfg-llm-url", "cfg-llm-key"].forEach(id => $(id).addEventListener("input", () => {
-    modelVersion++; models = []; closePop();
-  }));
-  input.addEventListener("input", () => { if (open) renderPop(input.value.trim()); });
-  input.addEventListener("focus", () => { if (models.length && !open) openPop(); });
-  document.addEventListener("pointerdown", (e) => {
-    if (!open || Date.now() < armAt) return;
-    if (e.target.closest("#model-pop") || e.target === input || e.target.closest("#btn-fetch-models")) return;
-    closePop();
+  [url, key].forEach(el => el.addEventListener("input", invalidate));
+  input.addEventListener("focus", () => { if (!returningFocus && models.length && pop.hidden) openPop(); });
+  input.addEventListener("input", () => closePop());
+  input.addEventListener("keydown", e => {
+    if (e.key !== "ArrowDown" || e.isComposing || e.keyCode === 229 || !models.length) return;
+    e.preventDefault();
+    if (pop.hidden) openPop(true);
+    else search.focus({preventScroll: true});
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && open) closePop(); });
+  search.addEventListener("input", renderResults);
+  search.addEventListener("keydown", e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === "Enter" && activeOption) {
+      e.preventDefault();
+      selectModel(activeOption);
+    } else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && list.childElementCount) {
+      e.preventDefault();
+      const down = e.key === "ArrowDown";
+      highlight((down ? activeOption?.nextElementSibling : activeOption?.previousElementSibling)
+        || (down ? list.firstElementChild : list.lastElementChild));
+    }
+  });
+  clear.addEventListener("click", () => {
+    search.value = "";
+    search.focus({preventScroll: true});
+    renderResults();
+  });
+  pop.querySelector(".mp-close").addEventListener("click", () => closePop(true));
+  list.addEventListener("click", e => {
+    const option = e.target.closest(".mp-item");
+    if (option) selectModel(option);
+  });
+  function dismissOutside(e) {
+    if (!pop.hidden && !pop.contains(e.target) && e.target !== input && !btn.contains(e.target)) closePop();
+  }
+  document.addEventListener("pointerdown", dismissOutside);
+  document.addEventListener("focusin", dismissOutside);
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape" || pop.hidden || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    closePop(pop.contains(document.activeElement));
+  });
+  return { invalidate, setRecoveryBlocked };
 }
 
 // 主题：默认浅色（light），选择存 localStorage；切换平滑过渡
@@ -1486,6 +1574,7 @@ function bindPasswordToggles() {
       if (!inp) return;
       const show = inp.type === "password";
       inp.type = show ? "text" : "password";
+      syncFieldOverflow(inp);
       btn.innerHTML = show ? EYE_HIDE_SVG : EYE_SHOW_SVG;
       btn.setAttribute("aria-pressed", String(show));
     });
@@ -1658,30 +1747,27 @@ function bindInfoTips() {
   });
 }
 
-const OVERFLOW_PREVIEW_IDS = ["cfg-llm-url", "cfg-llm-model", "cfg-outdir"];
+const OVERFLOW_PREVIEW_IDS = new Set(["cfg-llm-url", "cfg-llm-model", "cfg-outdir"]);
 
-// 仅对非密码单行输入框在文本水平溢出时写入 title，便于悬停看全值且避免泄露密钥。
-function syncOverflowTitle(el) {
-  if (!el) return;
-  if (el.value && el.scrollWidth > el.clientWidth + 1) el.title = el.value;
+function syncFieldOverflow(el) {
+  const overflows = !!el.value && el.scrollWidth > el.clientWidth + 1;
+  el.classList.toggle("is-overflowing", overflows);
+  // 凭据不生成悬停提示，包括以明文显示时。
+  if (overflows && OVERFLOW_PREVIEW_IDS.has(el.id)) el.title = el.value;
   else el.removeAttribute("title");
 }
 
-function syncOverflowTitles() {
-  for (const id of OVERFLOW_PREVIEW_IDS) syncOverflowTitle($(id));
+function syncOverflowFields() {
+  document.querySelectorAll(".overflow-field > input").forEach(syncFieldOverflow);
 }
 
-// 隐藏视图下 DOM 宽度（scrollWidth / clientWidth）均为 0，故同时在切入设置页、加载配置及悬停/聚焦时重算。
-function bindOverflowTitles() {
-  for (const id of OVERFLOW_PREVIEW_IDS) {
-    const el = $(id);
-    if (!el) continue;
-    const sync = () => syncOverflowTitle(el);
-    el.addEventListener("input", sync);
-    el.addEventListener("mouseenter", sync);
-    el.addEventListener("focus", sync);
+// 隐藏视图宽度为 0，故同时在切入设置页、加载配置及尺寸改变时重算。
+function bindOverflowFields() {
+  for (const el of document.querySelectorAll(".overflow-field > input")) {
+    const sync = () => syncFieldOverflow(el);
+    for (const event of ["input", "mouseenter", "focus", "blur"]) el.addEventListener(event, sync);
   }
-  window.addEventListener("resize", syncOverflowTitles);
+  window.addEventListener("resize", syncOverflowFields);
 }
 
 window.addEventListener("DOMContentLoaded", async () => {
@@ -1689,10 +1775,10 @@ window.addEventListener("DOMContentLoaded", async () => {
     bindTheme();
     bindPasswordToggles();
     bindInfoTips();
-    bindOverflowTitles();
+    bindOverflowFields();
     bindOutputDirActions();
     bindSidebarStatusClick();
-    bindFetchModels();
+    modelPicker = bindFetchModels();
     bindConnTests();
     bindCheckUpdate();
     bindTitlebar();

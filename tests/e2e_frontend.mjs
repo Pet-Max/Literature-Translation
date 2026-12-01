@@ -783,56 +783,120 @@ console.log("\n[14] 侧栏服务配置状态");
   await p.close();
 }
 
-// ============ [15] 模型弹层固定标题与列表滚动 ============
-console.log("\n[15] 模型弹层标题贴齐与独立滚动");
+// ============ [15] 模型搜索：布局、键盘与独立保存边界 ============
+console.log("\n[15] 模型搜索、固定标题与独立滚动");
 {
   const p=await browser.newPage({viewport:{width:1040,height:800}});
   const errors=[];p.on("pageerror",e=>errors.push(String(e)));
   await p.goto(PAGE_URL,{waitUntil:"load"});await until(()=>p.evaluate(()=>window.__settingsMock.ready));
   await p.click('.nav-item[data-view="settings"]');
-  const pop=p.locator("#model-pop");
-  const head=pop.locator(".mp-head");
-  const list=pop.locator(".mp-list");
+  const pop=p.locator("#model-pop"), head=pop.locator(".mp-head"), list=pop.locator(".mp-list");
+  const search=pop.getByRole("combobox",{name:"搜索模型名称"}), count=head.locator(".mp-count");
+  const clear=pop.getByRole("button",{name:"清空搜索"}), trigger=p.locator("#btn-fetch-models"), field=p.locator("#cfg-llm-model");
+  const selectedName=await field.inputValue();
   ok("模型弹层初始保持隐藏",await pop.isHidden());
-  await p.evaluate(()=>window.__settingsMock.models=Array.from({length:19},(_,i)=>"demo-model-"+String(i+1).padStart(2,"0")));
-  await p.click("#btn-fetch-models");await until(()=>pop.isVisible());await p.waitForTimeout(250);
-  ok("长列表显示19个模型及对应标题",await pop.locator(".mp-item").count()===19 && (await head.textContent()).includes("共 19 个模型"));
-  const bounds=await pop.boundingBox();
-  const header=await head.boundingBox();
-  const rows=await list.boundingBox();
-  ok("标题背景贴齐弹层顶部及左右内边缘",Math.abs(header.y-bounds.y-1)<1 && Math.abs(header.x-bounds.x-1)<1 && Math.abs(header.width-bounds.width+2)<1);
-  ok("列表从标题分隔线下方开始",Math.abs(rows.y-header.y-header.height)<1);
-  ok("长列表限制弹层总高度",bounds.height<=265);
-  ok("标题文字和关闭按钮保留内部留白",await head.evaluate(el=>{
-    const b=el.getBoundingClientRect(),label=el.querySelector("span").getBoundingClientRect(),close=el.querySelector("button").getBoundingClientRect();
-    return label.left-b.left>=12 && label.top-b.top>=6 && b.right-close.right>=12;
+  await p.evaluate(model=>window.__settingsMock.models=[model,...Array.from({length:19},(_,i)=>"demo-model-"+String(i+1).padStart(2,"0"))],selectedName);
+  await trigger.click();await until(()=>pop.isVisible());
+  await until(()=>search.evaluate(el=>document.activeElement===el));await p.waitForTimeout(250);
+  ok("拉取成功展示全量，并可直接输入搜索",await pop.locator(".mp-item").count()===20 && await count.textContent()==="共 20 个模型" &&
+    await search.evaluate(el=>document.activeElement===el) && await trigger.getAttribute("aria-expanded")==="true");
+  ok("当前模型有勾选标记和无障碍选中状态",await list.getByRole("option",{selected:true}).textContent().then(s=>s.includes(selectedName)) &&
+    await list.locator(".mp-item.cur .mp-check").isVisible());
+  const bounds=await pop.boundingBox(), header=await head.boundingBox(), rows=await list.boundingBox(), fieldBounds=await field.boundingBox();
+  ok("弹层与模型输入框对齐且限制长列表高度",Math.abs(bounds.x-fieldBounds.x)<1 && Math.abs(bounds.width-fieldBounds.width)<1 && bounds.height<=265);
+  ok("固定区贴齐弹层边缘，列表从分隔线下方开始",Math.abs(header.y-bounds.y-1)<1 && Math.abs(header.x-bounds.x-1)<1 &&
+    Math.abs(header.width-bounds.width+2)<1 && Math.abs(rows.y-header.y-header.height)<1);
+  ok("搜索在顶部，计数排在下一行，关闭按钮与搜索同行",await head.evaluate(el=>{
+    const box=el.querySelector(".mp-search-box").getBoundingClientRect(), close=el.querySelector(".mp-close").getBoundingClientRect();
+    const caption=el.querySelector(".mp-count").getBoundingClientRect();
+    return caption.top>box.bottom && Math.abs((close.top+close.height/2)-(box.top+box.height/2))<1 && close.left>box.right;
   }));
   await list.hover();await p.mouse.wheel(0,420);
   await until(()=>list.evaluate(el=>el.scrollTop>0));
   ok("鼠标滚轮只滚动模型列表",await list.evaluate(el=>el.scrollTop>0) && await pop.evaluate(el=>el.scrollTop===0));
   const scrolledHeader=await head.boundingBox();
-  ok("列表滚动时标题位置保持不变",Math.abs(scrolledHeader.y-header.y)<1 && Math.abs(scrolledHeader.height-header.height)<1);
-  ok("滚动条所在列表区域始终位于标题下方",(await list.boundingBox()).y>=scrolledHeader.y+scrolledHeader.height-1);
-  ok("滚动条目不会遮住标题内容",await head.evaluate(el=>{
+  ok("滚动时搜索和计数位置保持不变",Math.abs(scrolledHeader.y-header.y)<1 && Math.abs(scrolledHeader.height-header.height)<1 &&
+    (await list.boundingBox()).y>=scrolledHeader.y+scrolledHeader.height-1);
+  ok("滚动条目不会遮住固定区",await head.evaluate(el=>{
     const b=el.getBoundingClientRect();return document.elementFromPoint(b.left+24,b.top+b.height/2)?.closest(".mp-head")===el;
   }));
+
+  await p.mouse.move(0,0);
   await p.evaluate(()=>applyTheme("light"));await p.waitForTimeout(200);
-  await pop.screenshot({path:"output/playwright/model-picker-light-v8.png"});
+  await search.fill("DEMO-MODEL-0");
+  await pop.screenshot({path:"output/playwright/model-search-light.png"});
   await p.evaluate(()=>applyTheme("dark"));await p.waitForTimeout(200);
-  await pop.screenshot({path:"output/playwright/model-picker-dark-v8.png"});
-  await head.locator(".mp-close").click();
-  ok("列表滚动后关闭按钮仍可操作",await pop.isHidden());
-  await p.locator("#cfg-llm-model").focus();await until(()=>pop.isVisible());
-  await pop.locator('[data-m="demo-model-19"]').click();await p.evaluate(()=>flushSettings());
-  ok("滚动选择末尾模型后关闭并保存",await pop.isHidden() && await p.locator("#cfg-llm-model").inputValue()==="demo-model-19" && await p.evaluate(()=>MOCK_CFG.llm.model==="demo-model-19"));
-  await p.locator("#cfg-llm-model").focus();await until(()=>pop.isVisible());
-  await p.fill("#cfg-llm-model","demo-model-03");
-  ok("新列表结构仍可筛选模型",await pop.locator(".mp-item").count()===1 && await pop.locator(".mp-item").getAttribute("data-m")==="demo-model-03");
-  ok("少量结果按内容收缩且无需滚动",(await pop.boundingBox()).height<150 && await list.evaluate(el=>el.scrollHeight===el.clientHeight));
-  await p.fill("#cfg-llm-model","NO-MATCH");
-  ok("无匹配时保留标题与空结果提示",await head.isVisible() && await list.locator(".mp-empty").count()===1 && await pop.locator(".mp-item").count()===0);
+  await pop.screenshot({path:"output/playwright/model-search-dark.png"});
+  ok("大写片段匹配小写模型，命中数正确并回到列表顶部",await list.getByRole("option").count()===9 &&
+    await count.textContent()==="找到 9 个 · 共 20 个模型" && await list.evaluate(el=>el.scrollTop===0));
+  await search.fill("MODEL-03");
+  ok("单个结果按内容收缩且无需滚动",await list.getByRole("option").count()===1 &&
+    await list.getByRole("option").getAttribute("data-m")==="demo-model-03" && (await pop.boundingBox()).height<150 &&
+    await list.evaluate(el=>el.scrollHeight===el.clientHeight));
+  await search.fill("NO-MATCH");
+  ok("无匹配时显示提示及清空操作",await pop.getByText("未找到匹配的模型").isVisible() && await clear.isVisible() &&
+    await list.getByRole("option").count()===0 && await count.textContent()==="找到 0 个 · 共 20 个模型");
+  await pop.screenshot({path:"output/playwright/model-search-empty-dark.png"});
+  await clear.click();
+  ok("清空搜索恢复全量且焦点回到搜索框",await search.inputValue()==="" && await list.getByRole("option").count()===20 &&
+    await search.evaluate(el=>document.activeElement===el));
+  await search.fill("model-03");await p.waitForTimeout(650); // 越过设置自动保存的 600ms 防抖。
+  ok("搜索与清空不改当前模型、不写配置、不重新拉取",await field.inputValue()===selectedName &&
+    await p.evaluate(()=>window.__settingsMock.calls.filter(c=>c.method==="save").length===0 &&
+      window.__settingsMock.calls.filter(c=>c.method==="models").length===1));
   await p.keyboard.press("Escape");
-  ok("空结果时Esc仍可关闭",await pop.isHidden());
+  ok("Esc 关闭并还焦模型名，不保存搜索词",await pop.isHidden() && await field.evaluate(el=>document.activeElement===el) &&
+    await field.inputValue()===selectedName && await trigger.getAttribute("aria-expanded")==="false");
+  await field.press("ArrowDown");
+  ok("模型名框方向下键可重新打开搜索，查询不残留",await pop.isVisible() && await search.inputValue()==="" &&
+    await search.evaluate(el=>document.activeElement===el));
+  await search.press("ArrowUp");
+  ok("键盘可高亮末尾模型并滚到可见范围",await list.locator(".mp-item.active").getAttribute("data-m")==="demo-model-19" &&
+    await search.getAttribute("aria-activedescendant")===await list.locator(".mp-item.active").getAttribute("id") &&
+    await list.evaluate(el=>el.scrollTop>0));
+  await search.dispatchEvent("keydown",{key:"Enter",bubbles:true,isComposing:true});
+  ok("输入法组合态的 Enter 不意外选择模型",await pop.isVisible() && await field.inputValue()===selectedName);
+  await search.press("Enter");await p.evaluate(()=>flushSettings());
+  ok("Enter 提交高亮模型并关闭，且只保存选中的模型名",await pop.isHidden() && await field.inputValue()==="demo-model-19" &&
+    await p.evaluate(()=>window.__settingsMock.calls.filter(c=>c.method==="save" && c.patch.llm?.model==="demo-model-19").length===1));
+  await field.press("ArrowDown");await head.getByRole("button",{name:"关闭模型列表"}).click();
+  ok("点击关闭不更改已选模型",await pop.isHidden() && await field.inputValue()==="demo-model-19");
+  await field.press("ArrowDown");await p.locator("label[for=cfg-llm-conc]").click({position:{x:5,y:5}});
+  ok("点外关闭不更改已选模型",await pop.isHidden() && await field.inputValue()==="demo-model-19");
+  await field.press("ArrowDown");await p.locator("#cfg-llm-conc").focus();
+  ok("切走焦点时弹层关闭",await pop.isHidden());
+  await field.fill("provider/manual-model");await p.evaluate(()=>flushSettings());
+  ok("模型名仍可以手填接口列表里没有的值",await field.inputValue()==="provider/manual-model" &&
+    await p.evaluate(()=>MOCK_CFG.llm.model==="provider/manual-model"));
+  await p.evaluate(()=>{
+    window.go.app.App.FetchModelsWithConfig=()=>new Promise(resolve=>{ window.finishModelRefresh=resolve; });
+  });
+  await trigger.click();
+  await field.focus();await field.press("ArrowDown");await search.fill("MODEL-03");
+  ok("重新拉取期间不显示旧结果或无匹配提示",await count.textContent()==="正在拉取模型…" &&
+    await list.getByRole("option").count()===0 && await pop.getByText("未找到匹配的模型").isHidden());
+  await search.press("ArrowDown");await search.press("Enter");
+  ok("重新拉取期间不能用键盘提交旧模型",await pop.isVisible() && await field.inputValue()==="provider/manual-model");
+  await p.evaluate(()=>window.finishModelRefresh(["fresh-model-03","fresh-model-09"]));
+  ok("重新拉取后就地刷新，并保留查询与搜索焦点",await until(()=>list.getByRole("option",{name:"fresh-model-03"}).isVisible()) &&
+    await list.getByRole("option").count()===1 && await search.inputValue()==="MODEL-03" && await search.evaluate(el=>document.activeElement===el));
+  await search.press("ArrowDown");await search.press("Enter");await p.evaluate(()=>flushSettings());
+  ok("重新拉取后可正常保存新模型",await pop.isHidden() && await p.evaluate(()=>MOCK_CFG.llm.model==="fresh-model-03"));
+  await field.press("ArrowDown");
+  const saveStatus=p.locator("#save-service");
+  ok("模型搜索开始输入法组合时不会清除已保存提示",await saveStatus.textContent()==="✓ 已保存" &&
+    await search.evaluate(el=>{
+      el.dispatchEvent(new CompositionEvent("compositionstart",{bubbles:true}));
+      return document.getElementById("save-service").textContent==="✓ 已保存";
+    }));
+  await p.evaluate(()=>{
+    const field=document.getElementById("cfg-llm-conc");
+    field.value="5";field.dispatchEvent(new Event("change",{bubbles:true}));
+    return flushSettings();
+  });
+  ok("模型搜索的输入法组合不抑制其他设置的保存提示",await saveStatus.textContent()==="✓ 已保存" &&
+    await p.evaluate(()=>MOCK_CFG.llm.concurrency===5));
+  await search.dispatchEvent("compositionend");
   ok("模型弹层布局回归无运行时错误",errors.length===0,errors.join(" | "));
   await p.close();
 }
@@ -1082,12 +1146,24 @@ console.log("\n[22] UI 布局与新增交互回归");
   ok("日志复制按钮保留在 log-wrap 原位", await p.locator(".log-wrap > #btn-copy-log").count() === 1);
 
   await p.click('.nav-item[data-view="settings"]');
-  await p.selectOption("#cfg-mineru-lang", "ch");
+  const languageControls = p.locator("#cfg-mineru-lang, #mineru-lang-override, #btn-mineru-lang-reset");
+  ok("解析语言入口已移除，精准和快速解析仍可选择，说明标明使用 MinerU 默认语言",
+    await languageControls.count() === 0 &&
+    (await p.locator("#cfg-mineru-mode option").evaluateAll(options => options.map(o => o.value))).join(",") === "vlm,pipeline" &&
+    await p.locator('[aria-label="解析模式说明"]').getAttribute("data-tip") === "PDF 使用 MinerU 的默认语言设置");
+  // 即便旧桥接数据仍带语言字段，界面也不显示、不主动回写该字段。
+  const oldConfigStart = await p.evaluate(() => window.__settingsMock.calls.length);
+  await p.evaluate(async () => { MOCK_CFG.mineru.language = "korean"; await loadSettings(); initSettingsBaseline(); });
+  ok("打开带旧语言的配置时不显示入口，也不触发保存",
+    await languageControls.count() === 0 && await p.evaluate(i => window.__settingsMock.calls.length === i, oldConfigStart));
+  await p.selectOption("#cfg-mineru-mode", "pipeline");
   await p.evaluate(() => flushSettings());
-  ok("MinerU 解析语言自动保存", await p.evaluate(() => MOCK_CFG.mineru.language === "ch"));
-  await p.selectOption("#cfg-mineru-lang", "");
+  ok("保存解析模式的请求不带旧语言字段", await p.evaluate(i => {
+    const saves = window.__settingsMock.calls.slice(i).filter(call => call.method === "save");
+    return saves.length === 1 && saves[0].patch.mineru.model_version === "pipeline" && !Object.hasOwn(saves[0].patch.mineru, "language");
+  }, oldConfigStart));
+  await p.selectOption("#cfg-mineru-mode", "vlm");
   await p.evaluate(() => flushSettings());
-  ok("MinerU 解析语言切回默认清空", await p.evaluate(() => MOCK_CFG.mineru.language === ""));
 
   const pwBtn = p.locator('[data-toggle-pw="cfg-llm-key"]');
   ok("API Key 默认掩码", (await p.locator("#cfg-llm-key").getAttribute("type")) === "password");
@@ -1234,8 +1310,8 @@ console.log("\n[23] UI 精修与交互增强回归");
   await p.click('.nav-item[data-view="settings"]');
   await until(() => p.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
   const alignCheck = await p.evaluate(() => {
-    const labels = [...document.querySelectorAll(".fgrid > label")];
-    const allLeft = labels.length >= 9 && labels.every((l) => getComputedStyle(l).textAlign === "left");
+    const labels = [...document.querySelectorAll(".fgrid > label, .fgrid-label > label")];
+    const allLeft = labels.length === 8 && labels.every((l) => getComputedStyle(l).textAlign === "left");
     const singleLine = labels.every((l) => l.getBoundingClientRect().height <= 24);
     const serviceCard = document.querySelector('.set-card[data-section="service"]');
     const h3Bottom = serviceCard.querySelector("h3").getBoundingClientRect().bottom;
@@ -1261,9 +1337,9 @@ console.log("\n[23] UI 精修与交互增强回归");
   ok("设置页表单标签全部左对齐且单行不折行", alignCheck.allLeft && alignCheck.singleLine, JSON.stringify(alignCheck));
   ok("前往 MinerU API 管理链接文本及位置正确", alignCheck.linkBelowTitle && alignCheck.linkText.includes("前往 MinerU API 管理"), JSON.stringify(alignCheck));
   ok("并发段数选项文案层次完整", JSON.stringify(alignCheck.concOptions) === JSON.stringify(["1（最稳）", "3（推荐）", "5（高速）", "8（极速 · 易限流）"]), JSON.stringify(alignCheck.concOptions));
-  ok("设置说明收进 14 枚 (i) 图标且无分号与末尾标点", alignCheck.tipCount === 14 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
+  ok("15 枚 (i) 说明图标均有图形且提示文案无多余标点", alignCheck.tipCount === 15 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
 
-  const firstTipBtn = p.locator('.set-card[data-section="service"] .info-tip');
+  const firstTipBtn = p.locator('.set-card[data-section="service"] h3 .info-tip');
   await firstTipBtn.evaluate((btn) => {
     window.__tipEvents = [];
     const record = (event) => {
@@ -1279,7 +1355,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   });
   // 每次同时读取显示、定位和辅助属性，失败时保留鼠标/焦点事件顺序。
   const readTipState = () => p.evaluate(() => {
-    const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
+    const btn = document.querySelector('.set-card[data-section="service"] h3 .info-tip');
     const tip = document.getElementById("ui-tooltip");
     const rect = tip.getBoundingClientRect();
     return {
@@ -1359,7 +1435,7 @@ console.log("\n[23] UI 精修与交互增强回归");
     await p.keyboard.press("Escape");
     const clickPoint = await p.evaluate(async () => {
       const main = document.querySelector(".main");
-      const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
+      const btn = document.querySelector('.set-card[data-section="service"] h3 .info-tip');
       main.scrollTop += Math.round(btn.getBoundingClientRect().top - main.getBoundingClientRect().top);
       const delta = btn.getBoundingClientRect().top - main.getBoundingClientRect().top;
       btn.style.transform = `translateY(${0.5 - delta}px)`;
@@ -1395,7 +1471,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   await until(() => p.locator("#ui-tooltip").isVisible());
   await p.evaluate(() => {
     const main = document.querySelector(".main");
-    const btn = document.querySelector('.set-card[data-section="service"] .info-tip');
+    const btn = document.querySelector('.set-card[data-section="service"] h3 .info-tip');
     const mainTop = main.getBoundingClientRect().top;
     const rect = btn.getBoundingClientRect();
     main.scrollTop += Math.ceil(rect.top - mainTop + 10);
@@ -1405,9 +1481,9 @@ console.log("\n[23] UI 精修与交互增强回归");
     (await p.locator("#ui-tooltip").isHidden()) && (await firstTipBtn.getAttribute("aria-describedby")) === null);
   await p.evaluate(() => { document.querySelector(".main").scrollTop = 0; });
 
-  // 5) 9 个设置内容框统一 280px 等宽、长内容单行横向滚动与非密码 title 溢出预览
+  // 5) 设置内容框等高等宽，输出单独左移；长内容可滚动，失焦时有渐隐
   const controlIds = [
-    "cfg-mineru-token", "cfg-mineru-mode", "cfg-mineru-lang",
+    "cfg-mineru-token", "cfg-mineru-mode",
     "cfg-llm-url", "cfg-llm-key", "cfg-llm-model", "cfg-llm-conc",
     "cfg-font", "cfg-outdir",
   ];
@@ -1416,12 +1492,16 @@ console.log("\n[23] UI 精修与交互增强回归");
       const r = document.getElementById(id).getBoundingClientRect();
       return { id, left: Math.round(r.left * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10 };
     });
-    const baseLeft = rects[0].left;
-    const allAligned = rects.every((x) => Math.abs(x.left - baseLeft) <= 1);
-    const all280 = rects.every((x) => Math.abs(x.width - 280) <= 1);
-    return { allAligned, all280, rects };
+    const serviceLeft = rects[0].left;
+    const allAligned = rects.slice(0, -2).every((x) => x.left === serviceLeft) &&
+      rects.slice(-2).every((x) => x.left === serviceLeft - 8);
+    const all280 = rects.every((x) => x.width === 280);
+    const all32 = rects.every((x) => x.height === 32);
+    const buttonGap = document.getElementById("btn-outdir-pick").getBoundingClientRect().left - rects.at(-1).left - 280;
+    return { allAligned, all280, all32, buttonGap, rects };
   }, controlIds);
-  ok("设置页 9 个内容框左缘一致且统一为 280px 等宽", boxCheck.allAligned && boxCheck.all280, JSON.stringify(boxCheck));
+  ok("8 个设置内容框统一为 280×32px，输出框和按钮单独左移 8px",
+    boxCheck.allAligned && boxCheck.all280 && boxCheck.all32 && boxCheck.buttonGap === 10, JSON.stringify(boxCheck));
 
   const longUrl = "https://example.invalid/very/long/openai-compatible/proxy/endpoint/v1/chat/completions";
   const longModel = "claude-sonnet-4-5-20260929-thinking-enterprise-preview-extended";
@@ -1432,6 +1512,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   await p.fill("#cfg-outdir", longDir);
   await p.fill("#cfg-mineru-token", longSecret);
   await p.fill("#cfg-llm-key", longSecret);
+  await p.locator("#cfg-llm-key").blur();
   const overflowCheck = await p.evaluate(() => {
     const checkScrollable = (id) => {
       const el = document.getElementById(id);
@@ -1446,12 +1527,20 @@ console.log("\n[23] UI 精修与交互增强回归");
         value: el.value,
       };
     };
+    const fades = [...document.querySelectorAll(".overflow-field > input")].map(el => {
+      const pseudo = getComputedStyle(el.parentElement, "::after");
+      const end = parseFloat(pseudo.insetInlineEnd);
+      const textPadding = parseFloat(getComputedStyle(el).paddingInlineEnd);
+      return pseudo.content !== "none" && pseudo.backgroundImage.startsWith("linear-gradient") &&
+        pseudo.pointerEvents === "none" && end === textPadding + 1;
+    });
     return {
       url: checkScrollable("cfg-llm-url"),
       model: checkScrollable("cfg-llm-model"),
       outdir: checkScrollable("cfg-outdir"),
       tokenTitle: document.getElementById("cfg-mineru-token").getAttribute("title"),
       keyTitle: document.getElementById("cfg-llm-key").getAttribute("title"),
+      fades,
     };
   });
   ok("超长内容保持单行 280px 不撑宽且可向右滚动查看",
@@ -1461,8 +1550,26 @@ console.log("\n[23] UI 精修与交互增强回归");
     overflowCheck.url.title === longUrl && overflowCheck.model.title === longModel && overflowCheck.outdir.title === longDir &&
     overflowCheck.tokenTitle === null && overflowCheck.keyTitle === null,
     JSON.stringify(overflowCheck));
+  ok("五个输入框的长值失焦时仅在文字末端渐隐，且不拦截指针",
+    overflowCheck.fades.length === 5 && overflowCheck.fades.every(Boolean), JSON.stringify(overflowCheck.fades));
+  const fadeVisible = id => p.locator(id).evaluate(el => getComputedStyle(el.parentElement, "::after").content !== "none");
+  await p.locator("#cfg-outdir").focus();
+  await p.keyboard.press("End");
+  ok("编辑长路径时不渐隐且能移动光标查看末尾", !(await fadeVisible("#cfg-outdir")) &&
+    await p.locator("#cfg-outdir").evaluate(el => el.selectionEnd === el.value.length && el.scrollLeft > 0));
+  await p.locator("#cfg-outdir").blur();
+  ok("长路径失焦后恢复渐隐", await fadeVisible("#cfg-outdir"));
+  for (const id of ["cfg-mineru-token", "cfg-llm-key"]) {
+    const eye = p.locator(`[data-toggle-pw="${id}"]`);
+    await eye.click();
+    ok(`${id} 显示明文后仍不生成悬停预览`, (await p.locator(`#${id}`).getAttribute("type")) === "text" &&
+      (await p.locator(`#${id}`).getAttribute("title")) === null && await fadeVisible(`#${id}`));
+    await eye.click();
+  }
   await p.fill("#cfg-llm-url", "https://api.deepseek.com");
-  ok("内容缩短恢复非溢出后清除 title 提示", (await p.locator("#cfg-llm-url").getAttribute("title")) === null);
+  await p.locator("#cfg-llm-url").blur();
+  ok("短内容失焦也不渐隐、不生成悬停提示",
+    (await p.locator("#cfg-llm-url").getAttribute("title")) === null && !(await fadeVisible("#cfg-llm-url")));
 
   await p.click("#font-import");
   await p.evaluate(() => flushSettings());
@@ -1486,6 +1593,93 @@ console.log("\n[23] UI 精修与交互增强回归");
     JSON.stringify(narrowCheck));
 
   ok("新增精修交互回归无运行时错误", errors.length === 0, errors.join(" | "));
+  await p.close();
+}
+
+// ============ [24] 拉取中的模型弹层关闭后不重开 ============
+console.log("\n[24] 模型拉取期间主动关闭弹层");
+{
+  const p = await browser.newPage({viewport:{width:1040,height:800}});
+  await p.goto(PAGE_URL,{waitUntil:"load"}); await until(()=>p.evaluate(()=>window.__settingsMock.ready));
+  await p.click('.nav-item[data-view="settings"]');
+  const trigger=p.locator("#btn-fetch-models"), field=p.locator("#cfg-llm-model"), pop=p.locator("#model-pop");
+  const search=p.locator("#model-search"), close=pop.getByRole("button",{name:"关闭模型列表"});
+  await trigger.click(); await search.waitFor(); await search.press("Escape");
+  await p.evaluate(()=>{
+    window.go.app.App.FetchModelsWithConfig=()=>new Promise(resolve=>{ window.finishModelDismissal=resolve; });
+  });
+  for (const [name,dismiss] of [
+    ["Esc",()=>search.press("Escape")],
+    ["关闭按钮",()=>close.click()],
+    ["点击弹层外部",()=>p.locator("#view-settings .view-title").click()],
+  ]) {
+    await trigger.click(); await field.focus(); await field.press("ArrowDown");
+    await search.waitFor(); await dismiss(); await pop.waitFor({state:"hidden"});
+    const fresh=`fresh-dismissed-model-${name}`;
+    await p.evaluate(model=>window.finishModelDismissal([model]),fresh);
+    ok(`${name}关闭后，拉取成功只更新缓存`,await until(()=>trigger.isEnabled()) &&
+      await pop.isHidden() && await trigger.getAttribute("aria-expanded")==="false");
+    await field.press("ArrowDown");
+    ok(`${name}关闭后主动打开可见新结果`,await pop.getByRole("option",{name:fresh,exact:true}).isVisible());
+    await search.press("Escape");
+  }
+  await p.close();
+}
+
+// ============ [25] 配置恢复与模型请求隔离 ============
+console.log("\n[25] 恢复配置后旧服务的模型列表与响应失效");
+for (const keyOnly of [false,true]) {
+  const label=keyOnly ? "仅更换 Key" : "更换 API 地址";
+  const p=await browser.newPage({viewport:{width:1040,height:850}});
+  await p.goto(PAGE_URL,{waitUntil:"load"}); await until(()=>p.evaluate(()=>window.__settingsMock.ready));
+  await p.click('.nav-item[data-view="settings"]');
+  const trigger=p.locator("#btn-fetch-models"), field=p.locator("#cfg-llm-model"), pop=p.locator("#model-pop");
+  const search=p.locator("#model-search"), panel=p.locator("#config-recovery");
+  const prior={url:await p.inputValue("#cfg-llm-url"),key:await p.inputValue("#cfg-llm-key")};
+  const next={url:keyOnly ? prior.url : "https://backup-models.example.invalid/v1",key:keyOnly ? "backup-demo-key" : prior.key};
+  await p.evaluate(()=>{ window.__settingsMock.models=["old-service-model"]; });
+  await trigger.click(); await search.waitFor(); await search.press("Escape");
+  await p.evaluate(()=>{
+    window.modelRequests=[];
+    window.go.app.App.FetchModelsWithConfig=(url,key)=>new Promise((resolve,reject)=>window.modelRequests.push({url,key,resolve,reject}));
+  });
+  await trigger.click();
+  await p.evaluate(backup=>{
+    Object.assign(window.__settingsMock,{corrupt:true,hasBackup:true,recoveryConfig:{
+      llm:{...MOCK_CFG.llm,base_url:backup.url,api_key:backup.key,model:"backup-config-model"},
+    }});
+  },next);
+  await p.selectOption("#cfg-llm-conc","5");
+  await panel.waitFor();
+  ok(`${label}：配置待恢复时不能拉取模型`,await trigger.isDisabled());
+  const saves=()=>p.evaluate(()=>window.__settingsMock.calls.filter(c=>c.method==="save").length);
+  const beforeRecovery=await saves();
+  await panel.locator('[data-recover="restore_backup"]').click();
+  await p.waitForFunction(()=>!settingsRecoveryBlocked && settingsReady);
+  await field.focus();
+  ok(`${label}：恢复后不重用旧列表、不自动拉取或保存`,await pop.isHidden() &&
+    await field.inputValue()==="backup-config-model" && await saves()===beforeRecovery &&
+    await p.evaluate(()=>window.modelRequests.length===1 && MOCK_CFG.llm.model==="backup-config-model"));
+  if (await pop.isVisible()) await search.press("Escape");
+  await trigger.click();
+  ok(`${label}：旧请求未完成也能从新配置拉取`,await p.evaluate(expected=>{
+    const request=window.modelRequests[1];
+    return window.modelRequests.length===2 && request.url===expected.url && request.key===expected.key;
+  },next));
+  if (keyOnly) {
+    await p.evaluate(()=>window.modelRequests[0].reject(new Error("过时的模型拉取失败")));
+    ok("过时的失败响应不会结束新请求或覆盖拉取中状态",await trigger.isDisabled() &&
+      await trigger.textContent()==="拉取中…" && await pop.isHidden());
+  }
+  await p.evaluate(()=>window.modelRequests[1].resolve(["new-service-model","new-service-extra"]));
+  const fresh=pop.getByRole("option",{name:"new-service-model",exact:true});
+  ok(`${label}：只显示新配置的模型`,await until(()=>fresh.isVisible()) &&
+    await pop.getByRole("option").count()===2 && await field.inputValue()==="backup-config-model");
+  if (!keyOnly) {
+    await p.evaluate(()=>window.modelRequests[0].resolve(["old-late-model"]));
+    ok("晚到的成功响应不覆盖新列表或按钮提示",await fresh.isVisible() &&
+      await pop.getByRole("option").count()===2 && await trigger.textContent()==="✓ 2 个");
+  }
   await p.close();
 }
 

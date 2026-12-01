@@ -31,27 +31,50 @@ type runMeta struct {
 	References           int               `json:"references"`
 }
 
-// 仅非敏感字段参与指纹与元数据。纯粹排版显示类改动可复用已完成译文；
-// 解析、校准或模型接口类改动则会使旧指纹失效。
-// 红线：新增配置字段参与指纹时，默认值须经 `omitempty` 保持零值省略，以免作废
-// 存量默认配置归档的断点与解析复用资格。
-func (p *Pipeline) configFingerprint() string {
+// runFingerprintInputs 保存影响解析、校准或译文的非敏感配置，不含纯排版设置。
+// 新字段的默认值应保持省略，使已有默认配置的断点和归档仍可复用。
+type runFingerprintInputs struct {
+	Key, Provider, Parser string
+	Spelling, Symbols     bool
+	Lang                  string `json:"Lang,omitempty"` // 仅用于重建旧版指纹；新记录始终省略。
+}
+
+func (p *Pipeline) runFingerprintInputs() runFingerprintInputs {
 	c := p.Cfg
-	lang := strings.TrimSpace(c.MinerU.Language)
-	if lang == "" || strings.EqualFold(lang, "en") {
-		lang = ""
-	}
 	system := engine.BuildSystem(glossaryPairs(c), c.Rules.ActiveText(), "")
-	data, _ := json.Marshal(struct {
-		Key, Provider, Parser string
-		Spelling, Symbols     bool
-		Lang                  string `json:"Lang,omitempty"`
-	}{
-		engine.BuildCacheKey(system, c.Export.Bilingual, c.Translate.SkipReferences, c.LLM.Model),
-		c.LLM.BaseURL, c.MinerU.ModelVersion, c.Repair.Spelling, c.Repair.Symbols, lang,
-	})
+	return runFingerprintInputs{
+		Key:      engine.BuildCacheKey(system, c.Export.Bilingual, c.Translate.SkipReferences, c.LLM.Model),
+		Provider: c.LLM.BaseURL,
+		Parser:   c.MinerU.ModelVersion,
+		Spelling: c.Repair.Spelling,
+		Symbols:  c.Repair.Symbols,
+	}
+}
+
+func (in runFingerprintInputs) fingerprint() string {
+	data, _ := json.Marshal(in)
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:])
+}
+
+func (in runFingerprintInputs) matches(saved, current string) bool {
+	if saved == current {
+		return true
+	}
+	// 旧菜单的语言值只用于匹配历史归档、断点和仅导出重试，不用于新请求或新指纹。
+	// 旧版已将空值和英文归一化，无需另外匹配 "en"。
+	for _, legacy := range [...]string{"ch", "chinese_cht", "japan", "korean"} {
+		in.Lang = legacy
+		if saved == in.fingerprint() {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Pipeline) matchesConfigFingerprint(saved string) bool {
+	in := p.runFingerprintInputs()
+	return in.matches(saved, in.fingerprint())
 }
 
 func metadataPath(out string, plan *ArchivePlan) string {
@@ -108,9 +131,10 @@ func (p *Pipeline) beginRun(ctx context.Context, source, md, out string, plan *A
 	}
 	path := metadataPath(out, plan)
 	old, e := readRunMeta(path)
-	fingerprint := p.configFingerprint()
+	inputs := p.runFingerprintInputs()
+	fingerprint := inputs.fingerprint()
 	if e == nil && (old.Schema == 1 || old.Schema == 2) {
-		if old.ConfigFingerprint != fingerprint {
+		if !inputs.matches(old.ConfigFingerprint, fingerprint) {
 			progress = strings.TrimSuffix(progress, ".jsonl") + "-" + fingerprint[:16] + ".jsonl"
 		} else if old.ProgressFile != "" && filepath.Base(old.ProgressFile) == old.ProgressFile {
 			progress = filepath.Join(filepath.Dir(progress), old.ProgressFile)
@@ -178,11 +202,10 @@ func (p *Pipeline) resumableRun(plan *ArchivePlan) (runMeta, error) {
 	if m.Schema != 2 || !m.Complete || m.Total < 1 || m.Done != m.Total || m.References < 0 || m.References > m.Done {
 		return m, fmt.Errorf("运行元数据未确认全部完成")
 	}
-	if m.ConfigFingerprint != p.configFingerprint() {
+	if !p.matchesConfigFingerprint(m.ConfigFingerprint) {
 		return m, fmt.Errorf("解析、翻译配置已变化")
 	}
-	// 职责分离红线：SourceHash 始终核对 plan.SourcePath（未改动原件），
-	// InputHash 核对结构规整后落盘的实际输入（PDF 与经规整的非 PDF 均优先指向 EnMDPath）。
+	// SourceHash 核对原始文件；InputHash 核对实际用于翻译的输入，优先使用归档 Markdown。
 	h, e := fileHash(plan.SourcePath)
 	if e != nil || h != m.SourceHash {
 		return m, fmt.Errorf("源文件已变化或缺失")
@@ -237,11 +260,10 @@ func (p *Pipeline) reusableArchiveParse(plan *ArchivePlan) bool {
 	if m.Schema != 2 || m.SourceHash == "" || m.InputHash == "" {
 		return false
 	}
-	if m.ConfigFingerprint != p.configFingerprint() {
+	if !p.matchesConfigFingerprint(m.ConfigFingerprint) {
 		return false
 	}
-	// 职责分离红线：SourceHash 始终核对 plan.SourcePath（未改动原件），
-	// InputHash 核对结构规整后落盘的实际输入（PDF 与经规整的非 PDF 均优先指向 EnMDPath）。
+	// 分别核对原始文件（SourceHash）和归档 Markdown（InputHash）。
 	h, e := fileHash(plan.SourcePath)
 	if e != nil || h != m.SourceHash {
 		return false

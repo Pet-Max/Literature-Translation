@@ -288,7 +288,10 @@ body{
 .card-sublink{font-size:11px;color:var(--ink-3);margin-bottom:14px}
 .card-hint{font-size:11px;color:var(--ink-3);margin-bottom:14px}
 .fgrid{display:grid;grid-template-columns:90px 1fr;gap:11px 12px;align-items:center}
-.fgrid > label{font-size:12px;color:var(--ink-3);text-align:left}
+.set-card[data-section="output"] .fgrid{grid-template-columns:82px 1fr}
+.fgrid > label,.fgrid-label{font-size:12px;color:var(--ink-3);text-align:left}
+.fgrid-label{display:flex;align-items:center;gap:4px}
+.fgrid .in{height:32px}
 .in,select.in,textarea.in{
   border:1px solid var(--line-strong);border-radius:10px;
   background:var(--panel-inset);color:var(--ink);
@@ -297,16 +300,22 @@ body{
 }
 .in:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-ring)}
 .in.mono{font-family:var(--f-mono);font-size:11.5px}
-/* 设置页全部输入/下拉控件统一等宽 280px，长文本单行裁剪并在框内横向滚动 */
+/* 服务连接和输出的主控件最大宽度为 280px，单行长文本可在输入框内横向滚动。 */
 .f-ctrl-md,.conn-wrap,.pw-wrap{width:100%;max-width:280px;min-width:0}
 select.in option{background:var(--panel);color:var(--ink)}
 .inline-btns{display:flex;gap:10px;align-items:center}
 .inline-btns .btn{white-space:nowrap;flex:none}
-.inline-btns .in{flex:1;min-width:0}
-/* 密码显隐与连接测试小图标：嵌在输入框内右侧 */
-.conn-wrap,.pw-wrap{position:relative;display:flex}
-.conn-wrap .in,.pw-wrap .in{flex:1;min-width:0;padding-right:36px}
-.conn-wrap .in.has-eye{padding-right:64px}
+.inline-btns > .in,.inline-btns > .overflow-field{flex:1;min-width:0}
+/* 渐隐只盖住文字末端，右侧内边距给显隐与连接测试图标留位 */
+.overflow-field{position:relative;--input-end:12px}
+.conn-wrap,.pw-wrap{display:flex;--input-end:36px}
+.conn-wrap:has(> .has-eye){--input-end:64px}
+.overflow-field > .in{padding-inline-end:var(--input-end);min-width:0}
+.overflow-field:has(> .is-overflowing:not(:focus))::after{
+  content:"";position:absolute;inset-block:3px;inset-inline-end:calc(var(--input-end) + 1px);
+  width:14px;background:linear-gradient(to right,transparent,var(--panel-inset));pointer-events:none;
+}
+@media (forced-colors:active){.overflow-field::after{display:none}}
 .eye-btn{
   position:absolute;right:10px;top:50%;transform:translateY(-50%);
   width:22px;height:22px;border-radius:6px;border:none;background:transparent;
@@ -400,37 +409,48 @@ select.in option{background:var(--panel);color:var(--ink)}
 .pv-line{font-size:14px;line-height:2}
 .preview-block .katex{font-size:1.05em}
 .pv-line.b{font-weight:700}
-/* 拉取模型弹出列表 */
+/* 拉取模型弹出列表：搜索与计数固定，仅结果区滚动。 */
 .model-pop{
-  position:absolute;top:calc(100% + 6px);left:0;z-index:30;min-width:300px;max-width:460px;
+  --mp-row-height:28px;
+  position:absolute;top:calc(100% + 6px);left:0;z-index:30;width:100%;max-width:280px;
   max-height:264px;overflow:hidden;
   background:var(--panel);border:1px solid var(--line-strong);border-radius:12px;
   box-shadow:var(--shadow-glow);
   animation:popIn .22s var(--spring);
 }
 .model-pop:not([hidden]){display:flex;flex-direction:column}
-.mp-list{min-height:0;overflow-y:auto;scrollbar-gutter:stable;padding:6px}
 @keyframes popIn{from{opacity:0;transform:translateY(-6px) scale(.97)}}
-/* 弹层专用滚动条：轨道可见，多模型时可明确滚动 */
+@media(prefers-reduced-motion:reduce){.model-pop{animation:none}}
+.mp-head{flex:none;padding:10px 12px 8px;border-bottom:1px solid var(--line);background:var(--panel)}
+.mp-search-row{display:flex;align-items:center;gap:6px}
+.mp-search-box{
+  display:flex;align-items:center;gap:6px;flex:1;min-width:0;height:32px;padding:0 7px 0 9px;
+  color:var(--ink-3);background:var(--panel-inset);border:1px solid var(--line);border-radius:8px;
+}
+.mp-search-box:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-tint)}
+.mp-search-box svg{width:14px;height:14px;flex:none}
+.mp-search-box input{flex:1;min-width:0;padding:0;border:0;outline:none;background:transparent;color:var(--ink);font:inherit;font-size:12.5px}
+.mp-search-box input::placeholder{color:var(--ink-3);opacity:1}
+.mp-close,.mp-clear{border:0;background:none;color:var(--ink-3);cursor:pointer;border-radius:5px;flex:none}
+.mp-close{width:26px;height:26px;padding:0;font-size:12px}
+.mp-clear{padding:3px 4px;font-size:11px}
+.mp-close:hover,.mp-clear:hover{color:var(--ink);background:var(--hover-1)}
+.mp-count{margin:7px 0 0 2px;font-size:11px;color:var(--ink-3)}
+.mp-list{min-height:0;max-height:calc(6 * var(--mp-row-height) + 10px);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:5px 6px}
+.mp-list:empty{padding:0}
 .mp-list::-webkit-scrollbar{width:10px}
 .mp-list::-webkit-scrollbar-track{background:var(--surface-3);border-radius:99px;margin:6px 0}
 .mp-list::-webkit-scrollbar-thumb{background:var(--ink-3);border-radius:99px;border:2px solid var(--surface-3)}
 .mp-list::-webkit-scrollbar-thumb:hover{background:var(--accent)}
-.mp-head{
-  display:flex;align-items:center;justify-content:space-between;flex:none;
-  font-size:11px;color:var(--ink-3);padding:12px 18px 11px;
-  border-bottom:1px solid var(--line);background:var(--panel);
-}
-.mp-close{border:none;background:none;color:var(--ink-3);cursor:pointer;font-size:12px;padding:2px 5px;border-radius:6px}
-.mp-close:hover{color:var(--bad);background:var(--bad-tint)}
 .mp-item{
-  font-family:var(--f-mono);font-size:11.5px;color:var(--ink-2);
-  padding:7px 12px;border-radius:8px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  display:flex;align-items:center;gap:8px;font-family:var(--f-mono);font-size:11.5px;color:var(--ink-2);
+  height:var(--mp-row-height);padding:0 9px;border-radius:8px;cursor:pointer;
   transition:background .12s ease,color .12s ease;
 }
-.mp-item:hover{background:var(--accent-tint);color:var(--accent)}
-.mp-item.cur{color:var(--accent);font-weight:600}
-.mp-empty{font-size:11.5px;color:var(--ink-3);padding:10px 12px}
+.mp-name{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mp-item:hover,.mp-item.active{background:var(--accent-tint);color:var(--accent)}
+.mp-item.cur,.mp-check{color:var(--accent);font-weight:600}
+.mp-empty{margin:0;text-align:center;font-size:11.5px;color:var(--ink-3);padding:16px 12px 18px}
 
 /* ================= 术语表 ================= */
 .glossary{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--panel-inset)}

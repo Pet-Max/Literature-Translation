@@ -162,22 +162,24 @@ func EstimateParts(pages int, size int64) int {
 	return 1
 }
 
-// splitPlan 切点决策缓存：重试时源文档指纹一致即复用切点，跳过整个
-// 探针阶段（省时省配额）。源文档变化自动失效重探。
+// splitPlan 保存探针切点；源文档与解析模式均一致时复用。
 type splitPlan struct {
-	SrcHash string `json:"src_hash"`
-	Cuts    []int  `json:"cuts"`
+	SrcHash      string `json:"src_hash"`
+	ModelVersion string `json:"model_version"`
+	Cuts         []int  `json:"cuts"`
 }
 
 const splitPlanFile = "autosplit-plan.json"
 
-func loadSplitPlan(parseDir, srcHash string, pages int) []int {
+func loadSplitPlan(parseDir, srcHash, modelVersion string, pages int) []int {
 	data, err := os.ReadFile(filepath.Join(parseDir, splitPlanFile))
 	if err != nil {
 		return nil
 	}
 	var plan splitPlan
-	if json.Unmarshal(data, &plan) != nil || plan.SrcHash != srcHash || len(plan.Cuts) == 0 {
+	// 旧切点未记录模式，不能确认与本次解析一致。
+	if json.Unmarshal(data, &plan) != nil || plan.SrcHash != srcHash ||
+		plan.ModelVersion == "" || plan.ModelVersion != modelVersion || len(plan.Cuts) == 0 {
 		return nil
 	}
 	prev := 0
@@ -190,8 +192,8 @@ func loadSplitPlan(parseDir, srcHash string, pages int) []int {
 	return plan.Cuts
 }
 
-func saveSplitPlan(parseDir, srcHash string, cuts []int) {
-	data, err := json.Marshal(splitPlan{SrcHash: srcHash, Cuts: cuts})
+func saveSplitPlan(parseDir, srcHash, modelVersion string, cuts []int) {
+	data, err := json.Marshal(splitPlan{SrcHash: srcHash, ModelVersion: modelVersion, Cuts: cuts})
 	if err != nil {
 		return
 	}
@@ -201,20 +203,19 @@ func saveSplitPlan(parseDir, srcHash string, cuts []int) {
 // parseOversized 编排：探针定切点（或复用缓存切点）→ 拆片 → 并行批量解析
 // （重试增量恢复）→ 结果合并为单任务 MD。
 func (p *Pipeline) parseOversized(ctx context.Context, pdfPath string, pages int, size int64, parseDir string) (*mineru.Result, error) {
-	// 源文档指纹：片增量恢复与切点缓存共用的身份依据（快照内容 + 页
-	// 区间），与 pdfcpu 产物的字节确定性解耦。
+	// 切点和分片都基于原始快照和本次任务的解析模式进行校验。
 	srcHash := fileSHA256(pdfPath)
+	modelVersion := p.Cfg.MinerU.ModelVersion
 
-	cuts := loadSplitPlan(parseDir, srcHash, pages)
+	cuts := loadSplitPlan(parseDir, srcHash, modelVersion, pages)
 	if cuts != nil {
 		p.logf("复用缓存切点（%d 个），跳过探针", len(cuts))
 	} else {
 		var probeOK bool
 		cuts, probeOK = p.adjustCuts(ctx, pdfPath, computeCuts(pages, size), pages, parseDir)
-		// 探针失败/降级路径不缓存切点：服务恢复后下次重试仍会正常探针，
-		// 降级结果固化会让质量降级永久化
+		// 探针失败时不缓存回退的切点，允许下次重试重新探测。
 		if probeOK {
-			saveSplitPlan(parseDir, srcHash, cuts)
+			saveSplitPlan(parseDir, srcHash, modelVersion, cuts)
 		}
 	}
 
@@ -224,7 +225,7 @@ func (p *Pipeline) parseOversized(ctx context.Context, pdfPath string, pages int
 		return nil, fmt.Errorf("拆分超限 PDF 失败: %w", err)
 	}
 
-	ress, err := p.parsePartsBatch(ctx, parts, srcHash, partsDir)
+	ress, err := p.parsePartsBatch(ctx, parts, srcHash, modelVersion, partsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -427,18 +428,16 @@ func (p *Pipeline) splitRange(ctx context.Context, src string, start, end int, d
 	return nil
 }
 
-// parsePartsBatch 片解析（批量化）：全部待解析片合并为一次 batch 提交，
-// MinerU 服务端并行解析——墙钟时间从「各片之和」变为「最慢片」。失败
-// 片按 partParseRetries 轮次重试（每轮只补失败片），终态错误短路；
-// 已有身份指纹一致的片走增量恢复不重烧。返回各片发布目录与 full.md
-// 内容（按片序）。
-func (p *Pipeline) parsePartsBatch(ctx context.Context, parts []partFile, srcHash, partsDir string) ([]partInput, error) {
+// parsePartsBatch 按批提交待解析分片，保留指纹一致的结果。每轮只重试失败片；
+// 剩余错误均不可重试时停止。结果按分片顺序返回。
+func (p *Pipeline) parsePartsBatch(ctx context.Context, parts []partFile, srcHash, modelVersion, partsDir string) ([]partInput, error) {
 	doneByPart := make([]partInput, len(parts))
+	fingerprints := make([]string, len(parts))
 	pending := map[int]bool{}
 	for i := range parts {
 		partWork := filepath.Join(partsDir, fmt.Sprintf("part-%03d", i+1))
-		fp := partFingerprint(srcHash, parts[i].start, parts[i].end)
-		if md, dir, ok := reusePartResult(partWork, fp); ok {
+		fingerprints[i] = partFingerprint(srcHash, modelVersion, parts[i].start, parts[i].end)
+		if md, dir, ok := reusePartResult(partWork, fingerprints[i]); ok {
 			p.logf("片 %d/%d 已有解析结果，跳过（增量恢复）", i+1, len(parts))
 			doneByPart[i] = partInput{dir: dir, md: md}
 			continue
@@ -503,18 +502,19 @@ func (p *Pipeline) parsePartsBatch(ctx context.Context, parts []partFile, srcHas
 						Message: "MinerU 返回空解析结果"}
 					continue
 				}
-				// 发布目录迁移到 part-NNX/（保持增量恢复的目录结构），
-				// 并写入片身份指纹；迁移失败时原地使用，仅恢复语义弱化
+				// 将结果放到对应分片的目录并写入指纹，供后续重试复用。
 				partWork := filepath.Join(partsDir, fmt.Sprintf("part-%03d", partIdx+1))
 				if err := os.MkdirAll(partWork, 0o755); err != nil {
 					return nil, err
 				}
-				newDir := filepath.Join(partWork, fmt.Sprintf("result-%s", time.Now().Format("20060102150405")))
+				fp := fingerprints[partIdx]
+				// 使用亚秒时间，避免连续发布同一分片时覆盖或撞上已有目录。
+				newDir := filepath.Join(partWork, "result-"+time.Now().Format("20060102150405.000000000"))
 				if rerr := os.Rename(filepath.Dir(results[j].MDPath), newDir); rerr == nil {
 					results[j].MDPath = filepath.Join(newDir, filepath.Base(results[j].MDPath))
 				}
 				if werr := os.WriteFile(filepath.Join(filepath.Dir(results[j].MDPath), "part-fingerprint.txt"),
-					[]byte(partFingerprint(srcHash, parts[partIdx].start, parts[partIdx].end)), 0o644); werr != nil {
+					[]byte(fp), 0o644); werr != nil {
 					lastErrs[partIdx] = werr
 					continue
 				}
@@ -586,10 +586,9 @@ func reusePartResult(partWork, want string) (string, string, bool) {
 	return "", "", false
 }
 
-// partFingerprint 片身份指纹：源文档哈希 + 页区间的 SHA-256（与
-// pdfcpu 产物的字节确定性解耦，同一来源同一区间即同一身份）。
-func partFingerprint(srcHash string, start, end int) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", srcHash, start, end)))
+// partFingerprint 由源文档、解析模式和页区间决定，不依赖切片 PDF 的字节表示。
+func partFingerprint(srcHash, modelVersion string, start, end int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d", srcHash, modelVersion, start, end)))
 	return hex.EncodeToString(sum[:])
 }
 

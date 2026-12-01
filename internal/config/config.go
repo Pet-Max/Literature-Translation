@@ -22,9 +22,8 @@ type Term struct {
 
 // MinerU 配置解析服务。
 type MinerU struct {
-	Token        string `json:"token"`              // mineru.net「API 管理」页自建的 Token
-	ModelVersion string `json:"model_version"`      // "vlm"（精准，默认）或 "pipeline"（快速）
-	Language     string `json:"language,omitempty"` // OCR 源文档语言代码，默认 "en"
+	Token        string `json:"token"`         // mineru.net「API 管理」页自建的 Token
+	ModelVersion string `json:"model_version"` // "vlm"（精准，默认）或 "pipeline"（快速）
 }
 
 // LLM 配置翻译模型，任意 OpenAI 兼容接口。
@@ -461,7 +460,6 @@ func (c *Config) Normalize() {
 	if c.MinerU.ModelVersion != "pipeline" {
 		c.MinerU.ModelVersion = "vlm"
 	}
-	c.MinerU.Language = strings.TrimSpace(c.MinerU.Language)
 	c.LLM.Model = strings.TrimSpace(c.LLM.Model)
 	c.LLM.BaseURL = strings.TrimRight(strings.TrimSpace(c.LLM.BaseURL), "/")
 	if c.LLM.Concurrency < 1 {

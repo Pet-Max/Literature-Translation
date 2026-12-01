@@ -385,7 +385,18 @@ func TestRunPDFPauseResumeAndScannedTablePreserved(t *testing.T) {
 		t.Fatal("翻译暂停后归档英文 MD 应判定为可复用，不得重烧 MinerU")
 	}
 
-	// 第 2 次运行：保持同一配置直接接续，在翻译阶段取消退出，断言不再重复调用 MinerU 解析
+	// 模拟从仍有语言设置的旧版升级：暂停期间的解析结果仍应被二次运行复用。
+	metaPath := metadataPath(plan.ZhMDPath, plan)
+	old, err := readRunMeta(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.ConfigFingerprint, _ = preRetirementFingerprint(t, pl.Cfg, "ch")
+	if err := writeRunMeta(context.Background(), metaPath, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// 第 2 次运行：升级后接续，在翻译阶段取消退出，断言不再重复调用 MinerU 解析
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	defer cancel2()
 	activeCancel.Store(&cancel2)
