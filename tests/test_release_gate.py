@@ -1,8 +1,10 @@
 """Verify release gate decisions without calling GitHub."""
 
 import importlib.util
+import io
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +56,12 @@ class ReleaseGateTests(unittest.TestCase):
                 self.assertEqual(gate.can_reuse(self.SHA), reuse)
                 self.assertIn(f"head_sha={self.SHA}", api.call_args_list[0].args[0])
                 api.assert_called_with("actions/runs/1/attempts/2/jobs", "jobs")
+
+
+    def test_cp1252_stdout_does_not_crash(self):
+        buf = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        with patch.object(sys, "stdout", buf), patch.object(gate, "api_records", return_value=[self.run_record("cancelled")]):
+            self.assertFalse(gate.can_reuse(self.SHA))
 
 
 if __name__ == "__main__":

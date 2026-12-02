@@ -15,7 +15,7 @@ runs:
 
     - name: 发布门禁测试
       shell: pwsh
-      run: python -B tests/test_release_gate.py
+      run: python -X utf8 -B tests/test_release_gate.py
 
     - uses: actions/setup-go@v6
       with:

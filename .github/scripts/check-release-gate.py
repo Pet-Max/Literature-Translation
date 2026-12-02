@@ -16,6 +16,28 @@ POLL_SECONDS = 10
 WAIT_SECONDS = 7 * 60
 
 
+def _ensure_utf8_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _print(message, *, file=None, flush=False):
+    stream = sys.stdout if file is None else file
+    try:
+        print(message, file=stream, flush=flush)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = str(message).encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, file=stream, flush=flush)
+
+
+_ensure_utf8_stdio()
+
+
 class GateError(Exception):
     pass
 
@@ -57,7 +79,7 @@ def can_reuse(sha):
             if found:
                 raise GateError("已找到的主分支检查记录不再可用，停止发布。")
             if waited:
-                print(f"{sha} 没有主分支检查记录，将补跑完整门禁。")
+                _print(f"{sha} 没有主分支检查记录，将补跑完整门禁。")
                 return False
             # 分支和标签同时推送时，给 GitHub 一点时间登记 check。
             time.sleep(POLL_SECONDS)
@@ -73,7 +95,7 @@ def can_reuse(sha):
         status = run.get("status")
         if status == "completed":
             if run.get("conclusion") == "cancelled":
-                print(f"主分支检查已取消，将对发布提交补跑完整门禁：{run_url}")
+                _print(f"主分支检查已取消，将对发布提交补跑完整门禁：{run_url}")
                 return False
             if run.get("conclusion") != "success":
                 raise GateError(f"主分支检查未通过（{run.get('conclusion')}）：{run_url}。请先修复或重跑检查。")
@@ -81,7 +103,7 @@ def can_reuse(sha):
         if status not in ACTIVE:
             raise GateError(f"主分支检查状态异常：{run_url}。")
         if not found:
-            print(f"等待同一提交的主分支检查：{run_url}", flush=True)
+            _print(f"等待同一提交的主分支检查：{run_url}", flush=True)
             found = True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -94,9 +116,9 @@ def can_reuse(sha):
         if job.get("name") in ("Check", "check") and job.get("head_sha") == sha and job.get("conclusion") == "success":
             if any(step.get("name") == CHECK_MARKER and step.get("conclusion") == "success"
                    for step in job.get("steps", [])):
-                print(f"复用已完整检查的提交 {sha}：{run_url}")
+                _print(f"复用已完整检查的提交 {sha}：{run_url}")
                 return True
-    print(f"主分支记录未确认实际检查的提交，将补跑完整门禁：{run_url}")
+    _print(f"主分支记录未确认实际检查的提交，将补跑完整门禁：{run_url}")
     return False
 
 
@@ -106,7 +128,7 @@ def main():
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             output.write(f"reuse_check={str(reuse).lower()}\n")
     except GateError as error:
-        print(f"::error::{error}", file=sys.stderr)
+        _print(f"::error::{error}", file=sys.stderr)
         return 1
     return 0
 
