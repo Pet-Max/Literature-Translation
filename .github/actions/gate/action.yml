@@ -1,4 +1,4 @@
-# 质量门禁（composite action）：check.yml 与 release.yml 共用的唯一门禁实现。
+# 质量门禁（composite action）：Check.yml 与 release.yml 共用的唯一门禁实现。
 # 改门禁步骤只改这个文件。引用前必须先 checkout（本地 action）。
 name: "质量门禁"
 description: "四步：actionlint / go vet / go test（含管线 E2E）/ 前端 E2E"

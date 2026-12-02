@@ -1,4 +1,4 @@
-# check.yml — 质量门工作流：任意分支 push / PR / 手动（可选 ref）。永不发布。
+# Check.yml — 质量门工作流：任意分支 push / PR / 手动（可选 ref）。永不发布。
 # 四步门禁实现在 .github/actions/gate，发布流程需要补跑时也使用它。
 #
 # ── 触发场景对照 ─────────────────────────────────────────────────────
@@ -26,7 +26,8 @@ concurrency:
   cancel-in-progress: true # 同分支并发推送自动取消旧运行
 
 jobs:
-  check:
+  Check:
+    name: Check
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
