@@ -3,6 +3,7 @@ package pipeline
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -52,5 +53,26 @@ func TestFileIsChinese(t *testing.T) {
 	}
 	if FileIsChinese(filepath.Join(dir, "不存在.md")) {
 		t.Error("读不到的文件不应判为中文（放行原则）")
+	}
+}
+
+func TestPDFTextLanguage(t *testing.T) {
+	for _, tc := range []struct {
+		name, text     string
+		chinese, known bool
+	}{
+		{"empty", "", false, false},
+		{"page number", "7", false, false},
+		{"watermark", "Sample — 7", false, false},
+		{"repeated watermark", strings.Repeat("Sample only — 2026\r\n", 20), false, false},
+		{"varying page numbers", "Page 1\nPage 2\nPage 3\nPage 4\nPage 5\nPage 6\nPage 7\nPage 8\nPage 9\nPage 10", false, false},
+		{"English", "The selected chapter describes the research procedure and its experimental results.", false, true},
+		{"Chinese", "这段文字用于判断正文语言。当文档的文本层有足够多的有效文字时，程序应直接辨认正文的语言，无需调用远程解析。", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, known := PDFTextLanguage(tc.text); got != tc.chinese || known != tc.known {
+				t.Fatalf("got chinese=%v known=%v", got, known)
+			}
+		})
 	}
 }

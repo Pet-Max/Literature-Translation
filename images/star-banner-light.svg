@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 68" width="560" height="68" role="img" aria-label="Star Pet-Max/Literature-Translation on GitHub">
+  <defs>
+    <clipPath id="card-clip">
+      <rect x="1" y="1" width="558" height="66" rx="12"/>
+    </clipPath>
+    <filter id="cursor-shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="1.4" flood-color="#000000" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+  <style>
+    .ui { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; }
+    .btn-bg { fill: #ffffff; stroke: #d1d9e0; stroke-width: 1; animation: btnBg 4.8s ease-in-out infinite; }
+    .btn-press { animation: btnPress 4.8s ease-in-out infinite; }
+    .star-outline { animation: showIdle 4.8s ease-in-out infinite; }
+    .star-filled { opacity: 0; animation: starPop 4.8s ease-in-out infinite; }
+    .lbl-idle { animation: showIdle 4.8s ease-in-out infinite; }
+    .lbl-done { opacity: 0; animation: showDone 4.8s ease-in-out infinite; }
+    .ripple { opacity: 0; animation: rippleOut 4.8s ease-out infinite; }
+    .cursor-move { opacity: 0; animation: cursorMove 4.8s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+    .cursor-tap { animation: cursorTap 4.8s ease-in-out infinite; }
+    .sp1 { opacity: 0; animation: sp1 4.8s ease-out infinite; }
+    .sp2 { opacity: 0; animation: sp2 4.8s ease-out infinite; }
+    .sp3 { opacity: 0; animation: sp3 4.8s ease-out infinite; }
+    .sp4 { opacity: 0; animation: sp4 4.8s ease-out infinite; }
+    .sp5 { opacity: 0; animation: sp5 4.8s ease-out infinite; }
+    .sp6 { opacity: 0; animation: sp6 4.8s ease-out infinite; }
+
+    @keyframes btnBg {
+      0%, 24% { fill: #ffffff; stroke: #d1d9e0; }
+      28%, 35% { fill: #f3f4f6; stroke: #b8c1ca; }
+      38%, 41% { fill: #eaeef2; stroke: #b8c1ca; }
+      44%, 56% { fill: #fffbeb; stroke: #e5c463; }
+      62%, 85% { fill: #ffffff; stroke: #d1d9e0; }
+      92%, 100% { fill: #ffffff; stroke: #d1d9e0; }
+    }
+    @keyframes btnPress {
+      0%, 34% { transform: scale(1); }
+      37.5% { transform: scale(0.955); }
+      42% { transform: scale(1.015); }
+      46%, 100% { transform: scale(1); }
+    }
+    @keyframes showIdle {
+      0%, 38% { opacity: 1; }
+      41%, 86% { opacity: 0; }
+      92%, 100% { opacity: 1; }
+    }
+    @keyframes showDone {
+      0%, 38% { opacity: 0; }
+      42%, 86% { opacity: 1; }
+      92%, 100% { opacity: 0; }
+    }
+    @keyframes starPop {
+      0%, 38% { opacity: 0; transform: scale(0.5); }
+      43% { opacity: 1; transform: scale(1.22); }
+      47% { opacity: 1; transform: scale(0.96); }
+      51%, 86% { opacity: 1; transform: scale(1); }
+      92%, 100% { opacity: 0; transform: scale(0.85); }
+    }
+    @keyframes rippleOut {
+      0%, 36% { opacity: 0; transform: scale(0.3); }
+      38% { opacity: 0.45; transform: scale(0.55); }
+      49% { opacity: 0; transform: scale(1.8); }
+      100% { opacity: 0; transform: scale(1.8); }
+    }
+    @keyframes cursorMove {
+      0%, 9% { opacity: 0; transform: translate(54px, 34px); }
+      14% { opacity: 1; transform: translate(42px, 24px); }
+      28%, 49% { opacity: 1; transform: translate(0px, 0px); }
+      63% { opacity: 0; transform: translate(44px, 28px); }
+      100% { opacity: 0; transform: translate(44px, 28px); }
+    }
+    @keyframes cursorTap {
+      0%, 34% { transform: scale(1) translate(0px, 0px); }
+      37.5% { transform: scale(0.86) translate(0.5px, 1px); }
+      42%, 100% { transform: scale(1) translate(0px, 0px); }
+    }
+    @keyframes sp1 {
+      0%, 39% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+      43% { opacity: 1; transform: translate(-11px, -11px) scale(1.1); }
+      56%, 100% { opacity: 0; transform: translate(-16px, -15px) scale(0.2); }
+    }
+    @keyframes sp2 {
+      0%, 39% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+      43% { opacity: 1; transform: translate(0px, -14px) scale(1.1); }
+      56%, 100% { opacity: 0; transform: translate(0px, -19px) scale(0.2); }
+    }
+    @keyframes sp3 {
+      0%, 39% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+      43% { opacity: 1; transform: translate(12px, -10px) scale(1.1); }
+      56%, 100% { opacity: 0; transform: translate(17px, -14px) scale(0.2); }
+    }
+    @keyframes sp4 {
+      0%, 39% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+      43% { opacity: 1; transform: translate(12px, 10px) scale(1.1); }
+      56%, 100% { opacity: 0; transform: translate(17px, 14px) scale(0.2); }
+    }
+    @keyframes sp5 {
+      0%, 39% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+      43% { opacity: 1; transform: translate(0px, 14px) scale(1.1); }
+      56%, 100% { opacity: 0; transform: translate(0px, 19px) scale(0.2); }
+    }
+    @keyframes sp6 {
+      0%, 39% { opacity: 0; transform: translate(0px, 0px) scale(0.4); }
+      43% { opacity: 1; transform: translate(-12px, 10px) scale(1.1); }
+      56%, 100% { opacity: 0; transform: translate(-17px, 14px) scale(0.2); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .btn-bg, .btn-press, .star-outline, .star-filled, .lbl-idle, .lbl-done,
+      .ripple, .cursor-move, .cursor-tap, .sp1, .sp2, .sp3, .sp4, .sp5, .sp6 {
+        animation: none !important;
+      }
+      .star-outline, .lbl-idle, .cursor-move { opacity: 0; }
+      .star-filled, .lbl-done { opacity: 1; }
+    }
+  </style>
+
+  <rect x="1" y="1" width="558" height="66" rx="12" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
+
+  <g clip-path="url(#card-clip)">
+    <!-- GitHub Repo Icon -->
+    <g transform="translate(20, 26)" fill="#59636e">
+      <path d="M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1 0-1.5h1.75v-2h-8a1 1 0 0 0-.714 1.7.75.75 0 1 1-1.072 1.05A2.495 2.495 0 0 1 2 11.5Zm10.5-1h-8a1 1 0 0 0-1 1v6.708A2.486 2.486 0 0 1 4.5 9h8ZM5 12.25a.25.25 0 0 1 .25-.25h3.5a.25.25 0 0 1 .25.25v3.25a.25.25 0 0 1-.4.2l-1.45-1.087a.249.249 0 0 0-.3 0L5.4 15.7a.25.25 0 0 1-.4-.2Z"/>
+    </g>
+
+    <!-- Repository Path -->
+    <text class="ui" x="45" y="39" font-size="14">
+      <tspan fill="#0969da" font-weight="400">Pet-Max</tspan><tspan fill="#59636e"> / </tspan><tspan fill="#0969da" font-weight="600">Literature-Translation</tspan>
+    </text>
+
+    <!-- Star Split Button -->
+    <g transform="translate(478, 34)">
+      <g class="btn-press">
+        <rect class="btn-bg" x="-62" y="-16" width="124" height="32" rx="6"/>
+        <line x1="34" y1="-16" x2="34" y2="16" stroke="#d1d9e0" stroke-width="1"/>
+        <g transform="translate(40, -8)" fill="#59636e">
+          <path d="M4.427 7.427l3.396 3.396a.25.25 0 0 0 .354 0l3.396-3.396A.25.25 0 0 0 11.396 7H4.604a.25.25 0 0 0-.177.427Z"/>
+        </g>
+
+        <!-- Star Icon & Sparkles -->
+        <g transform="translate(-44, 0)">
+          <circle class="sp1" r="1.8" fill="#eac54f"/>
+          <circle class="sp2" r="1.5" fill="#d4a72c"/>
+          <circle class="sp3" r="1.8" fill="#eac54f"/>
+          <circle class="sp4" r="1.5" fill="#f5b82e"/>
+          <circle class="sp5" r="1.6" fill="#d4a72c"/>
+          <circle class="sp6" r="1.8" fill="#eac54f"/>
+
+          <g class="star-outline">
+            <g transform="translate(-8, -8)" fill="#59636e">
+              <path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Zm0 2.445L6.615 5.5a.75.75 0 0 1-.564.41l-3.097.45 2.24 2.184a.75.75 0 0 1 .216.664l-.528 3.084 2.769-1.456a.75.75 0 0 1 .698 0l2.77 1.456-.53-3.084a.75.75 0 0 1 .216-.664l2.24-2.183-3.096-.45a.75.75 0 0 1-.564-.41L8 2.694Z"/>
+            </g>
+          </g>
+          <g class="star-filled">
+            <g transform="translate(-8, -8)" fill="#eac54f">
+              <path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/>
+            </g>
+          </g>
+        </g>
+
+        <!-- Labels -->
+        <text class="ui lbl-idle" x="-29" y="4.5" font-size="12.5" font-weight="500" fill="#1f2328">Star</text>
+        <text class="ui lbl-done" x="-29" y="4.5" font-size="12.5" font-weight="600" fill="#1f2328">Starred</text>
+      </g>
+    </g>
+
+    <!-- Click Ripple -->
+    <g transform="translate(470, 36)">
+      <circle class="ripple" r="10" fill="none" stroke="#d4a72c" stroke-width="1.6"/>
+    </g>
+
+    <!-- Pointer Cursor -->
+    <g transform="translate(470, 36)">
+      <g class="cursor-move">
+        <g class="cursor-tap" filter="url(#cursor-shadow)">
+          <path d="M0 0 L0 15.5 L3.8 12.1 L6.6 17.8 L8.8 16.8 L6.0 11.2 L10.8 11.2 Z" fill="#1f2328" stroke="#ffffff" stroke-width="1.35" stroke-linejoin="round"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

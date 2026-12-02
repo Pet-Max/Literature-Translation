@@ -190,6 +190,11 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item build/bin/Literature-Translation.exe $stage/
           Copy-Item LICENSE $stage/
+          $licenses = Join-Path $stage 'licenses'
+          New-Item -ItemType Directory -Force $licenses | Out-Null
+          Copy-Item 'internal/render/assets/katex/LICENSE' (Join-Path $licenses 'KaTeX-MIT.txt')
+          Copy-Item 'internal/render/assets/lxgw/LICENSE' (Join-Path $licenses 'LXGW-WenKai-Webfont-MIT.txt')
+          Copy-Item 'internal/render/assets/lxgw/OFL.txt' (Join-Path $licenses 'LXGW-WenKai-OFL.txt')
 
       - uses: actions/upload-artifact@v4
         with:

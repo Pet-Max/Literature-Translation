@@ -55,11 +55,18 @@ nul/
 *.bak
 
 # ============ 运行时本机配置、队列与归档目录（含凭据与本地文献，不入库） ============
-/config.json
-/queue.json
-/Literature Library/
+config.json
+config.json.lock
+config.json.damaged-*
+queue.json
+Literature Library/
 .settings-*
 .queue-*
+.copy-*
+.run-*
+*.progress.jsonl
+*.md.run.json
 
 # ============ 本机私有资料（文献、证书、手工打包等，不入库） ============
+# 自定义归档放在仓库外或此目录下，避免提交原文和译文。
 /.local/

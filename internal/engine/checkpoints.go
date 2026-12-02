@@ -51,13 +51,15 @@ type doneRec struct{ h, zh string }
 
 // Progress 断点进度。
 type Progress struct {
-	path        string
-	cacheKey    string
-	hasKey      bool
-	metaStamped bool
-	mu          sync.Mutex
-	done        map[int]doneRec
-	failed      map[int]string
+	path         string
+	cacheKey     string
+	hasKey       bool
+	metaStamped  bool
+	needsNewline bool
+	writeErr     error // 一次写入失败后不再追加，避免把新记录接到残行上。
+	mu           sync.Mutex
+	done         map[int]doneRec
+	failed       map[int]string
 }
 
 // NewProgress 加载断点文件。cacheKey 为空串表示不写 meta 行、不做指纹
@@ -77,6 +79,7 @@ func NewProgress(path, cacheKey string) (*Progress, error) {
 		}
 		return nil, err
 	}
+	p.needsNewline = len(data) > 0 && data[len(data)-1] != '\n'
 	p.load(data)
 	return p, nil
 }
@@ -93,7 +96,7 @@ func (p *Progress) load(data []byte) {
 		}
 		var rec map[string]json.RawMessage
 		if json.Unmarshal([]byte(line), &rec) != nil {
-			continue // JSONDecodeError → 跳过
+			continue // 忽略无效或未写完的记录
 		}
 		if raw, ok := rec["meta"]; ok {
 			if p.hasKey {
@@ -144,13 +147,16 @@ func (p *Progress) load(data []byte) {
 		}
 	}
 	if stale {
+		p.needsNewline = false
 		p.done = make(map[int]doneRec)
 		p.failed = make(map[int]string)
 		if err := os.Remove(p.path); err != nil {
 			// 删除失败（杀软/句柄占用，Windows 上常见）：截断兜底。
 			// 只吞异常不截断的话，旧 meta 会留在文件头混进后续追加流，
 			// 下一轮 resume 又整体作废、文件还只增不减
-			_ = os.Truncate(p.path, 0)
+			if err := os.Truncate(p.path, 0); err != nil {
+				p.writeErr = err
+			}
 		}
 	}
 }
@@ -178,41 +184,50 @@ func (p *Progress) Done(i int) (string, bool) {
 }
 
 // Record 记录该段完成并落盘。
-func (p *Progress) Record(i int, chunk, zh string) {
+func (p *Progress) Record(i int, chunk, zh string) error {
 	h := ChunkHash(chunk)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.done[i] = doneRec{h: h, zh: zh}
 	delete(p.failed, i)
-	p.append(fmt.Sprintf(`{"i": %d, "h": %s, "zh": %s}`, i, jsonString(h), jsonString(zh)))
+	return p.append(fmt.Sprintf(`{"i": %d, "h": %s, "zh": %s}`, i, jsonString(h), jsonString(zh)))
 }
 
 // RecordFailed 记录该段最终失败并落盘。
-func (p *Progress) RecordFailed(i int, reason string) {
+func (p *Progress) RecordFailed(i int, reason string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.failed[i] = reason
-	p.append(fmt.Sprintf(`{"i": %d, "failed": %s}`, i, jsonString(reason)))
+	return p.append(fmt.Sprintf(`{"i": %d, "failed": %s}`, i, jsonString(reason)))
 }
 
-// append 追加一行（必要时先补 meta 首行）。磁盘满/文件被锁：断点丢失
-// 但 run 继续（译文仍在内存，最终会写进 out_path）；调用栈上抛会杀掉
-// 整轮翻译。
-func (p *Progress) append(line string) {
+// append 追加记录。错误传给调用方提示用户，但不丢弃内存中的译文。
+func (p *Progress) append(line string) (err error) {
+	if p.writeErr != nil {
+		return p.writeErr
+	}
+	defer func() { p.writeErr = err }()
 	f, err := os.OpenFile(p.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[checkpoints] 断点写入失败（本次不落盘）：%v\n", err)
-		return
+		return err
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	if p.needsNewline {
+		if _, err := f.WriteString("\n"); err != nil {
+			return err
+		}
+		p.needsNewline = false
+	}
 	if p.hasKey && !p.metaStamped {
 		if _, err := f.WriteString(`{"meta": {"key": ` + jsonString(p.cacheKey) + "}}\n"); err != nil {
-			fmt.Fprintf(os.Stderr, "[checkpoints] 断点写入失败（本次不落盘）：%v\n", err)
-			return
+			return err
 		}
 		p.metaStamped = true
 	}
-	if _, err := f.WriteString(line + "\n"); err != nil {
-		fmt.Fprintf(os.Stderr, "[checkpoints] 断点写入失败（本次不落盘）：%v\n", err)
-	}
+	_, err = f.WriteString(line + "\n")
+	return err
 }

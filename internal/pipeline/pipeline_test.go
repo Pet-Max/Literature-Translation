@@ -473,7 +473,7 @@ func TestRunPDFParseReuseSyncsMissingZhImages(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"# 图表测试\n\n见图 ![图](images/a.png)。"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"# 图表测试\n\n见图 ⟦F1⟧。"}}]}`))
 	}))
 	defer srv.Close()
 
@@ -490,9 +490,9 @@ func TestRunPDFParseReuseSyncsMissingZhImages(t *testing.T) {
 		outDir := filepath.Join(workDir, "result-mock")
 		imgDir := filepath.Join(outDir, "images")
 		_ = os.MkdirAll(imgDir, 0o755)
-		_ = os.WriteFile(filepath.Join(imgDir, "a.png"), []byte("png-bytes"), 0o644)
+		_ = os.WriteFile(filepath.Join(imgDir, "a.svg"), []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><circle cx="20" cy="20" r="12"/></svg>`), 0o644)
 		md := filepath.Join(outDir, "full.md")
-		_ = os.WriteFile(md, []byte("# Chart Test\n\nSee ![fig](images/a.png).\n"), 0o644)
+		_ = os.WriteFile(md, []byte("# Chart Test\n\nSee ![fig](images/a.svg).\n"), 0o644)
 		return &mineru.Result{MDPath: md}, nil
 	}
 
@@ -521,7 +521,7 @@ func TestRunPDFParseReuseSyncsMissingZhImages(t *testing.T) {
 	if parseCalls.Load() != 1 {
 		t.Fatalf("应复用归档解析结果，parseCalls = %d（期望 1）", parseCalls.Load())
 	}
-	if _, serr := os.Stat(filepath.Join(plan.ZhMDDir, "images", "a.png")); serr != nil {
-		t.Fatalf("解析复用时未同步补齐 03_zh_md/images/a.png: %v", serr)
+	if _, serr := os.Stat(filepath.Join(plan.ZhMDDir, "images", "a.svg")); serr != nil {
+		t.Fatalf("解析复用时未同步补齐 03_zh_md/images/a.svg: %v", serr)
 	}
 }

@@ -18,8 +18,8 @@ export function FetchModelsWithConfig(arg1, arg2) {
   return window['go']['app']['App']['FetchModelsWithConfig'](arg1, arg2);
 }
 
-export function FinishSettingsClose() {
-  return window['go']['app']['App']['FinishSettingsClose']();
+export function FinishSettingsClose(arg1) {
+  return window['go']['app']['App']['FinishSettingsClose'](arg1);
 }
 
 export function FontAdd(arg1) {

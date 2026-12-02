@@ -72,6 +72,9 @@ def can_reuse(sha):
         run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
         status = run.get("status")
         if status == "completed":
+            if run.get("conclusion") == "cancelled":
+                print(f"主分支检查已取消，将对发布提交补跑完整门禁：{run_url}")
+                return False
             if run.get("conclusion") != "success":
                 raise GateError(f"主分支检查未通过（{run.get('conclusion')}）：{run_url}。请先修复或重跑检查。")
             break

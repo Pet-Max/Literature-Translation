@@ -37,7 +37,7 @@ type LLM struct {
 // DefaultRules 系统默认翻译规则（与内置引擎规则保持一致，
 // 引擎侧现值为 engine.IronRules；一致性由 engine 包的
 // TestDefaultRulesMatchesEngine 锁定）。
-// 作为「物理」预设的初始文案（出厂生效），也是「物理」预设「恢复默认」
+// 作为「物理」预设的初始文案（出厂生效），也是「物理」预设「恢复本条默认」
 // 的还原源（其余预设与新建预设以 GeneralRules 为基线）。
 // 约束：DefaultRules 逐字节参与 BuildCacheKey 任务指纹计算，变更须与
 // engine.IronRules 同步，并按需将旧版摘要登记至 legacyPhysicsRuleHashes。
@@ -52,7 +52,7 @@ const DefaultRules = "你是一名物理学/学术文献翻译引擎。将用户
 	"8. 只输出译文本身。不要任何解释、前言、结语、思考过程或外层代码围栏包裹。"
 
 // GeneralRules 「通用学术」预设的初始文案：面向非物理领域（化学/生物/
-// 医学/计算机/人文等）的通用化措辞；亦为其余预设「恢复默认」的还原源
+// 医学/计算机/人文等）的通用化措辞；亦为其余预设「恢复本条默认」的还原源
 // 与新建预设的初始底稿。与 DefaultRules 保持最小差异（仅人设与规则 5 两处，
 // 其余条款逐字节一致）：规则正文是任务指纹 BuildCacheKey 的输入，切换预设即切换指纹。
 const GeneralRules = "你是一名学术文献翻译引擎。将用户消息中的 Markdown 学术文本完整、准确地翻译为流畅严谨的简体中文，严格遵守：\n\n" +

@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'">
 <title>Literature Translation</title>
-<link rel="stylesheet" href="./styles.css?v=1.4.5">
+<link rel="stylesheet" href="./styles.css?v=1.4.6">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">
@@ -142,9 +142,12 @@
       </div>
 
       <div class="set-card" data-section="rules">
-        <h3><span class="card-title-group">翻译规则<button type="button" class="info-tip" data-tip="发给模型的翻译要求，可建多套预设切换。编辑自动存草稿，点「应用到新任务」后对后续启动的任务生效" aria-label="翻译规则说明"></button></span></h3>
+        <h3><span class="card-title-group">翻译规则<button type="button" class="info-tip" data-tip="编辑会自动存为草稿，点「应用到新任务」才会影响之后启动的任务" aria-label="翻译规则说明"></button></span></h3>
         <div class="rule-list" id="rule-list"></div>
-        <button class="btn ghost-sm" id="btn-rule-add" style="margin-top:10px">＋ 新建预设</button>
+        <div class="rule-toolbar">
+          <button class="btn ghost-sm" id="btn-rule-add">＋ 新建预设</button>
+          <button class="btn ghost-sm" id="btn-rule-reset" disabled>恢复默认预设</button>
+        </div>
       </div>
 
       <div class="set-card" data-section="glossary">
@@ -264,7 +267,7 @@
 </div>
 <div class="ui-tooltip" id="ui-tooltip" role="tooltip" hidden></div>
 <script defer src="/assets/katex/katex.min.js"></script>
-<script src="/main.js?v=1.4.5"></script>
-<script src="/autosave.js?v=1.4.5"></script>
+<script src="/main.js?v=1.4.6"></script>
+<script src="/autosave.js?v=1.4.6"></script>
 </body>
 </html>

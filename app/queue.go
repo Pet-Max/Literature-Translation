@@ -29,15 +29,14 @@ type Task struct {
 	Kind       string `json:"kind"`                  // pdf | md | export（仅排版）
 	Mode       string `json:"mode"`                  // 入队时的模式档位：auto | translate | export
 	SourceLang string `json:"source_lang,omitempty"` // 源语言标签：en | zh | ja | ko | scan | ""
-	// 上次失败于「排版中」的任务重试时置位：译文已归档且配置未变则跳过
-	// 解析与翻译仅重导出（不烧 MinerU / LLM 配额）。内部瞬态标记，不下发前端。
-	ResumeExport bool `json:"-"`
+	// 等待重试时保留仅重导出的意图。正式复用前仍要校验完整归档。
+	ResumeExport bool `json:"resume_export,omitempty"`
 	// 仅重导出守卫未过时的降级原因，透出到任务卡片提示行；重试时清空
 	ResumeNote string `json:"resume_note,omitempty"`
-	// 立即暂停标记：PauseNow 置位，统一失败路径据此区分「用户暂停」与
-	// 「真错误」——前者任务回到等待（断点已逐段落盘，点开始接续），
-	// 后者按失败处理。瞬态标记，不下发前端。
-	PauseRequested bool `json:"-"`
+	// PauseRequested 区分主动暂停与失败。主动暂停后，任务回到等待并可复用已保存的进度。
+	// 该标记不持久化。
+	PauseRequested      bool `json:"-"`
+	CheckpointUncertain bool `json:"checkpoint_uncertain,omitempty"`
 	// 暂停发生时所处的阶段（仅排版阶段保留值）：仅重导出短路的重试判定
 	// 依据，与卡片文案解耦。随队列持久化，重启后重试仍能正确短路。
 	PauseStage string     `json:"pause_stage,omitempty"`
@@ -67,6 +66,7 @@ var codeRe = regexp.MustCompile(`^[A-Za-z]+\d+`)
 // StartOne 只跑指定的一篇；Pause 后当前这篇跑完即停，等待中的任务不动。
 type TaskQueue struct {
 	mu        sync.Mutex
+	persistMu sync.Mutex
 	tasks     []*Task
 	current   *Task
 	runner    func(*Task) error
@@ -90,18 +90,20 @@ func NewTaskQueue(runner func(*Task) error) *TaskQueue {
 // 不落盘——只在入队/重排/移除/清理/单篇跑完这些状态节点调用。
 func (q *TaskQueue) persist() {
 	if q.onPersist != nil {
+		// 把取快照和提交保存放在同一个锁内，避免旧快照晚到覆盖新状态。
+		q.persistMu.Lock()
+		defer q.persistMu.Unlock()
 		q.onPersist(q.List())
 	}
 }
 
-// loadTasks 启动时恢复落盘的任务列表（仅 Startup 调用一次）。非终态任务
-// （含应用关闭时正在跑的）一律重置为等待——恢复的语义是「任务还在，等
-// 你点开始」，不是「接着自动跑」；终态连同「排版中」Stage 原样保留，
-// 重试仍能走仅重导出短路（守卫在 pipeline.ResumeExport）。ResumeExport
-// 为瞬态标记（json:"-" 不落盘），重试时按 Stage 重新计算。
+// loadTasks 恢复任务列表。非终态回到等待，终态与重试意图保持不变。
 func (q *TaskQueue) loadTasks(tasks []Task) {
 	for i := range tasks {
 		t := &tasks[i]
+		if !t.isTranslation() {
+			t.ResumeExport = false
+		}
 		if t.Status != StatusDone && t.Status != StatusFailed {
 			t.Status = StatusPending
 			t.Err = ""
@@ -171,11 +173,15 @@ func (q *TaskQueue) Pause() {
 func (q *TaskQueue) setCancelCurrent(cancel context.CancelFunc) {
 	q.mu.Lock()
 	q.cancelCurrent = cancel
+	pauseRequested := q.current != nil && q.current.PauseRequested
 	q.mu.Unlock()
+	if cancel != nil && pauseRequested {
+		cancel()
+	}
 }
 
 // PauseNow 立即暂停：取消当前任务的翻译/排版上下文并暂停队列，之后不
-// 再取新任务。断点已逐段落盘，重新开始时从断点接续；解析/排版阶段被
+// 再取新任务。重新开始时复用已保存的翻译进度；解析或排版阶段被
 // 中断则对应步骤作废，重开重跑该步骤。无进行中任务时等价于 Pause。
 func (q *TaskQueue) PauseNow() {
 	q.mu.Lock()
@@ -227,7 +233,7 @@ func (q *TaskQueue) AddWithLang(kind, path, mode, sourceLang string) (Task, erro
 				changed = true
 			}
 			isFreshPending := t.Status == StatusPending && t != q.current &&
-				t.WorkDir == "" && t.Done == 0 && t.Total == 0 && t.PauseStage == "" &&
+				t.WorkDir == "" && t.Done == 0 && t.Total == 0 && t.PauseStage == "" && !t.resumeExportRequested() &&
 				(t.Stage == "" || t.Stage == "待开始" || t.Stage == "重新排队")
 			if isFreshPending {
 				if kind != "" && t.Kind != kind {
@@ -376,12 +382,9 @@ func (q *TaskQueue) Retry(id string) (Task, error) {
 		q.mu.Unlock()
 		return Task{}, fmt.Errorf("任务正在处理，跑完后再重跑")
 	}
-	// 先捕获上次失败阶段再重置：失败于「排版中」的重试走「仅重导出」
-	// 短路（守卫在 pipeline.ResumeExport：译文归档齐全且配置未变才跳过）。
-	// HasPrefix 兼容硬错误的纯 Stage；立即暂停的排版中断由 PauseStage
-	// 标记（与卡片文案解耦），两者任一命中即短路
-	t.ResumeExport = strings.HasPrefix(t.Stage, string(StatusRendering)) ||
-		t.PauseStage == string(StatusRendering)
+	// 只为翻译任务保留重导出意图，实际复用时仍需核对归档和配置。
+	t.ResumeExport = t.resumeExportRequested() ||
+		(t.isTranslation() && strings.HasPrefix(t.Stage, string(StatusRendering)))
 	t.ResumeNote = "" // 上次尝试的降级原因不再适用于新一轮尝试
 	t.PauseStage = ""
 	t.Status = StatusPending
@@ -389,6 +392,7 @@ func (q *TaskQueue) Retry(id string) (Task, error) {
 	t.Err = ""
 	t.Done, t.Total, t.Failed = 0, 0, 0
 	t.RefsKept = 0
+	t.CheckpointUncertain = false
 	// 上次产物一并清空：重排队的卡片不该显示旧成品路径
 	t.OutPDF, t.ZHMD, t.WorkDir = "", "", ""
 	t.DoneIdx, t.FailedIdx, t.Sweeping = nil, nil, false
@@ -397,6 +401,14 @@ func (q *TaskQueue) Retry(id string) (Task, error) {
 	q.persist()
 	q.wake()
 	return snapshot, nil
+}
+
+func (t Task) isTranslation() bool {
+	return t.Kind == "pdf" || t.Kind == "md"
+}
+
+func (t Task) resumeExportRequested() bool {
+	return t.isTranslation() && (t.ResumeExport || t.PauseStage == string(StatusRendering))
 }
 
 func baseName(path string) string {

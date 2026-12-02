@@ -196,7 +196,7 @@ function taskCard(t) {
     const pct = Math.round((t.done / t.total) * 100);
     const rightCap = t.failed > 0 || t.sweeping
       ? `<span class="eta">失败 ${t.failed}${t.sweeping ? " · 补翻中" : ""}</span>`
-      : `<span class="ok-hint">${pct}%${isPausedTranslating ? " · 断点已保存" : ""}</span>`;
+      : `<span class="ok-hint">${pct}%${isPausedTranslating ? (t.checkpoint_uncertain ? " · 断点未完整保存" : " · 可从可用断点接续") : ""}</span>`;
     progressHtml = `
       <div class="seg-wrap">
         <div class="segbar" aria-label="翻译进度">${bars}</div>
@@ -219,7 +219,7 @@ function taskCard(t) {
     ? `<span class="meta-tag warn">疑似中文文献 · 开始后将跳过翻译</span>` : "";
   if (t.status === "完成") {
     const failPart = t.failed > 0 && t.kind !== "export" ? ` · ${t.failed} 段失败保留英文` : "";
-    const baseText = t.kind === "export" ? "排版完成" : `${t.done} 段译文${failPart}`;
+    const baseText = t.kind === "export" ? "排版完成" : `${Math.max(0, t.done - (t.refs_kept || 0))} 段译文${failPart}`;
     const refTag = t.refs_kept > 0 ? `<span class="meta-tag">参考文献 ${t.refs_kept} 条保留原文</span>` : "";
     metaHtml = `<span>${esc(baseText)}</span>${refTag}`;
   } else if (t.status === "失败") {
@@ -258,16 +258,21 @@ function taskCard(t) {
     </div>`;
   } else {
     // 运行中重排会被后端拒绝并弹出错误提示，故仅保留「立即暂停」
-    sideActions = `<div class="btn-rows"><button class="btn sm" data-pausenow="${t.id}" title="立即中断当前任务：断点已逐段落盘，点「开始」从断点接续">立即暂停</button></div>`;
+    sideActions = `<div class="btn-rows"><button class="btn sm" data-pausenow="${t.id}" title="立即中断当前任务，下次从可用断点接续">立即暂停</button></div>`;
   }
   const failNote = t.status === "失败" && t.err
     ? `<div class="fail-note">${esc(t.err.slice(0, 240))}</div>` : "";
   // 仅重导出守卫未过的降级提示：告知为何这次从头执行（原因由后端给出）
   const resumeNote = t.resume_note
     ? `<div class="warn-note">${esc(t.resume_note)}</div>` : "";
-  // 完成但有失败段：橙色提醒（区别于硬错误的红色），告知补翻路径
-  const sweepNote = t.status === "完成" && t.failed > 0 && t.kind !== "export"
-    ? `<div class="warn-note">有 ${t.failed} 段经多轮重试仍未通过校验，成品对应位置保留英文原文。点「重跑」补翻：已翻好的段走断点复用，只重翻失败段。</div>` : "";
+  const partial = t.status === "完成" && t.failed > 0 && t.kind !== "export";
+  const retryNote = t.checkpoint_uncertain
+    ? "会复用已保存的进度，部分已翻译段可能需要重新翻译。"
+    : "会复用已保存的译文，只重翻失败段。";
+  const sweepNote = partial
+    ? `<div class="warn-note">有 ${t.failed} 段经多轮重试仍未通过校验，成品对应位置保留英文原文。点「重跑」补翻：${retryNote}</div>` : "";
+  const checkpointNote = t.checkpoint_uncertain && t.status !== "完成"
+    ? `<div class="warn-note">本轮部分断点未能保存；暂停或退出后，接续时可能需要补翻。</div>` : "";
   const enterCls = cardSeen[t.id] ? "" : " enter";
   cardSeen[t.id] = true;
   return `
@@ -287,7 +292,7 @@ function taskCard(t) {
       ${progressHtml}
       ${failNote}
       ${resumeNote}
-      ${sweepNote}
+      ${sweepNote}${checkpointNote}
       <div class="task-bottom">
         <div class="stepper">${stages}</div>
         ${sideActions}
@@ -333,8 +338,8 @@ function renderQueue() {
 }
 
 let rqTimer = null;
-function upsertTask(t) {
-  // 进度事件高频：250ms 尾随防抖重绘（缓存即时更新，仅延后 DOM 重建）
+function scheduleQueueRefresh() {
+  // 合并短时间内的进度事件，再向后端读取最新的任务列表。
   if (rqTimer) clearTimeout(rqTimer);
   rqTimer = setTimeout(() => { rqTimer = null; renderQueue(); }, 250);
 }
@@ -351,7 +356,7 @@ function bindCardButtons() {
     b.addEventListener("click", async () => {
       try {
         await App.QueueRetry(b.dataset.retry);
-        // 重跑从第一阶段重来：清掉残留的高阶段数，新阶段才有入场动画
+        // 重排后清除上一次的阶段动画状态；任务可能复用已保存的进度。
         delete lastStageCount[b.dataset.retry];
         renderQueue();
       } catch (e) {
@@ -725,10 +730,58 @@ function bindSwatches() {
 }
 
 let DEFAULT_RULES_TEXT = ""; // 「物理」出厂文案（App.IronRules）
-let GENERAL_RULES_TEXT = ""; // 「通用学术」出厂文案：非物理预设恢复默认的还原源、新建预设的初始底稿
+let GENERAL_RULES_TEXT = ""; // 「通用学术」出厂文案：非物理预设「恢复本条默认」的还原源、新建预设的初始底稿
 const RULES_MAX = 4000;
 let ruleOpen = -1;       // 展开中的预设下标，-1 = 全部折叠
 let ruleEditing = false; // 展开中的卡是否处于编辑态
+// 显式规则写入期间锁定规则区，启动和退出也要等待这次写入。
+let ruleWritePending = false;
+let lastRuleWrite = null;
+let ruleRenderDeferred = false;
+const canWriteRules = () => settingsReady && !settingsRecoveryBlocked && !ruleWritePending;
+
+function defaultRulePresets() {
+  return {active: "物理", presets: [
+    {name: "物理", text: DEFAULT_RULES_TEXT},
+    {name: "通用学术", text: GENERAL_RULES_TEXT},
+  ]};
+}
+
+function syncRuleControls() {
+  const defaults = defaultRulePresets(), rules = CFG?.rules;
+  const isDefault = rules?.active === defaults.active && rules.presets?.length === defaults.presets.length &&
+    defaults.presets.every(({name, text}, i) => {
+      const p = rules.presets[i];
+      return p.name === name && p.text === text && p.draft_text === undefined;
+    });
+  const blocked = !canWriteRules();
+  $("btn-rule-add").disabled = blocked;
+  $("btn-rule-reset").disabled = blocked || !rules || isDefault;
+  const list = $("rule-list"), undo = $("undo-rules");
+  list.inert = ruleWritePending;
+  if (undo) undo.querySelector("button").disabled = blocked;
+  for (const el of list.querySelectorAll("[data-redit], [data-rsave], [data-rtext], .prename")) el.disabled = blocked;
+  for (const btn of document.querySelectorAll("#save-rules button")) btn.disabled = blocked;
+  const p = rules?.presets?.[ruleOpen];
+  const apply = list.querySelector("[data-rapply]");
+  if (p && apply) {
+    apply.disabled = blocked || (rules.active === p.name && p.draft_text === undefined);
+    list.querySelector("[data-rreset]").disabled = blocked || (p.draft_text ?? p.text) === restoreSourceFor(p.name).text;
+    list.querySelector("[data-rdel]").disabled = blocked || rules.presets.length <= 1;
+  }
+}
+
+async function withRuleWrite(write) {
+  if (!canWriteRules()) throw new Error("请先恢复配置，或等待当前规则保存完成。");
+  ruleWritePending = true;
+  lastRuleWrite = Promise.resolve().then(write);
+  syncRuleControls();
+  try { return await lastRuleWrite; }
+  finally {
+    ruleWritePending = false;
+    syncRuleControls();
+  }
+}
 
 function presets() { return CFG.rules?.presets || (CFG.rules = { active: "", presets: [] }).presets; }
 
@@ -737,8 +790,73 @@ function renderRules() {
   if (!CFG.rules.active && ps.length) CFG.rules.active = ps[0].name;
   if (ruleOpen >= ps.length) ruleOpen = -1;
   $("rule-list").innerHTML = ps.map((p, i) => ruleCardHTML(p, i)).join("");
+  syncRuleControls();
   const ta = document.querySelector("#rule-list [data-rtext]");
   if (ta) updateRuleCount(ta);
+}
+
+// 合并外部变更时按名称保留展开的卡与当前输入；输入法组词期间延后重绘，避免销毁输入节点。
+function updateRuleView(next) {
+  const live = CFG.rules;
+  const old = new Map(live.presets.map(p => [p.name, p]));
+  const openName = live.presets[ruleOpen]?.name;
+  const active = document.activeElement;
+  const field = active?.matches("[data-rtext]") ? active : null;
+  const rename = active?.matches(".prename") ? {
+    name: live.presets[+active.closest(".rule-card")?.dataset.ri]?.name,
+    value: active.value, start: active.selectionStart, end: active.selectionEnd,
+  } : null;
+  const composing = active && settingsComposing.has(active);
+  next.presets = next.presets.map(p => sameRulePreset(old.get(p.name), p) ? old.get(p.name) : p);
+  const changed = live.active !== next.active || live.presets.length !== next.presets.length ||
+    live.presets.some((p, i) => p !== next.presets[i]);
+  CFG.rules = next;
+  if (!changed) return;
+  ruleOpen = next.presets.findIndex(p => p.name === openName);
+  if (ruleOpen < 0) ruleEditing = false;
+  if (composing) {
+    if (!ruleRenderDeferred) {
+      ruleRenderDeferred = true;
+      const targetName = rename?.name;
+      active.addEventListener("compositionend", () => {
+        if (!ruleRenderDeferred) return;
+        ruleRenderDeferred = false;
+        const val = active.value, start = active.selectionStart, end = active.selectionEnd;
+        const openIdx = CFG.rules.presets.findIndex(p => p.name === openName);
+        if (openIdx >= 0) ruleOpen = openIdx;
+        else { ruleOpen = -1; ruleEditing = false; }
+        if (active.matches(".prename")) active.dataset.rebuilding = "1";
+        renderRules();
+        if (targetName) {
+          const idx = CFG.rules.presets.findIndex(p => p.name === targetName);
+          if (idx >= 0 && canWriteRules()) {
+            startRuleRename(idx);
+            const inp = document.querySelector(`.rule-card[data-ri="${idx}"] .prename`);
+            if (inp) { inp.value = val; inp.setSelectionRange(start, end); }
+          }
+        } else if (field && ruleEditing && !ruleWritePending) {
+          const ta = document.querySelector("[data-rtext]");
+          if (ta && !ta.disabled) { ta.focus(); ta.setSelectionRange(start, end); }
+        }
+      }, {once: true});
+    }
+    syncRuleControls();
+    return;
+  }
+  ruleRenderDeferred = false;
+  if (active?.matches(".prename")) active.dataset.rebuilding = "1";
+  renderRules();
+  if (rename?.name) {
+    const idx = next.presets.findIndex(p => p.name === rename.name);
+    if (idx >= 0 && canWriteRules()) {
+      startRuleRename(idx);
+      const inp = document.querySelector(`.rule-card[data-ri="${idx}"] .prename`);
+      if (inp) { inp.value = rename.value; inp.setSelectionRange(rename.start, rename.end); }
+    }
+  } else if (field && ruleEditing && !ruleWritePending) {
+    const ta = document.querySelector("[data-rtext]");
+    if (ta && !ta.disabled) { ta.focus(); ta.setSelectionRange(field.selectionStart, field.selectionEnd); }
+  }
 }
 
 function ruleCardHTML(p, i) {
@@ -748,20 +866,22 @@ function ruleCardHTML(p, i) {
   let body = "";
   if (open && ruleEditing) {
     body = `
-      <textarea class="in rules-edit" data-rtext rows="12" spellcheck="false">${esc(p.draft_text ?? p.text)}</textarea>
+      <textarea class="in rules-edit" data-rtext rows="12" spellcheck="false" aria-label="规则正文" aria-describedby="rule-save-note">${esc(p.draft_text ?? p.text)}</textarea>
       <div class="rule-actions">
-        <button class="btn primary" data-rsave="${i}">应用到新任务</button>
-        <button class="btn ghost-sm" data-rcancel>完成编辑</button>
-        <button class="btn ghost-sm" data-rreset="${i}" title="${restoreSourceFor(p.name).tip}">恢复默认</button>
+        <button class="btn primary" data-rsave="${i}">保存</button>
+        <span class="rule-note" id="rule-save-note">保存后不会立即生效</span>
         <span class="rules-count" data-rcount></span>
       </div>`;
   } else if (open) {
+    const hasDraft = p.draft_text !== undefined;
     body = `
-      <div class="rule-preview">${esc(p.text)}</div>
+      ${hasDraft ? '<div class="rule-note rule-preview-note">草稿预览 · 尚未用于翻译</div>' : ""}
+      <div class="rule-preview">${esc(hasDraft ? p.draft_text || "（草稿为空）" : p.text)}</div>
       <div class="rule-actions">
-        ${live ? "" : `<button class="btn ghost-sm" data-rlive="${i}">设为生效</button>`}
+        <button class="btn primary" data-rapply="${i}">应用到新任务</button>
         <button class="btn ghost-sm" data-redit="${i}">编辑</button>
-        ${presets().length > 1 ? `<button class="btn ghost-sm danger" data-rdel="${i}">删除</button>` : ""}
+        <button class="btn ghost-sm" data-rreset="${i}" title="${restoreSourceFor(p.name).tip}">恢复本条默认</button>
+        <button class="btn ghost-sm danger" data-rdel="${i}">删除</button>
       </div>`;
   }
   return `
@@ -780,6 +900,7 @@ function ruleCardHTML(p, i) {
 // bindRulesStatic 用事件委托绑 #rule-list（卡片随渲染重建，容器只绑一次）。
 function bindRulesStatic() {
   $("btn-rule-add").addEventListener("click", addRulePreset);
+  $("btn-rule-reset").addEventListener("click", resetRulePresets);
   const list = $("rule-list");
   list.addEventListener("click", onRuleListClick);
   list.addEventListener("input", (e) => {
@@ -788,7 +909,7 @@ function bindRulesStatic() {
   list.addEventListener("compositionend", (e) => { if (e.target.matches("[data-rtext]")) captureRuleDraft(e.target);
   });
   list.addEventListener("keydown", (e) => {
-    if (e.target.matches(".rule-row") && (e.key === "Enter" || e.key === " ")) {
+    if (canWriteRules() && e.target.matches(".rule-row") && (e.key === "Enter" || e.key === " ")) {
       e.preventDefault();
       toggleRuleCard(+e.target.dataset.rrow);
     }
@@ -796,6 +917,7 @@ function bindRulesStatic() {
 }
 
 async function onRuleListClick(e) {
+  if (!canWriteRules()) return;
   const nameEl = e.target.closest("[data-rname]");
   if (nameEl) {
     e.stopPropagation();
@@ -805,23 +927,30 @@ async function onRuleListClick(e) {
   if (e.target.closest(".prename") || e.target.closest("[data-rtext]")) return;
   const m = (sel) => e.target.closest(`[${sel}]`);
   let hit;
-  if ((hit = m("data-rsave"))) return saveRuleText(+hit.dataset.rsave);
-  if (m("data-rcancel")) { ruleEditing = false; renderRules(); return; }
-  if ((hit = m("data-rreset"))) return resetRuleText();
-  if ((hit = m("data-rlive"))) return setRuleLive(+hit.dataset.rlive);
-  if ((hit = m("data-redit"))) { ruleEditing = true; ruleOpen = +hit.dataset.redit; renderRules(); return; }
+  if ((hit = m("data-rsave"))) return saveRuleDraft(+hit.dataset.rsave);
+  if ((hit = m("data-rapply"))) return applyRulePreset(+hit.dataset.rapply);
+  if ((hit = m("data-rreset"))) return restoreRuleDraft(+hit.dataset.rreset);
+  if ((hit = m("data-redit"))) {
+    ruleEditing = true; ruleOpen = +hit.dataset.redit; renderRules();
+    document.querySelector("#rule-list [data-rtext]")?.focus();
+    return;
+  }
   if ((hit = m("data-rdel"))) return deleteRulePreset(+hit.dataset.rdel);
   if ((hit = m("data-rrow"))) return toggleRuleCard(+hit.dataset.rrow);
 }
 
+function setRuleDraft(p, text) {
+  if (text === p.text) delete p.draft_text; else p.draft_text = text;
+}
+
 function captureRuleDraft(ta) {
-  if (ruleOpen < 0) return;
+  if (!canWriteRules() || ruleOpen < 0 || !ta.isConnected) return;
   const p = presets()[ruleOpen];
-  if (ta.value === p.text) delete p.draft_text; else p.draft_text = ta.value;
-  updateRuleCount(ta); saveRulesDraft(600);
+  setRuleDraft(p, ta.value);
+  updateRuleCount(ta); saveRulesDraft(600); syncRuleControls();
   const row = ta.closest(".rule-card").querySelector(".rule-row");
   row.querySelector(".r-draft")?.remove();
-  if (p.draft_text !== undefined) { const b = document.createElement("span"); b.className = "r-draft"; b.textContent = "有未应用修改"; row.appendChild(b); }
+  if (p.draft_text !== undefined) { const b = document.createElement("span"); b.className = "r-draft"; b.textContent = "有未应用修改"; row.insertBefore(b, row.querySelector(".r-peek, .r-chev")); }
 }
 function toggleRuleCard(i) {
   if (ruleOpen === i) {
@@ -835,10 +964,15 @@ function toggleRuleCard(i) {
   renderRules();
 }
 
-async function persistRules() {
-  saveRulesDraft();
-  await drainSettings();
-  return !settingsJobs.has("rules");
+async function saveRuleDraft(i) {
+  const ta = document.querySelector("#rule-list [data-rtext]");
+  if (!ta || ruleOpen !== i || settingsComposing.has(ta)) return;
+  const targetName = presets()[i]?.name || null;
+  try { await withRuleWrite(() => persistRuleDraft(targetName)); }
+  catch { document.querySelector("[data-rtext]")?.focus(); return; }
+  ruleEditing = false;
+  renderRules();
+  document.querySelector(`[data-redit="${ruleOpen}"]`)?.focus();
 }
 
 function flashSaved(i) {
@@ -851,34 +985,52 @@ function flashSaved(i) {
   setTimeout(() => s.remove(), 1800);
 }
 
-async function saveRuleText(i) {
+async function applyRulePreset(i) {
   const preset = presets()[i];
   if (!preset) return;
-  const ta = document.querySelector("#rule-list [data-rtext]");
-  const text = ta ? ta.value : presets()[i].draft_text ?? presets()[i].text;
-  if (!text.trim() || [...text].length > RULES_MAX) {
-    await showModal({icon:"warn", title:"规则尚不能应用", body:`正文应为 1–${RULES_MAX} 个字符；草稿会保留，请修改后再应用。`}); return;
+  const draft = preset.draft_text;
+  if (draft === undefined && CFG.rules.active === preset.name) return;
+  if (draft !== undefined) {
+    if (!draft.trim() || [...draft].length > RULES_MAX) {
+      await showModal({icon:"warn", title:"规则尚不能应用", body:`正文应为 1–${RULES_MAX} 个字符；草稿会保留，请修改后再应用。`}); return;
+    }
+    if (!draft.includes("⟦F")) {
+      const choice = await showModal({
+        icon: "warn",
+        title: "规则未包含占位符说明",
+        body: "当前正文未提及 <code>⟦F数字⟧</code> 占位符保留要求，可能导致含公式、代码或图片的段落频繁重试失败。确定仍要应用吗？",
+        buttons: [{ label: "返回预览" }, { label: "仍要应用", kind: "ghost" }],
+      });
+      if (choice !== 1 || presets()[i] !== preset || preset.draft_text !== draft) return;
+    }
   }
-  // 缺少占位符说明时仅作二次确认而非硬拦截，保留用户完全自定义自由度
-  if (!text.includes("⟦F")) {
-    const choice = await showModal({
-      icon: "warn",
-      title: "规则未包含占位符说明",
-      body: "当前正文未提及 <code>⟦F数字⟧</code> 占位符保留要求，可能导致含公式、代码或图片的段落频繁重试失败。确定仍要应用吗？",
-      buttons: [{ label: "继续编辑" }, { label: "仍要应用", kind: "ghost" }],
-    });
-    if (choice !== 1) return;
-    if (presets()[i] !== preset) return;
+  const {name, text} = preset;
+  const known = settingsConfirmed.rules.presets.some(p => p.name === name);
+  const originName = rulePendingRenames.get(name) || null;
+  try {
+    await withRuleWrite(() => commitRuleSettings(before => {
+      const current = before.presets.find(p => p.name === name);
+      const origin = !current && originName ? before.presets.find(p => p.name === originName) : undefined;
+      if ((known && !current) || (originName && !current && !origin) ||
+          (draft !== undefined && (current || origin) && (current || origin).text !== text) ||
+          ruleEditConflicts.has(name) || (originName && ruleEditConflicts.has(originName))) {
+        throw ruleConflictError();
+      }
+      // 已保存且无草稿时只切换生效项；改名未落盘时原子删除旧名并插入新名，避免产生重复预设。
+      const edits = origin ? [{before:origin}, {after:{name, text:draft ?? text}, position:i}]
+        : !current || draft !== undefined ? [{before:current, after:{name, text:draft ?? text}, position:i}] : [];
+      return {patch:{active:name, ...(edits.length ? {edits} : {})}, keepFrom:before, names:origin ? [name, origin.name] : [name], keepActive:false};
+    }));
+  } catch (e) {
+    await showModal({icon:"warn", title:"无法应用规则", body:`当前生效规则和草稿已保留。<br>${esc(formatError(e))}`});
+    return;
   }
-  presets()[i].text = text; delete presets()[i].draft_text;
-  CFG.rules.active = presets()[i].name;
-  if (!(await persistRules())) return;
-  if (presets()[i] !== preset || ruleOpen !== i || preset.draft_text !== undefined) return;
-  ruleEditing = false; renderRules(); flashSaved(i);
+  const index = presets().findIndex(p => p.name === name);
+  flashSaved(index);
+  document.querySelector(`[data-rrow="${index}"]`)?.focus();
 }
 
-// restoreSourceFor 返回预设「恢复默认」的还原源与按钮提示：「物理」
-// 回物理出厂文案，其余（通用学术/新建/改名后的预设）统一回通用学术。
+// 按预设当前名称选用还原正文：「物理」使用物理规则，其他名称使用通用学术规则。
 function restoreSourceFor(name) {
   const physics = name === "物理";
   return {
@@ -887,49 +1039,144 @@ function restoreSourceFor(name) {
   };
 }
 
-function resetRuleText() {
-  const ta = document.querySelector("#rule-list [data-rtext]");
-  if (!ta) return;
-  ta.value = restoreSourceFor(presets()[ruleOpen]?.name).text;
-  captureRuleDraft(ta);
-  ta.focus();
+async function restoreRuleDraft(i) {
+  const p = presets()[i];
+  if (!p) return;
+  const {text} = restoreSourceFor(p.name);
+  const draft = p.draft_text;
+  if ((draft ?? p.text) === text) return;
+  if (draft !== undefined) {
+    const choice = await showModal({
+      icon: "warn",
+      title: "恢复本条默认？",
+      body: "这将替换当前草稿，不会改变正在使用的规则。",
+      buttons: [{label:"取消", kind:"ghost"}, {label:"恢复", kind:"danger"}],
+      focusIndex: 0,
+    });
+    if (choice !== 1 || presets()[i] !== p || p.draft_text !== draft) return;
+  }
+  if (!canWriteRules()) {
+    await showModal({icon:"warn",title:"无法恢复本条默认",body:"请先恢复配置，或等待当前规则保存完成，再还原本条规则。"});
+    return;
+  }
+  const next = {...p}; setRuleDraft(next, text);
+  const known = settingsConfirmed.rules.presets.some(row => row.name === next.name);
+  const originName = rulePendingRenames.get(next.name) || null;
+  try {
+    await withRuleWrite(() => commitRuleSettings(before => {
+      const current = before.presets.find(row => row.name === next.name);
+      const origin = !current && originName ? before.presets.find(row => row.name === originName) : undefined;
+      if ((known && !current) || (originName && !current && !origin) ||
+          ((current || origin) && (current || origin).text !== p.text) ||
+          ruleEditConflicts.has(next.name) || (originName && ruleEditConflicts.has(originName))) {
+        throw ruleConflictError();
+      }
+      const edits = origin ? [{before:origin}, {after:next, position:i}] : [{before:current, after:next, position:i}];
+      const active = origin && before.active === origin.name && CFG.rules.active === next.name ? next.name : undefined;
+      return {patch:{...(active ? {active} : {}), edits}, keepFrom:before, names:origin ? [next.name, origin.name] : [next.name], keepActive:!active};
+    }));
+  } catch (e) {
+    await showModal({icon:"warn",title:"无法恢复本条默认",body:`原规则和草稿已保留。<br>${esc(formatError(e))}`});
+    return;
+  }
+  document.querySelector(`[data-redit="${ruleOpen}"]`)?.focus();
 }
 
-function setRuleLive(i) {
-  CFG.rules.active = presets()[i].name;
-  renderRules(); saveRulesDraft();
+async function resetRulePresets() {
+  const choice = await showModal({
+    icon: "warn",
+    title: "恢复默认预设？",
+    body: "将还原为内置的「物理」和「通用学术」，并启用「物理」。自建预设将被清除。",
+    buttons: [{label: "取消", kind: "ghost"}, {label: "确认", kind: "danger"}],
+    focusIndex: 0,
+  });
+  if (choice !== 1) return;
+  try { await withRuleWrite(() => commitRuleSettings(() => ({patch:defaultRulePresets()}))); }
+  catch (e) {
+    await showModal({icon: "warn", title: "无法恢复默认预设", body: `当前预设和草稿已保留。<br>${esc(formatError(e))}`});
+    return;
+  }
+  ruleOpen = -1;
+  ruleEditing = false;
+  $("undo-rules")?.remove();
+  renderRules();
+}
+
+// 重新读取磁盘中最新的翻译规则，并清除当前规则冲突与未保存草稿。
+async function reloadRuleSettings() {
+  if (!canWriteRules()) return;
+  const hasUnsaved = ruleEditConflicts.size > 0 || !!changedSettings({rules: CFG.rules}, settingsConfirmed).rules;
+  if (hasUnsaved) {
+    const choice = await showModal({
+      icon: "warn",
+      title: "重新读取翻译规则？",
+      body: "将读取磁盘上最新的翻译规则，未保存的规则草稿会被放弃。",
+      buttons: [{label: "取消", kind: "ghost"}, {label: "重新读取", kind: "danger"}],
+      focusIndex: 0,
+    });
+    if (choice !== 1 || !canWriteRules()) return;
+  }
+  try {
+    await withRuleWrite(() => commitRuleAction(async () => {
+      const latest = await App.RecoverConfig("reload");
+      adoptSavedRules(latest.rules, null);
+      return latest.rules;
+    }));
+  } catch (e) {
+    await showModal({icon: "warn", title: "无法重新读取规则", body: esc(formatError(e))});
+    return;
+  }
+  ruleEditing = false;
+  $("undo-rules")?.remove();
+  renderRules();
 }
 
 async function deleteRulePreset(i) {
   const ps = presets();
-  if (ps.length <= 1) return;
-  const removed = copySettings(ps[i]); const oldActive = CFG.rules.active;
+  const target = ps[i];
+  if (!target || ps.length <= 1) return;
+  const removed = copySettings(target);
   if ((await showModal({
     icon: "bad",
-    title: `删除预设「${ps[i].name}」？`,
+    title: `删除预设「${target.name}」？`,
     body: "删除后 10 秒内可撤销。",
     buttons: [{ label: "取消", kind: "ghost" }, { label: "删除", kind: "danger" }],
   })) !== 1) return;
-  ps.splice(i, 1);
-  if (!ps.some((p) => p.name === CFG.rules.active)) CFG.rules.active = ps[0].name;
+  if (!canWriteRules()) {
+    await showModal({icon:"warn",title:"无法删除预设",body:"请先恢复配置，或等待当前规则保存完成，再删除预设。"});
+    return;
+  }
+  const current = presets();
+  if (current[i] !== target || current.length <= 1) return;
+  const oldActive = CFG.rules.active;
+  const removedOrigin = rulePendingRenames.get(target.name) || null;
+  rulePendingRenames.delete(target.name);
+  current.splice(i, 1);
+  if (!current.some((p) => p.name === CFG.rules.active)) CFG.rules.active = current[0].name;
   ruleEditing = false;
   if (ruleOpen === i) ruleOpen = -1;
   else if (ruleOpen > i) ruleOpen -= 1;
   renderRules(); saveRulesDraft();
   showSettingsUndo("rules", () => {
+    if (!canWriteRules()) return false;
     if (presets().some(p => p.name === removed.name)) { showModal({icon:"warn",title:"无法撤销",body:"已有同名预设，请先改名后再撤销。"}); return false; }
     presets().splice(Math.min(i, presets().length), 0, removed);
+    if (removedOrigin && settingsConfirmed.rules.presets.some(p => p.name === removedOrigin) && !presets().some(p => p.name === removedOrigin)) {
+      rulePendingRenames.set(removed.name, removedOrigin);
+    }
     if (oldActive === removed.name) CFG.rules.active = removed.name;
     renderRules(); saveRulesDraft();
   });
+  syncRuleControls();
 }
 
 function addRulePreset() {
+  if (!canWriteRules()) return;
   const ps = presets();
   const names = new Set(ps.map((p) => p.name));
   let n = ps.length + 1;
   while (names.has(`预设${n}`)) n++;
-  // 新建以「通用学术」为底稿：普适基线，与恢复默认的兜底源一致
+  // 新建以「通用学术」为底稿：普适基线，与「恢复本条默认」的兜底源一致
   ps.push({ name: `预设${n}`, text: GENERAL_RULES_TEXT });
   ruleEditing = true;
   ruleOpen = ps.length - 1;
@@ -946,7 +1193,7 @@ function updateRuleCount(ta) {
   el.classList.toggle("over", n >= RULES_MAX);
 }
 
-// startRuleRename 名称就地改名：随时可改、立即落盘，与内容编辑态无关。
+// 改名后提交到设置保存队列；正文草稿不变。
 function startRuleRename(i) {
   if (ruleEditing) {
     // 编辑器内的输入改动已通过 input 事件即时存入草稿。
@@ -966,6 +1213,8 @@ function startRuleRename(i) {
     if (e.key === "Escape") { input.dataset.cancel = "1"; input.blur(); }
   });
   input.addEventListener("blur", () => {
+    if (!input.isConnected || input.dataset.rebuilding) return;
+    if (!canWriteRules() || presets()[i] !== p) { renderRules(); return; }
     const name = input.dataset.cancel ? "" : input.value.trim().slice(0, 20);
     if (!name || name === p.name) { renderRules(); return; }
     if (presets().some((q, j) => q.name === name && j !== i)) {
@@ -973,7 +1222,13 @@ function startRuleRename(i) {
       renderRules();
       return;
     }
-    if (CFG.rules.active === p.name) CFG.rules.active = name;
+    const oldName = p.name;
+    const origin = rulePendingRenames.get(oldName) ?? oldName;
+    rulePendingRenames.delete(oldName);
+    if (origin !== name && settingsConfirmed.rules.presets.some(q => q.name === origin)) {
+      rulePendingRenames.set(name, origin);
+    }
+    if (CFG.rules.active === oldName) CFG.rules.active = name;
     p.name = name;
     renderRules(); saveRulesDraft();
   });
@@ -1223,7 +1478,7 @@ function appendLog(line) {
 // ------------------------------------------------ 启动
 
 // 自绘模态框：替代原生 confirm/alert（原生弹窗会显示 wails.localhost 来源）。
-// showModal({icon:'warn'|'bad', title, body, buttons:[{label, kind}]}) → Promise<按钮下标>；
+// showModal({icon:'warn'|'bad', title, body, buttons:[{label, kind}], focusIndex}) → Promise<按钮下标>；
 // Esc = -1；焦点在弹窗外时 Enter = 首个按钮（下标 0），焦点已在按钮上时触发对应按钮。样式走主题令牌，深浅自适应。
 function showModal(opt) {
   return new Promise((resolve) => {
@@ -1278,7 +1533,7 @@ function showModal(opt) {
     scrim.hidden = false;
     document.addEventListener("keydown", onKey);
     scrim.addEventListener("pointerdown", (e) => { if (e.target === scrim) close(-1); }, { once: true });
-    (btns.querySelector(".btn.primary,.btn.danger") || btns.querySelector(".btn"))?.focus();
+    (btns.children[opt.focusIndex] || btns.querySelector(".btn.primary,.btn.danger") || btns.querySelector(".btn"))?.focus();
   });
 }
 
@@ -1808,15 +2063,16 @@ window.addEventListener("DOMContentLoaded", async () => {
         renderQueue();
       } catch (e) {
         localLog("error", "队列操作失败：" + e);
+        await showModal({ icon: "warn", title: "队列操作失败", body: esc(String(e)) });
       }
     });
-    rt.EventsOn("task:update", (t) => upsertTask(t));
+    rt.EventsOn("task:update", scheduleQueueRefresh);
     rt.EventsOn("queue:change", () => renderQueue());
     rt.EventsOn("log:line", (line) => appendLog(line));
     await loadSettings();
     initSettingsBaseline();
     await checkConfigRecovery();
-    settingsReady = !settingsRecoveryBlocked;
+    settingsReady = !settingsRecoveryBlocked; syncRuleControls();
     if (App.FrontendReady) await App.FrontendReady();
     renderQueue();
     const tail = await App.GetLogTail();

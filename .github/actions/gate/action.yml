@@ -1,7 +1,7 @@
 # 质量门禁（composite action）：Check.yml 与 release.yml 共用的唯一门禁实现。
 # 改门禁步骤只改这个文件。引用前必须先 checkout（本地 action）。
 name: "质量门禁"
-description: "四步：actionlint / go vet / go test（含管线 E2E）/ 前端 E2E"
+description: "工作流检查 / 发布门禁测试 / go vet / go test（含管线 E2E）/ 前端 E2E"
 runs:
   using: composite
   steps:
@@ -12,6 +12,10 @@ runs:
         Invoke-WebRequest "https://github.com/rhysd/actionlint/releases/download/v$v/actionlint_${v}_windows_amd64.zip" -OutFile "$env:RUNNER_TEMP/al.zip"
         Expand-Archive -Force "$env:RUNNER_TEMP/al.zip" "$env:RUNNER_TEMP/al"
         & "$env:RUNNER_TEMP/al/actionlint.exe" -color
+
+    - name: 发布门禁测试
+      shell: pwsh
+      run: python -B tests/test_release_gate.py
 
     - uses: actions/setup-go@v6
       with:

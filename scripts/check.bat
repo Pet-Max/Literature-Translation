@@ -11,8 +11,10 @@ go vet ./...
 if errorlevel 1 set FAILED=1
 
 echo.
-echo [2/4] workflow lint (bash/pwsh syntax consistency)...
+echo [2/4] workflow lint and release gate tests...
 python .github/scripts/lint_workflows.py
+if errorlevel 1 set FAILED=1
+python -B tests/test_release_gate.py
 if errorlevel 1 set FAILED=1
 
 echo.

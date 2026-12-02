@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // cjkThreshold 汉字占比超过此值判定为中文文档。
@@ -16,6 +17,9 @@ const cjkThreshold = 0.30
 
 // readLimit 语言采样上限：文档前 64KB 足以稳定判定。
 const readLimit = 64 * 1024
+
+// 少量水印文字不足以代表 PDF 正文；此时等解析结果再判断。
+const minPDFTextLetters = 40
 
 var (
 	ldFenceRe = regexp.MustCompile("(?ms)^(?:```|~~~)[^\n]*\n.*?^(?:```|~~~)")
@@ -75,6 +79,11 @@ func stripMarkdownNoise(text string) string {
 // CJKRatio 返回剥离公式/代码/URL/双语引用噪声后，汉字占总字母文字的比例。
 // 若检测到显著比例的日语假名，直接返回 0 以防把日文文献误判为中文拒译。
 func CJKRatio(text string) float64 {
+	ratio, _ := languageSample(text)
+	return ratio
+}
+
+func languageSample(text string) (ratio float64, letters int) {
 	cleaned := stripMarkdownNoise(text)
 	han, kana, otherLetters := 0, 0, 0
 	for _, r := range cleaned {
@@ -87,13 +96,39 @@ func CJKRatio(text string) float64 {
 			otherLetters++
 		}
 	}
-	if kana > 0 && float64(kana)/float64(han+kana) > 0.15 {
-		return 0
+	letters = han + kana + otherLetters
+	if (kana > 0 && float64(kana)/float64(han+kana) > 0.15) || han+otherLetters == 0 {
+		return 0, letters
 	}
-	if han+otherLetters == 0 {
-		return 0
+	return float64(han) / float64(han+otherLetters), letters
+}
+
+// PDFTextLanguage 判断 PDF 文字层是否足以判定正文语言，并报告是否为中文。
+func PDFTextLanguage(text string) (chinese, conclusive bool) {
+	// 重复出现的短水印或「Page 1」「Page 2」不能累计成正文证据；长正文不去重。
+	seen := make(map[string]bool)
+	var sample strings.Builder
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && utf8.RuneCountInString(trimmed) < minPDFTextLetters {
+			key := strings.Map(func(r rune) rune {
+				if unicode.IsNumber(r) {
+					return -1
+				}
+				return unicode.ToLower(r)
+			}, trimmed)
+			key = strings.Join(strings.Fields(key), " ")
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		sample.WriteString(line)
+		sample.WriteByte('\n')
 	}
-	return float64(han) / float64(han+otherLetters)
+	ratio, letters := languageSample(sample.String())
+	conclusive = letters >= minPDFTextLetters
+	return conclusive && ratio > cjkThreshold, conclusive
 }
 
 // IsChineseText 按阈值判定文本是否为中文。

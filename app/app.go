@@ -5,6 +5,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,8 +68,6 @@ func NewApp() *App { return &App{} }
 // 先初始化唯一的回调模板，再启动 worker；每个任务分别取得配置和字体快照。
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
-	a.queueCtx, a.queueCancel = context.WithCancel(ctx)
-	a.workerDone = make(chan struct{})
 	loaded, loadErr := config.Load()
 	if loadErr != nil {
 		loaded = config.Default()
@@ -86,7 +85,14 @@ func (a *App) Startup(ctx context.Context) {
 	if loadErr != nil {
 		a.pushLog("error", "配置读取失败，请在设置页恢复；原文件已保留")
 	}
-	go func() { defer close(a.workerDone); a.queue.Worker(a.queueCtx) }()
+	a.startQueueWorker()
+}
+
+func (a *App) startQueueWorker() {
+	ctx, cancel := context.WithCancel(a.ctx)
+	done := make(chan struct{})
+	a.queueCtx, a.queueCancel, a.workerDone = ctx, cancel, done
+	go func() { defer close(done); a.queue.Worker(ctx) }()
 }
 
 // cleanupLegacyWebviewData 一次性清理早期版本遗留的 WebView2 默认数据目录
@@ -113,9 +119,9 @@ func (a *App) cleanupLegacyWebviewData() {
 // 字段写入一律走 queue.Mutate（队列锁内），推送的是值快照。
 func (a *App) newPipeline() (*pipeline.Pipeline, error) {
 	return pipeline.New(nil, pipeline.Callbacks{
-		Log: func(level, msg string) {
-			line := a.pushLog(level, msg)
-			runtime.EventsEmit(a.ctx, "log:line", line)
+		Log: a.logEmit,
+		CheckpointError: func(error) {
+			a.setTask(func(t *Task) { t.CheckpointUncertain = true })
 		},
 		Progress: func(done, total, failed int, doneIdx, failedIdx []int, sweep bool) {
 			a.setTask(func(t *Task) {
@@ -150,13 +156,18 @@ func (a *App) newPipeline() (*pipeline.Pipeline, error) {
 	})
 }
 
-// Shutdown 退出钩子：停队列后强制刷盘任务列表（重启后原样恢复）。
+// Shutdown 停止队列并尝试保存任务。恢复时，未结束的任务回到等待状态。
 func (a *App) Shutdown(ctx context.Context) {
 	a.stopQueue()
-	a.flushQueueNow()
+	if err := a.flushQueueNow(); err != nil {
+		a.pushLog("error", "退出时任务列表未保存："+err.Error())
+	}
 }
 
 func (a *App) stopQueue() {
+	if a.queue != nil {
+		a.queue.Pause()
+	}
 	if a.queueCancel != nil {
 		a.queueCancel()
 	}
@@ -180,20 +191,20 @@ func queuePath() string {
 // 进度事件不触发落盘（只在 Add/Retry/Remove/清理/跑完等状态节点回调），
 // 去抖只为兜住短时间内的连续状态节点。
 func (a *App) persistQueueAsync(tasks []Task) {
-	path := queuePath()
-	if path == "" {
-		return
-	}
 	a.qPersistMu.Lock()
+	defer a.qPersistMu.Unlock()
 	a.qPending = tasks
 	if a.qFlushTimer == nil {
-		a.qFlushTimer = time.AfterFunc(2*time.Second, a.flushQueueNow)
+		a.qFlushTimer = time.AfterFunc(2*time.Second, func() {
+			if err := a.flushQueueNow(); err != nil {
+				a.logEmit("error", "任务列表未保存；退出时会再次尝试："+err.Error())
+			}
+		})
 	}
-	a.qPersistMu.Unlock()
 }
 
-// flushQueueNow 立即写盘（去抖到期或退出时调用）。
-func (a *App) flushQueueNow() {
+// flushQueueNow 保留失败的快照，直到下一次保存成功。
+func (a *App) flushQueueNow() error {
 	a.qPersistMu.Lock()
 	defer a.qPersistMu.Unlock()
 	if a.qFlushTimer != nil {
@@ -201,38 +212,44 @@ func (a *App) flushQueueNow() {
 		a.qFlushTimer = nil
 	}
 	if a.qPending == nil {
-		return
+		return nil
 	}
 	path := queuePath()
 	if path == "" {
-		return
+		return fmt.Errorf("无法确定任务列表保存位置")
 	}
-	data, err := json.MarshalIndent(a.qPending, "", "  ")
+	if err := writeQueue(path, a.qPending); err != nil {
+		return err
+	}
+	a.qPending = nil
+	return nil
+}
+
+func writeQueue(path string, tasks []Task) error {
+	data, err := json.MarshalIndent(tasks, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	// 临时文件 + 原子改名：写一半崩溃不损毁队列
-	if err = os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".queue-*")
 	if err != nil {
-		return
+		return err
 	}
 	tmp := f.Name()
+	defer os.Remove(tmp)
 	if _, err = f.Write(data); err == nil {
-		err = f.Close()
-	} else {
-		f.Close()
+		err = f.Sync()
 	}
-	if err == nil {
-		if err = os.Rename(tmp, path); err != nil && os.Remove(tmp) != nil {
-			// 改名失败且清理失败：留待下次落盘覆盖
-		}
+	closeErr := f.Close()
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		a.qPending = nil // 已持久化，清空待写快照
+	if closeErr != nil {
+		return closeErr
 	}
+	return os.Rename(tmp, path)
 }
 
 // restoreQueue 启动时从 queue.json 恢复任务列表（重置语义在
@@ -373,10 +390,12 @@ func (a *App) runTask(t *Task) error {
 	if a.configBlocked.Load() {
 		return fmt.Errorf("请先恢复配置")
 	}
+	resumeExport := false
 	a.setTask(func(x *Task) {
+		resumeExport = x.resumeExportRequested()
 		x.Status = StatusPending
 		x.Err = ""
-		x.PauseRequested = false
+		x.CheckpointUncertain = false
 		x.DoneIdx, x.FailedIdx, x.Sweeping = nil, nil, false
 		// 接续起步占位：暂停过的任务点「开始」后，首个阶段事件到达前
 		// 不再显示上一轮的「已暂停」文案；新任务/重跑的占位不受影响
@@ -385,8 +404,7 @@ func (a *App) runTask(t *Task) error {
 		}
 	})
 
-	// 任务级上下文：立即暂停只取消当前任务（断点已逐段落盘，重新开始时
-	// 从断点接续），不影响队列其余部分；Shutdown 的全局 queueCtx 语义独立。
+	// 立即暂停只取消当前任务。退出时取消队列上下文，并等待工作线程结束。
 	taskCtx, cancelTask := context.WithCancel(a.queueCtx)
 	defer cancelTask()
 	a.queue.setCancelCurrent(cancelTask)
@@ -399,10 +417,9 @@ func (a *App) runTask(t *Task) error {
 	}
 	defer pl.Close()
 	taskCfg := pl.Cfg
-	if err := validateTaskSettings(t.Kind, taskCfg); err != nil {
-		a.setTask(func(x *Task) { x.Status = StatusFailed; x.Err = err.Error() })
-		a.logEmit("error", t.Code+" 未能开始: "+err.Error())
-		return err
+	settingsErr := validateTaskSettings(t.Kind, taskCfg)
+	if settingsErr != nil && !resumeExport {
+		return a.finishTaskError(t.Code, settingsErr)
 	}
 
 	// 归档方案：每篇文献在归档根下建独立档案夹（四类产物 + _process）
@@ -417,46 +434,43 @@ func (a *App) runTask(t *Task) error {
 	}
 
 	var res *pipeline.Result
-	switch t.Kind {
-	case "pdf":
-		// 上次失败于排版阶段的重试/「开始」接续（排版中暂停）：译文已归档
-		// 且配置未变时仅重导出，不重烧 MinerU / LLM 配额；守卫未过则照旧
-		// 走全流程，原因透出卡片
-		if t.ResumeExport || t.PauseStage == string(StatusRendering) {
-			var attempted bool
-			var reason string
-			res, attempted, reason, err = pl.ResumeExport(taskCtx, plan)
-			if attempted {
-				break // 短路已成或导出本身失败（err 走统一失败路径），不再全流程
+	attemptedExport := false
+	if resumeExport {
+		var reason string
+		res, attemptedExport, reason, err = pl.ResumeExport(taskCtx, plan)
+		if !attemptedExport {
+			// 只有归档可复用时才允许离线重导出；不能静默进入需要凭据的流程。
+			if settingsErr != nil {
+				return a.finishTaskError(t.Code, fmt.Errorf("无法仅重导出（%s）：%w", reason, settingsErr))
+			}
+			next := "翻译并导出"
+			if t.Kind == "pdf" {
+				next = "解析、校准、翻译并导出"
 			}
 			a.setTask(func(x *Task) {
-				x.ResumeNote = "无法续用上次译文（" + reason + "），本次重新解析、校准、翻译并导出"
+				x.ResumeExport = false
+				x.PauseStage = ""
+				x.ResumeNote = "无法续用上次译文（" + reason + "），本次重新" + next
 			})
 		}
+	}
+
+	switch {
+	case attemptedExport:
+		// 导出已尝试，无论成功还是失败，都不回退至云端翻译。
+	case t.Kind == "pdf":
 		a.setTask(func(x *Task) {
 			x.Status = StatusParsing
 			x.Stage = "MinerU 精准解析"
 		})
 		res, err = pl.RunPDF(taskCtx, t.SourcePath, "", plan)
-	case "md":
-		// 同 pdf：MD 任务失败于排版阶段的重试/「开始」接续也可仅重导出
-		if t.ResumeExport || t.PauseStage == string(StatusRendering) {
-			var attempted bool
-			var reason string
-			res, attempted, reason, err = pl.ResumeExport(taskCtx, plan)
-			if attempted {
-				break
-			}
-			a.setTask(func(x *Task) {
-				x.ResumeNote = "无法续用上次译文（" + reason + "），本次重新翻译并导出"
-			})
-		}
+	case t.Kind == "md":
 		a.setTask(func(x *Task) {
 			x.Status = StatusTranslating
 			x.Stage = "翻译中"
 		})
 		res, err = pl.TranslateMD(taskCtx, t.SourcePath, "", plan)
-	case "export":
+	case t.Kind == "export":
 		a.setTask(func(x *Task) {
 			x.Status = StatusRendering
 			x.Stage = "排版中"
@@ -467,45 +481,7 @@ func (a *App) runTask(t *Task) error {
 	}
 
 	if err != nil {
-		paused := false
-		a.setTask(func(x *Task) {
-			// 立即暂停：不是错误——断点已逐段落盘，任务回到等待，
-			// 点「开始」从断点接续；解析/排版被中断则对应步骤作废重跑
-			if x.PauseRequested {
-				paused = true
-				switch x.Status {
-				case StatusTranslating:
-					x.Stage = fmt.Sprintf("翻译已暂停（已完成 %d/%d 段）", x.Done, x.Total)
-					x.PauseStage = ""
-				case StatusParsing:
-					x.Stage = "解析已暂停（重开将重新解析）"
-					x.PauseStage = ""
-				case StatusRendering:
-					x.Stage = "导出已暂停（重开将重新导出）"
-					// 记住暂停发生在排版阶段：文案与逻辑解耦，重试与
-					// 「开始」接续的仅重导出判定不依赖卡片文案
-					x.PauseStage = string(StatusRendering)
-				default:
-					// 兜底：任务尚未进入任何活动阶段（如 PrepareTask 窗口）
-					x.Stage = "已暂停"
-					x.PauseStage = ""
-				}
-				x.Status = StatusPending
-				x.Err = ""
-				x.ResumeNote = "" // 降级提示描述的是被暂停打断的那次尝试，暂停即清
-				x.PauseRequested = false
-				return
-			}
-			x.Status = StatusFailed
-			x.Err = err.Error()
-		})
-		if paused {
-			a.logEmit("info", t.Code+" 已暂停：断点已逐段落盘，点「开始」从断点接续")
-			// 返回 nil：Worker 不再强制覆盖失败态（暂停态已在上面就位）
-			return nil
-		}
-		a.logEmit("error", t.Code+" 失败: "+err.Error())
-		return err
+		return a.finishTaskError(t.Code, err)
 	}
 
 	a.setTask(func(x *Task) {
@@ -519,10 +495,52 @@ func (a *App) runTask(t *Task) error {
 		x.Failed = len(res.Failed)
 		x.RefsKept = res.KeptReferences
 		x.ResumeNote = "" // 降级提示只描述本次尝试，成功即清
+		x.ResumeExport = false
 		x.PauseRequested = false
 		x.PauseStage = ""
 	})
 	return nil
+}
+
+// finishTaskError 区分主动中断与真正失败，以便退出后保持可接续状态。
+func (a *App) finishTaskError(code string, err error) error {
+	closing := a.queueCtx.Err() != nil && errors.Is(err, context.Canceled)
+	paused, checkpointUncertain := false, false
+	a.setTask(func(x *Task) {
+		if !x.PauseRequested && !closing {
+			x.Status = StatusFailed
+			x.Err = err.Error()
+			return
+		}
+		paused, checkpointUncertain = true, x.CheckpointUncertain
+		switch x.Status {
+		case StatusTranslating:
+			x.Stage = fmt.Sprintf("翻译已暂停（已完成 %d/%d 段）", x.Done, x.Total)
+			x.PauseStage = ""
+		case StatusParsing:
+			x.Stage = "解析已暂停（重开将重新解析）"
+			x.PauseStage = ""
+		case StatusRendering:
+			x.Stage = "导出已暂停（重开将重新导出）"
+			x.PauseStage = string(StatusRendering)
+		default:
+			x.Stage = "已暂停"
+		}
+		x.Status = StatusPending
+		x.Err = ""
+		x.ResumeNote = ""
+		x.PauseRequested = false
+	})
+	if paused {
+		if checkpointUncertain {
+			a.logEmit("warn", code+" 已暂停：部分断点未保存，接续时可能需要补翻")
+		} else {
+			a.logEmit("info", code+" 已暂停：点「开始」从可用断点接续")
+		}
+		return nil
+	}
+	a.logEmit("error", code+" 失败: "+err.Error())
+	return err
 }
 
 // taskPipeline 为单次任务绑定独立的配置快照，而不改动可复用的回调集合。
@@ -569,12 +587,16 @@ type MDFileInfo struct {
 const mdSampleLimit = 64 * 1024
 
 // detectTextLang 识别文本样本的主语言（zh / ja / ko / en，无有效字母时返回空串）。
-// 中文判定与 pipeline.IsChineseText 使用同一阈值，以保证与 RunPDF、QueueAddMD 结论一致；
-// 非中文再按字符占比区分：假名 ≥5 且占比 >15% 判为日文，谚文 ≥5 且占比 >30% 判为韩文。
+// 中文标签使用 pipeline.IsChineseText；PDF 预检另要求文字层有足够信息。
 func detectTextLang(text string) string {
 	if pipeline.IsChineseText(text) {
 		return "zh"
 	}
+	return detectNonChineseTextLang(text)
+}
+
+// 非中文标签按假名和谚文的数量与占比区分日文、韩文和其他文字。
+func detectNonChineseTextLang(text string) string {
 	han, kana, hangul, otherLetters := 0, 0, 0, 0
 	for _, r := range text {
 		switch {
@@ -670,9 +692,13 @@ func (a *App) inspectAndUpdatePDFTask(id, p string, logExtra bool) {
 		size = st.Size()
 	}
 	parts := pipeline.EstimateParts(pages, size)
-	lang := detectTextLang(sampleText)
-	if lang == "" {
-		lang = "scan"
+	lang := "scan"
+	if chinese, known := pipeline.PDFTextLanguage(sampleText); known {
+		if chinese {
+			lang = "zh"
+		} else {
+			lang = detectNonChineseTextLang(sampleText)
+		}
 	}
 	if tk, ok := a.queue.MutateByID(id, func(x *Task) {
 		x.Pages = pages
@@ -704,7 +730,7 @@ func (a *App) inspectPDFTasksAsync(tasks []Task, logExtra bool, recoverPrefix st
 			}
 		}()
 		for _, t := range tasks {
-			if a.queueCtx != nil && a.queueCtx.Err() != nil {
+			if a.ctx != nil && a.ctx.Err() != nil {
 				return
 			}
 			a.inspectAndUpdatePDFTask(t.ID, t.SourcePath, logExtra)
@@ -804,7 +830,7 @@ func (a *App) QueueStart() error {
 	}
 	for _, t := range a.queue.List() {
 		if t.Status == StatusPending {
-			if err := validateTaskSettings(t.Kind, cfg); err != nil {
+			if err := validateQueuedTask(t, cfg); err != nil {
 				return err
 			}
 		}
@@ -822,12 +848,11 @@ func (a *App) QueuePause() {
 	a.logEmit("info", "队列已暂停：当前任务完成后停止")
 }
 
-// QueuePauseNow 立即暂停：中断当前任务（断点已逐段落盘，重新开始时从
-// 断点接续），并暂停队列不再领取等待中的任务。无进行中任务时等价于暂停。
+// QueuePauseNow 中断当前任务并暂停队列。重新开始后复用已保存的进度。
 func (a *App) QueuePauseNow() {
 	a.queue.PauseNow()
 	a.afterQueueChange()
-	a.logEmit("info", "已立即暂停：断点已逐段落盘，点「开始」从断点接续")
+	a.logEmit("info", "已请求立即暂停，等待当前任务停止")
 }
 
 // QueueStartOne 只开始一个等待中的任务（提到队首，跑完即停，其余任务不动）。
@@ -841,7 +866,7 @@ func (a *App) QueueStartOne(id string) error {
 	}
 	for _, t := range a.queue.List() {
 		if t.ID == id {
-			if err := validateTaskSettings(t.Kind, cfg); err != nil {
+			if err := validateQueuedTask(t, cfg); err != nil {
 				return err
 			}
 		}

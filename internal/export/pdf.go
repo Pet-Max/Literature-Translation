@@ -13,12 +13,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -90,55 +90,58 @@ func FindBrowser() (string, error) {
 	return "", errors.New("未找到 Microsoft Edge 或 Chrome，无法导出 PDF（任装其一即可）")
 }
 
-// PrintPDF 把 htmlContent（排版好的 HTML）打印为 outPDF（绝对路径）。
-// 返回实际写入的路径——目标被阅读器占用时自动改用带时间戳的备用名。
-// userFontsDir 为用户导入字体目录（空串表示不挂载）。
-// workDir 作为 HTTP 根目录，供 HTML 里的图片相对路径引用。
-// logf 接收渲染过程的用户可见提示（公式降级报告；nil 表示静默）。
+// 文档相对路径与应用内置资源使用不同的 URL 空间。
+const documentPrefix = "/__doc/"
+
+func printHandler(workDir, htmlContent, userFontsDir, token string) (string, http.Handler) {
+	mux := http.NewServeMux()
+	files := http.StripPrefix(documentPrefix, http.FileServer(http.Dir(workDir)))
+	mux.HandleFunc(documentPrefix, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != documentPrefix {
+			files.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(htmlContent))
+	})
+	mux.Handle("/assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(render.AssetsSub()))))
+	if userFontsDir != "" {
+		if _, err := os.Stat(userFontsDir); err == nil {
+			mux.Handle("/userfonts/", http.StripPrefix("/userfonts/", http.FileServer(http.Dir(userFontsDir))))
+		}
+	}
+	return documentPrefix, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Lit-Token") != token {
+			http.NotFound(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// PrintPDF 将 HTML 打印到一个新的暂存文件，不覆盖既有文件。
+// 正式发布、输入复检与占用时另存由管线处理。
 func PrintPDF(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir string, logf func(string)) (string, error) {
 	browser, err := FindBrowser()
 	if err != nil {
 		return "", err
 	}
 
-	// 临时 HTTP 服务：/ = 工作目录（图片相对路径），/assets/ = 嵌入的 KaTeX，
-	// /__final = 内存中的排版结果（不再向用户目录写 final.html）
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	mux := http.NewServeMux()
-	mux.Handle("/", http.FileServer(http.Dir(workDir)))
-	mux.HandleFunc("/__final", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write([]byte(htmlContent))
-	})
-	mux.Handle("/assets/", http.StripPrefix("/assets/",
-		http.FileServer(http.FS(render.AssetsSub()))))
-	if userFontsDir != "" {
-		if _, err := os.Stat(userFontsDir); err == nil {
-			mux.Handle("/userfonts/", http.StripPrefix("/userfonts/",
-				http.FileServer(http.Dir(userFontsDir))))
-		}
-	}
-	// 访问令牌：服务监听 127.0.0.1 随机端口，但本机其他进程仍可端口扫描
-	// 直连。令牌经 chromedp 会话头下发（见下方 SetExtraHTTPHeaders），
-	// 未携带令牌的请求一律 404——工作目录与用户字体读不走。
+	// 临时服务只接受携带当前打印任务令牌的请求。
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", fmt.Errorf("生成访问令牌失败: %w", err)
 	}
 	token := hex.EncodeToString(raw[:])
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Lit-Token") != token {
-			http.NotFound(w, r)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})}
+	pagePath, handler := printHandler(workDir, htmlContent, userFontsDir, token)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	srv := &http.Server{Handler: handler}
 	go srv.Serve(ln)
 	defer srv.Close()
-	url := fmt.Sprintf("http://127.0.0.1:%d/__final", ln.Addr().(*net.TCPAddr).Port)
+	url := fmt.Sprintf("http://127.0.0.1:%d%s", ln.Addr().(*net.TCPAddr).Port, pagePath)
 
 	profileDir, err := os.MkdirTemp("", "literature-edge-*")
 	if err != nil {
@@ -181,7 +184,7 @@ func PrintPDF(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir st
 	}
 
 	var ktxStatsJSON string
-	written := outPDF
+	var missingImages []string
 	err = chromedp.Run(runCtx,
 		// 本会话所有请求带上访问令牌（对应上方 HTTP 服务的校验）
 		network.Enable(),
@@ -197,6 +200,17 @@ func PrintPDF(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir st
 		chromedp.Sleep(400*time.Millisecond),
 		chromedp.Evaluate(`fitWideFormulas();fitWideOverflow();fitPrintFormulas()`, nil),
 		chromedp.Sleep(300*time.Millisecond),
+		// 只检查文档本地图；不改变远程资源的安全策略。
+		chromedp.Evaluate(fmt.Sprintf(`Array.from(document.images).filter(img => {
+			const url = img.currentSrc || img.src;
+			return url.startsWith(location.origin + %q) && (!img.complete || img.naturalWidth === 0);
+		}).slice(0, 5).map(img => img.getAttribute("src"))`, documentPrefix), &missingImages),
+		chromedp.ActionFunc(func(context.Context) error {
+			if len(missingImages) > 0 {
+				return fmt.Errorf("排版未能加载本地图片：%s", strings.Join(missingImages, "、"))
+			}
+			return nil
+		}),
 		// 公式渲染结果整体取回（数量+样例消息）；空串说明页面异常
 		chromedp.Evaluate(`window.__renderStats && Array.isArray(window.__renderStats.errors)
 			? JSON.stringify({ n: window.__renderStats.errors.length,
@@ -248,25 +262,14 @@ func PrintPDF(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir st
 			if err != nil {
 				return fmt.Errorf("打印 PDF 失败: %w", err)
 			}
-			if err := os.MkdirAll(filepath.Dir(outPDF), 0o755); err != nil {
-				return err
-			}
-			if werr := os.WriteFile(outPDF, buf, 0o644); werr != nil {
-				// 目标可能被阅读器占用：写入带时间戳的备用名
-				written = strings.TrimSuffix(outPDF, ".pdf") +
-					time.Now().Format("_150405") + ".pdf"
-				if err2 := os.WriteFile(written, buf, 0o644); err2 != nil {
-					return fmt.Errorf("写入 PDF 失败：%v（文件可能被阅读器占用，请关闭后重试；备用路径也失败：%v）", werr, err2)
-				}
-			}
-			return nil
+			return writeStagedPDF(outPDF, bytes.NewReader(buf))
 		}),
 	)
 	if err != nil {
 		// 打印超时单独说明（避免漏出英文的 context deadline exceeded）；
 		// 包裹 %w 供 IsPrintScaleErr 分类，触发调用方的分段打印回退
 		if errors.Is(err, context.DeadlineExceeded) {
-			return written, fmt.Errorf("PDF 打印超时（6 分钟）：文档较大或公式较多时可能发生（%w）", err)
+			return "", fmt.Errorf("PDF 打印超时（6 分钟）：文档较大或公式较多时可能发生（%w）", err)
 		}
 		// 启动类错误（chrome failed to start）已由 chromedp 自带浏览器输出；
 		// 其余错误（轮询超时、打印失败等）的浏览器输出本会被丢弃，这里补上，
@@ -275,7 +278,29 @@ func PrintPDF(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir st
 			err = fmt.Errorf("%w\n浏览器输出: %s", err, out)
 		}
 	}
-	return written, err
+	if err != nil {
+		return "", err
+	}
+	return outPDF, nil
+}
+
+func writeStagedPDF(path string, data io.Reader) (err error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = os.Remove(path)
+		}
+	}()
+	if _, err := io.Copy(f, data); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // IsPrintScaleErr 判定是否为「整本文档打印规模类」失败：打印生成阶段

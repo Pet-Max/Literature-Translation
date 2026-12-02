@@ -11,7 +11,7 @@ export function DefaultGlossary():Promise<Array<config.Term>>;
 
 export function FetchModelsWithConfig(arg1:string,arg2:string):Promise<Array<string>>;
 
-export function FinishSettingsClose():Promise<void>;
+export function FinishSettingsClose(arg1:boolean):Promise<void>;
 
 export function FontAdd(arg1:string):Promise<config.UserFont>;
 

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -37,10 +38,11 @@ type StageFunc func(stage string)
 
 // Callbacks 调用方注入的输出通道。
 type Callbacks struct {
-	Log        LogFunc
-	Progress   ProgressFunc
-	ParseState ParseStateFunc
-	Stage      StageFunc
+	Log             LogFunc
+	Progress        ProgressFunc
+	ParseState      ParseStateFunc
+	Stage           StageFunc
+	CheckpointError func(error)
 }
 
 // stage 内部辅助：切阶段。
@@ -63,6 +65,8 @@ type Pipeline struct {
 	// GUI 任务流的 taskPipeline() 会复制基础管线并替换 Cfg（基础管线
 	// 创建时 Cfg 为 nil、由 PrepareTask 填充）——若用捕获 cfg 的闭包，
 	// 任务里拿到的就是 nil，实机曾触发（invalid memory address）。
+	// 测试注入打印器以模拟打印过程中输入变化或写盘失败。
+	printPDFFn   func(context.Context, string, string, string, string, func(string)) (string, error)
 	parseOneFn   func(ctx context.Context, pdfPath, workDir string, onState func(string)) (*mineru.Result, error)
 	parseBatchFn func(ctx context.Context, pdfPaths []string, workDir string, onState func(idx int, state string)) ([]*mineru.Result, []error, error)
 }
@@ -140,7 +144,7 @@ func (p *Pipeline) Check() error {
 // RunPDF 全流程：MinerU 解析 → 拼写校准 → 翻译 → 导出。
 // plan 非 nil 时启用归档体系：过程文件留在 _process/mineru，四类产物分目录归档；
 // plan 为 nil 时沿用旧平铺行为（工作目录在源文件旁，CLI 兼容）。
-// 解析前做语言预检：中文 PDF 直接报错返回，不烧 MinerU 配额
+// 文字层足以判定为中文时，在发起解析请求前结束；文字不足时使用解析结果复检。
 // （文本层为空的扫描件放行，由解析后流程自然处理）。
 func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, plan *ArchivePlan) (*Result, error) {
 	if err := ctx.Err(); err != nil {
@@ -173,23 +177,25 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 		}
 		parseDir = filepath.Join(workDir, "parse")
 		outPDF = filepath.Join(workDir, stem+"_zh.pdf")
-		if cfg.Export.OutputDir != "" {
+		if outDirOverride == "" && cfg.Export.OutputDir != "" {
 			outPDF = filepath.Join(cfg.Export.OutputDir, stem+"_zh.pdf")
 		}
 		zhMD = filepath.Join(parseDir, stem+"_zh.md")
 	}
 
-	// [0/4] 语言预检：本地抽文本层判定，中文 PDF 直接拒绝（不烧 MinerU 配额）。
-	// 抽到的文本层留给 [1.5] 拼写校准复用，避免同一 PDF 抽两遍。
+	// [0/4] 先检查本地文字层；正文信息不足时，改用解析后的 Markdown 判断。
+	// 后续步骤复用已提取的文字，避免同一个 PDF 读取两遍。
 	var srcText string
+	var languageKnown bool
 	if text, err := pdftext.ExtractText(input.Path); err == nil {
 		srcText = text
-		if IsChineseText(text) {
+		var chinese bool
+		chinese, languageKnown = PDFTextLanguage(text)
+		if chinese {
 			p.warnf("语言预检：中文 PDF，无需翻译流程")
 			return nil, fmt.Errorf("检测到中文 PDF，无需翻译。")
 		}
 	}
-	// 预检失败（无文本层/引擎异常）不拦路，走正常流程
 
 	// [1/4] MinerU 解析（内部判定页数/体积：未超限单文件；超限分片接续）。
 	// 解析复用守卫：归档英文 MD 与源文件、配置指纹、校准后内容哈希一致时
@@ -217,6 +223,9 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 		return nil, err
 	}
 	p.logf("解析完成，用时 %s：%s", time.Since(start).Round(time.Second), res.MDPath)
+	if !languageKnown && FileIsChinese(res.MDPath) {
+		return nil, fmt.Errorf("检测到中文扫描 PDF（解析后判定），无需翻译。")
+	}
 
 	// 校准会原地改写解析产物；先在结果目录留一份未校准底稿（full.raw.md），
 	// 供重试排查与人工审计，避免原地校准覆盖原始解析产物。备份失败不拦路。
@@ -329,11 +338,8 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 	if err := p.finishRun(ctx, pdfPath, translateSrc, zhMD, plan, tr); err != nil {
 		return nil, err
 	}
-	finalPath, err := p.export(ctx, zhTarget{MDPath: zhMD, Dir: renderDir, Title: stem}, outPDF, cfg.Export.TOC, cfg.Export.TwoColumn)
+	finalPath, err := p.export(ctx, zhTarget{MDPath: zhMD, Dir: renderDir, Title: stem}, outPDF, cfg.Export.TOC, cfg.Export.TwoColumn, input.check)
 	if err != nil {
-		return nil, err
-	}
-	if err := input.check(ctx); err != nil {
 		return nil, err
 	}
 	// 任务成功：分片接续的中间产物（片 PDF/片结果/探针窗口）不再需要，
@@ -483,11 +489,8 @@ func (p *Pipeline) TranslateMD(ctx context.Context, mdPath, outPDFOverride strin
 		}
 	}
 	finalPath, err := p.export(ctx, zhTarget{MDPath: renderMD, Dir: renderRoot, Title: stem}, outPDF,
-		cfg.Export.TOC, cfg.Export.TwoColumn)
+		cfg.Export.TOC, cfg.Export.TwoColumn, input.check)
 	if err != nil {
-		return nil, err
-	}
-	if err := input.check(ctx); err != nil {
 		return nil, err
 	}
 	archiveDir := renderDir
@@ -516,19 +519,16 @@ func (p *Pipeline) ExportMD(ctx context.Context, mdPath, outPDF string, toc, two
 		useTwo = *twoCol
 	}
 	result, err := p.export(ctx, zhTarget{MDPath: input.Path, Dir: input.dir,
-		Title: strings.TrimSuffix(filepath.Base(mdPath), filepath.Ext(mdPath))}, outPDF, useTOC, useTwo)
+		Title: strings.TrimSuffix(filepath.Base(mdPath), filepath.Ext(mdPath))}, outPDF, useTOC, useTwo, input.check)
 	if err != nil {
-		return "", err
-	}
-	if err = input.check(ctx); err != nil {
 		return "", err
 	}
 	return result, nil
 }
 
 // ExportMDPlan 归档体系的仅排版导出（中文 MD → 04_zh_pdf/<原名>.pdf）。
-// 源 md 原名拷入 03_zh_md（含旁侧 images/），渲染 HTTP root 用源目录保证
-// 图片相对链接有效。不启动翻译引擎，纯 Go 渲染 + Edge 打印。
+// 将源 Markdown 和引用的图片复制到 03_zh_md，从归档目录读取资源。
+// 不启动翻译引擎，使用 Edge 或 Chrome 打印 PDF。
 func (p *Pipeline) ExportMDPlan(ctx context.Context, mdPath string, plan *ArchivePlan) (*Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -567,11 +567,8 @@ func (p *Pipeline) ExportMDPlan(ctx context.Context, mdPath string, plan *Archiv
 	}
 	outPDF := filepath.Join(plan.ZhPDFDir, stem+".pdf")
 	finalPath, err := p.export(ctx, zhTarget{MDPath: archivedMD, Dir: plan.ZhMDDir, Title: stem},
-		outPDF, p.Cfg.Export.TOC, p.Cfg.Export.TwoColumn)
+		outPDF, p.Cfg.Export.TOC, p.Cfg.Export.TwoColumn, input.check)
 	if err != nil {
-		return nil, err
-	}
-	if err := input.check(ctx); err != nil {
 		return nil, err
 	}
 	return &Result{OutPDF: finalPath, ZHMD: archivedMD, WorkDir: plan.Dir}, nil
@@ -592,14 +589,23 @@ func (p *Pipeline) ExportMDPlan(ctx context.Context, mdPath string, plan *Archiv
 func (p *Pipeline) ResumeExport(ctx context.Context, plan *ArchivePlan) (*Result, bool, string, error) {
 	m, checkErr := p.resumableRun(plan)
 	if checkErr != nil {
-		p.logf("仅重试导出未生效（%v），走全流程", checkErr)
+		p.logf("不能复用已归档的译文：%v", checkErr)
 		return nil, false, checkErr.Error(), nil
 	}
 	doneCount := m.Done
 	p.logf("检测到上次翻译已完成（%d 段），跳过解析与翻译，直接排版导出", doneCount)
 	title := strings.TrimSuffix(filepath.Base(plan.SourcePath), filepath.Ext(plan.SourcePath))
 	finalPath, err := p.export(ctx, zhTarget{MDPath: plan.ZhMDPath, Dir: plan.ZhMDDir, Title: title},
-		plan.ZhPDFPath, p.Cfg.Export.TOC, p.Cfg.Export.TwoColumn)
+		plan.ZhPDFPath, p.Cfg.Export.TOC, p.Cfg.Export.TwoColumn, func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			current, err := p.resumableRun(plan)
+			if err != nil || !reflect.DeepEqual(current, m) {
+				return fmt.Errorf("打印期间源文件、译文或归档记录发生变化，请重新运行")
+			}
+			return nil
+		})
 	if err != nil {
 		return nil, true, "", fmt.Errorf("仅重试导出失败: %w（如需全流程重译，删除归档 03_zh_md 中的译文后重试）", err)
 	}
@@ -637,7 +643,8 @@ func (p *Pipeline) translate(ctx context.Context, sourcePath, mdPath, outPath st
 				p.CB.Progress(ev.Done, ev.Total, ev.Failed, ev.DoneIdx, ev.FailedIdx, ev.Sweep)
 			}
 		},
-		Logf: func(format string, a ...any) { p.warnf(format, a...) },
+		Logf:            func(format string, a ...any) { p.warnf(format, a...) },
+		CheckpointError: p.CB.CheckpointError,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -665,7 +672,7 @@ type zhTarget struct {
 // 浏览器，不落盘、不污染用户的文档文件夹。预算 15 分钟 = 整本直出 6 分钟
 // + 分段打印回退余量；超时派生自任务 ctx（此前用 Background，任务取消
 // 拦不住导出）。
-func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC, useTwo bool) (string, error) {
+func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC, useTwo bool, validate func(context.Context) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -721,12 +728,27 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 	}
 	// 浏览器启动类故障在 printWithRetry 里自动重试；整本直出的打印规模
 	// 类失败（生成崩溃/超时）转分段打印回退——超大文档分段渲染打印更稳定
-	var finalPath string
-	finalPath, err = p.printWithRetry(ctx, t.Dir, htmlDoc, outPDF, fontsDir)
-	if err != nil && export.IsPrintScaleErr(err) && len(mdBytes) >= chunkTargetBytes {
-		p.warnf("整本打印未成功（%v）——改用分段打印合并", err)
-		finalPath, err = p.chunkedExport(ctx, mdBytes, t, outPDF, cfg, useTOC, useTwo, fontsDir, htmlDoc)
+	if err := os.MkdirAll(filepath.Dir(outPDF), 0o755); err != nil {
+		return "", err
 	}
+	stagingDir, err := os.MkdirTemp(filepath.Dir(outPDF), ".lit-print-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(stagingDir)
+	stagedPDF := filepath.Join(stagingDir, "result.pdf")
+	_, err = p.printWithRetry(ctx, t.Dir, htmlDoc, stagedPDF, fontsDir)
+	if err != nil && export.IsPrintScaleErr(err) && ctx.Err() == nil && len(mdBytes) > chunkTargetBytes {
+		chunks := splitMarkdownChunks(string(mdBytes), chunkTargetBytes, chunkMaxCount)
+		if len(chunks) > 1 {
+			p.warnf("整本打印未成功（%v）——改用分段打印合并", err)
+			err = p.chunkedExport(ctx, chunks, t, stagedPDF, cfg, useTOC, useTwo, fontsDir, htmlDoc)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	finalPath, err := publishPDF(ctx, stagedPDF, outPDF, validate)
 	if err != nil {
 		return "", err
 	}

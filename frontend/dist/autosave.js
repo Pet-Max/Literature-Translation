@@ -2,6 +2,13 @@
 const settingsJobs = new Map();
 let settingsRunning = null;
 let settingsActiveJob = null;
+// 用户确认的规则操作不进入普通重试队列，但与其他设置共用串行写入器。
+let pendingRuleCommit = null;
+const ruleEditConflicts = new Set();
+// 记录尚未落盘的改名映射（本地新名 -> 已确认原名），避免显式提交提前执行时产生重复预设。
+const rulePendingRenames = new Map();
+const formatError = (e) => e instanceof Error ? e.message : String(e);
+const isRuleConflictError = (e) => /其他窗口|已存在|已不存在|重新读取/.test(formatError(e));
 let settingsConfirmed = null;
 let sidebarVersion = null;
 let sidebarServiceConfig = null;
@@ -46,6 +53,8 @@ function settingsFieldValue(id) {
   return el.value;
 }
 function initSettingsBaseline() {
+  ruleEditConflicts.clear();
+  rulePendingRenames.clear();
   sidebarServiceConfig = copySettings({mineru: CFG.mineru, llm: CFG.llm});
   settingsConfirmed = copySettings(CFG);
   settingsConfirmed.glossary_rows = copySettings(CFG.glossary);
@@ -123,10 +132,18 @@ function settingsState(section, state, message = "") {
   if (el.textContent !== label) el.replaceChildren(document.createTextNode(label));
   for (const failure of failures) {
     const b = document.createElement("button"); b.className = "btn ghost-sm";
-    b.disabled = settingsRecoveryBlocked;
+    b.disabled = settingsRecoveryBlocked || (failure.section === "rules" && ruleWritePending);
     b.textContent = failures.length > 1 ? (failure.section === "output-font" ? "重试字体" : "重试归档目录") : "重试";
-    b.addEventListener("click", () => { if (settingsRecoveryBlocked) return; const j = settingsJobs.get(failure.section); if (j) { j.error = null; j.ready = true; settingsState(failure.section, "saving"); drainSettings(); } });
+    b.addEventListener("click", () => { if (b.disabled || settingsRecoveryBlocked || (failure.section === "rules" && ruleWritePending)) return; const j = settingsJobs.get(failure.section); if (j) { j.error = null; j.ready = true; settingsState(failure.section, "saving"); drainSettings(); } });
     el.appendChild(b);
+    if (failure.section === "rules" && (ruleEditConflicts.size > 0 || isRuleConflictError(failure.message))) {
+      const reload = document.createElement("button"); reload.className = "btn ghost-sm";
+      reload.dataset.rulesReload = "1";
+      reload.disabled = settingsRecoveryBlocked || ruleWritePending;
+      reload.textContent = "重新读取";
+      reload.addEventListener("click", () => { if (!reload.disabled) reloadRuleSettings(); });
+      el.appendChild(reload);
+    }
   }
 }
 function queueSettings(section, patch, delay = 0, run = null) {
@@ -166,8 +183,14 @@ function queueSettingsAction(section, run, patch = null) {
 }
 function drainSettings() {
   if (settingsRunning) return settingsRunning;
-  settingsRunning = (async () => {
+  settingsRunning = Promise.resolve().then(async () => {
     for (;;) {
+      if (pendingRuleCommit) {
+        const action = pendingRuleCommit;
+        pendingRuleCommit = null;
+        await runRuleCommit(action);
+        continue;
+      }
       if (settingsRecoveryBlocked) break;
       const job = [...settingsJobs.values()].find(j => j.ready && !j.error);
       if (!job) break;
@@ -178,38 +201,54 @@ function drainSettings() {
       }
       settingsActiveJob = job;
       try {
-        const applied = job.run ? await job.run() : await App.UpdateSettings(job.patch);
-        settingsConfirmed = mergeSettings(settingsConfirmed, job.patch || applied || {});
+        const applied = job.section === "rules" ? await saveQueuedRules(job.patch.rules)
+          : job.run ? await job.run() : await App.UpdateSettings(job.patch);
+        if (job.section !== "rules") settingsConfirmed = mergeSettings(settingsConfirmed, job.patch || applied || {});
         // 仅用已落盘的服务配置刷新侧栏状态，不回写实时表单内容。
         if (job.section === "service") sidebarServiceConfig = copySettings({mineru: applied.mineru, llm: applied.llm});
-        settingsState(job.section, settingsJobs.has(job.section) ? "saving" : "saved");
+        if (job.section !== "rules" || !pendingRuleCommit) {
+          settingsState(job.section, settingsJobs.has(job.section) ? "saving" : "saved");
+        }
       } catch (e) {
+        await checkConfigRecovery();
         const newer = settingsJobs.get(job.section);
         if (newer?.timer) clearTimeout(newer.timer);
         if (newer?.run && !newer.patch) {
-          // 新的字体导入动作会覆盖此前失败的字体切换，导入完成后再确定实际字体名。
+          // 较新的自定义写入替换此前失败的局部补丁；规则显式操作使用独立的队列项。
           job.patch = null; job.run = newer.run;
         } else if (newer) {
           job.patch = mergeSettings(job.patch || {}, newer.patch || {});
           if (newer.run) job.run = newer.run;
         }
-        if (job.patch) {
+        if (job.section === "rules") {
+          job.patch = changedSettings({rules: CFG.rules}, settingsConfirmed);
+          if (!Object.keys(job.patch).length) {
+            settingsJobs.delete(job.section); settingsState(job.section, "idle"); continue;
+          }
+        } else if (job.patch) {
           job.patch = changedSettings(job.patch, settingsConfirmed);
           if (!Object.keys(job.patch).length) {
             settingsJobs.delete(job.section); settingsState(job.section, "idle"); continue;
           }
         }
-        job.error = String(e); job.ready = false; job.timer = null;
+        const msg = formatError(e);
+        job.error = msg; job.ready = false; job.timer = null;
         settingsJobs.set(job.section, job);
-        settingsState(job.section, "error", String(e));
-        localLog("error", "设置保存失败（" + job.section + "）：" + e);
-        await checkConfigRecovery();
+        settingsState(job.section, "error", msg);
+        localLog("error", "设置保存失败（" + job.section + "）：" + msg);
       } finally { settingsActiveJob = null; }
     }
-  })().finally(() => { settingsRunning = null; });
+  }).finally(() => {
+    settingsRunning = null;
+    if (pendingRuleCommit || (!settingsRecoveryBlocked && [...settingsJobs.values()].some(j => j.ready && !j.error))) drainSettings();
+  });
   return settingsRunning;
 }
+class RuleWriteInterrupted extends Error {}
+
 async function flushSettings(retry = false) {
+  // 忽略冲刷前已结束的操作；冲刷期间开始的规则写入也必须检查结果。
+  let checkedRuleWrite = ruleWritePending ? null : lastRuleWrite;
   document.activeElement?.blur();
   for (;;) {
     if (settingsRecoveryBlocked && (settingsJobs.size || settingsActiveJob)) throw new Error("请先恢复配置，再重试保存未保存的修改");
@@ -220,18 +259,36 @@ async function flushSettings(retry = false) {
       if (!job.error) job.ready = true;
     }
     await drainSettings();
+    if (lastRuleWrite !== checkedRuleWrite) {
+      checkedRuleWrite = lastRuleWrite;
+      try { await checkedRuleWrite; }
+      catch { throw new RuleWriteInterrupted(); }
+      if (lastRuleWrite !== checkedRuleWrite) continue;
+    }
     // 冲刷上一次落盘等待期间新增的输入及其防抖定时器。
     if (![...settingsJobs.values()].some(j => !j.error)) break;
     retry = false;
   }
   if (settingsJobs.size) throw new Error("仍有设置未保存，请在设置页重试");
 }
+function noteRuleInterrupt(title, body, addendum) {
+  if (!$("modal-scrim").hidden) {
+    const el = $("modal-body");
+    if (el && !el.textContent.includes(addendum)) el.insertAdjacentHTML("beforeend", `<br>${esc(addendum)}`);
+    return Promise.resolve();
+  }
+  return showModal({icon:"warn", title, body});
+}
 async function requireSettingsSaved() {
  if (settingsRecoveryBlocked) { await showModal({icon:"warn",title:"配置需要恢复",body:"请先在设置页重新读取或恢复配置，再启动任务。"}); return false; }
   let retry = false;
   for (;;) {
     try { await flushSettings(retry); return true; }
-    catch {
+    catch (e) {
+      if (e instanceof RuleWriteInterrupted) {
+        await noteRuleInterrupt("规则操作未完成", "请在设置中检查当前生效的规则，确认后重试。", "未启动任务，请在设置中确认生效规则后再试。");
+        return false;
+      }
       const choice = await showModal({ icon: "warn", title: "设置尚未保存", body: "请重试保存，或继续编辑并检查卡片中的错误提示。", buttons: [{ label: "重试" }, { label: "继续编辑", kind: "ghost" }] });
       if (choice !== 0) return false;
       retry = true;
@@ -242,14 +299,33 @@ async function closeWithSettings() {
   if (closingSettings) return;
   closingSettings = true;
   let retry = false;
+  let discardSettings = false;
   try {
     for (;;) {
-      try { await flushSettings(retry); await App.FinishSettingsClose(); return; }
-      catch {
+      try { await flushSettings(retry); break; }
+      catch (e) {
+        if (e instanceof RuleWriteInterrupted) {
+          await noteRuleInterrupt("规则操作未完成", "本次未退出。请检查翻译规则或草稿，再关闭窗口。", "本次未退出，请确认翻译规则后再关闭窗口。");
+          return;
+        }
         const choice = await showModal({ icon: "warn", title: "退出前保存失败", body: "输入仍保留在当前页面，可以重试或继续编辑。放弃并退出会丢失尚未保存的修改。", buttons: [{ label: "重试" }, { label: "继续编辑", kind: "ghost" }, { label: "放弃未保存修改并退出", kind: "danger" }] });
-        if (choice === 2) { settingsJobs.clear(); await App.FinishSettingsClose(); return; }
+        if (choice === 2) { discardSettings = true; break; }
         if (choice !== 0) return;
         retry = true;
+      }
+    }
+    let discardQueue = false;
+    for (;;) {
+      try {
+        await App.FinishSettingsClose(discardQueue);
+        // 退出确认后才清除草稿；如果队列保存失败而用户选择留下，仍可重试保存设置。
+        if (discardSettings) settingsJobs.clear();
+        return;
+      }
+      catch (e) {
+        const choice = await showModal({ icon: "warn", title: "退出前无法保存任务列表", body: `${esc(String(e))}<br>可重试或留在应用；不保存就退出，重启后将读取上次保存的队列。`, buttons: [{ label: "重试" }, { label: "留在应用", kind: "ghost" }, { label: "不保存队列并退出", kind: "danger" }] });
+        if (choice !== 0 && choice !== 2) return;
+        discardQueue = choice === 2;
       }
     }
   } finally { closingSettings = false; }
@@ -308,7 +384,195 @@ function bindAutosave() {
   rt.EventsOn("settings:before-close", closeWithSettings);
 }
 function saveGlossary(delay = 0) { queueSettings("glossary", {glossary_rows: CFG.glossary}, delay); }
-function saveRulesDraft(delay = 0) { queueSettings("rules", {rules: CFG.rules}, delay); }
+function sameRulePreset(a, b) {
+  return a === b || (a && b && a.name === b.name && a.text === b.text && a.draft_text === b.draft_text);
+}
+
+function rulePresetEdits(before, after) {
+  const old = new Map(before.presets.map(p => [p.name, p]));
+  const next = new Map(after.presets.map(p => [p.name, p]));
+  return [
+    ...before.presets.filter(p => !sameRulePreset(p, next.get(p.name))).map(p => ({before:p, after:next.get(p.name)})),
+    ...after.presets.flatMap((p, position) => old.has(p.name) ? [] : [{after:p, position}]),
+  ];
+}
+
+const ruleConflictError = () => new Error("这条预设已被其他窗口修改或删除，请重新读取规则后再修改。");
+
+function applyLocalRuleEdits(base, edits, active) {
+  const next = copySettings(base);
+  for (const {before: old, after, position = 0} of edits) {
+    const i = next.presets.findIndex(p => p.name === (old ?? after).name);
+    if (old && i >= 0) next.presets.splice(i, 1, ...(after ? [copySettings(after)] : []));
+    else if (!old && after) next.presets.splice(Math.max(0, Math.min(position, next.presets.length)), 0, copySettings(after));
+  }
+  if (active !== undefined) next.active = active;
+  return next;
+}
+
+// 计算单条预设增量补丁；skipConflicts 为 true 时仅提交无冲突条目，不因单条冲突阻塞其他预设保存。
+function ruleSettingsPatch(before, after, {skipConflicts = false, targetName = null} = {}) {
+  const edits = rulePresetEdits(before, after);
+  const conflicted = edits.filter(e => ruleEditConflicts.has((e.before ?? e.after).name));
+  if (targetName && ruleEditConflicts.has(targetName)) throw ruleConflictError();
+  if (!skipConflicts) {
+    if (conflicted.length) throw ruleConflictError();
+    return {
+      patch: {...(before.active !== after.active ? {active:after.active} : {}), ...(edits.length ? {edits} : {})},
+      safeEdits: edits,
+      safeActive: before.active !== after.active,
+      hasConflicts: false,
+    };
+  }
+  const safeEdits = edits.filter(e => !ruleEditConflicts.has((e.before ?? e.after).name));
+  const safeActive = before.active !== after.active && !ruleEditConflicts.has(after.active);
+  if (!safeEdits.length && !safeActive) {
+    if (conflicted.length) throw ruleConflictError();
+    return {patch: {}, safeEdits: [], safeActive: false, hasConflicts: false};
+  }
+  return {
+    patch: {...(safeActive ? {active:after.active} : {}), ...(safeEdits.length ? {edits:safeEdits} : {})},
+    safeEdits,
+    safeActive,
+    hasConflicts: conflicted.length > 0,
+  };
+}
+
+// 只叠加未提交的本地预设改动，不把旧列表覆盖到新基准上。
+function rebaseRuleSettings(saved, before, live, {name, names, keepActive = true, protectConflicts = true} = {}) {
+  const result = copySettings(saved);
+  const skip = new Set(names || (name ? [name] : []));
+  if (before) {
+    for (const {before:old, after:next, position} of rulePresetEdits(before, live)) {
+      const key = (old ?? next).name;
+      if (skip.has(key)) continue;
+      const index = result.presets.findIndex(p => p.name === key);
+      const persisted = result.presets[index];
+      if (sameRulePreset(persisted, next)) { ruleEditConflicts.delete(key); continue; }
+      // 保留本地输入，但不允许普通重试覆盖刚发现的其他窗口改动。
+      if (protectConflicts && !sameRulePreset(persisted, old)) ruleEditConflicts.add(key);
+      if (index >= 0) {
+        if (!next && result.presets.length <= 1) {
+          if (protectConflicts) ruleEditConflicts.add(key);
+          continue;
+        }
+        result.presets.splice(index, 1, ...(next ? [next] : []));
+      } else if (next) result.presets.splice(position ?? live.presets.indexOf(next), 0, next);
+    }
+    if (keepActive && before.active !== live.active && result.presets.some(p => p.name === live.active)) result.active = live.active;
+  } else {
+    ruleEditConflicts.clear();
+    rulePendingRenames.clear();
+  }
+  if (result.presets.length && !result.presets.some(p => p.name === result.active)) {
+    result.active = result.presets[0].name;
+  }
+  const localEdits = new Set(rulePresetEdits(saved, result).map(e => (e.before ?? e.after).name));
+  for (const key of ruleEditConflicts) if (!localEdits.has(key)) ruleEditConflicts.delete(key);
+  return result;
+}
+
+function adoptSavedRules(saved, before, options) {
+  const result = rebaseRuleSettings(saved, before, CFG.rules, options);
+  settingsConfirmed = {...settingsConfirmed, rules:copySettings(saved)};
+  updateRuleView(result);
+  for (const [newName, origin] of rulePendingRenames) {
+    if (saved.presets.some(p => p.name === newName) || !saved.presets.some(p => p.name === origin) ||
+        !CFG.rules.presets.some(p => p.name === newName)) {
+      rulePendingRenames.delete(newName);
+    }
+  }
+  const patch = changedSettings({rules:CFG.rules}, settingsConfirmed);
+  const pending = settingsJobs.get("rules");
+  if (pending) {
+    if (patch.rules) pending.patch = copySettings(patch);
+    else { clearTimeout(pending.timer); settingsJobs.delete("rules"); }
+  }
+}
+
+async function saveQueuedRules(rules) {
+  const before = settingsConfirmed.rules;
+  const after = mergeSettings(before, rules);
+  const {patch, safeEdits, safeActive, hasConflicts} = ruleSettingsPatch(before, after, {skipConflicts: true});
+  if (!Object.keys(patch).length) return;
+  const saved = await App.UpdateSettings({rules:patch});
+  const submitted = applyLocalRuleEdits(before, safeEdits, safeActive ? after.active : undefined);
+  adoptSavedRules(saved.rules, submitted);
+  if (hasConflicts) throw ruleConflictError();
+}
+
+function saveRulesDraft(delay = 0) { queueSettings("rules", {rules:CFG.rules}, delay); }
+
+// 显式保存独立尝试当前草稿；失败后仍可通过普通保存重试本地输入。
+function persistRuleDraft(targetName = null) {
+  return commitRuleSettings(before => {
+    const {patch, safeEdits, safeActive, hasConflicts} = ruleSettingsPatch(before, CFG.rules, {skipConflicts: true, targetName});
+    const keepFrom = applyLocalRuleEdits(before, safeEdits, safeActive ? CFG.rules.active : undefined);
+    return {patch, keepFrom, conflictAfter: hasConflicts ? ruleConflictError() : null};
+  }, true);
+}
+
+function commitRuleSettings(build, retryDraft = false) {
+  if (!settingsReady || settingsRecoveryBlocked) return Promise.reject(new Error("请先恢复配置，再保存规则。"));
+  return new Promise((resolve, reject) => {
+    pendingRuleCommit = {build, retryDraft, resolve, reject};
+    drainSettings();
+  });
+}
+
+function commitRuleAction(run) {
+  if (!settingsReady || settingsRecoveryBlocked) return Promise.reject(new Error("请先恢复配置，再操作规则。"));
+  return new Promise((resolve, reject) => {
+    pendingRuleCommit = {run, retryDraft: false, resolve, reject};
+    drainSettings();
+  });
+}
+
+async function runRuleCommit(action) {
+  try {
+    if (!settingsReady || settingsRecoveryBlocked) throw new Error("请先恢复配置，再保存规则。");
+    if (action.run) {
+      settingsState("rules", "saving");
+      const saved = await action.run();
+      updateRuleSaveStatus("idle");
+      action.resolve(saved);
+      return;
+    }
+    const {patch, keepFrom, name, names, keepActive, conflictAfter} = action.build(settingsConfirmed.rules);
+    const wrote = Object.keys(patch).length > 0;
+    if (wrote) settingsState("rules", "saving");
+    const saved = wrote ? (await App.UpdateSettings({rules:patch})).rules : settingsConfirmed.rules;
+    adoptSavedRules(saved, keepFrom, {name, names, keepActive});
+    if (conflictAfter) {
+      const rest = changedSettings({rules:CFG.rules}, settingsConfirmed);
+      if (rest.rules) {
+        clearTimeout(settingsJobs.get("rules")?.timer);
+        settingsJobs.set("rules", {section:"rules", patch:copySettings(rest), ready:false, error:formatError(conflictAfter)});
+      }
+    }
+    updateRuleSaveStatus(wrote ? "saved" : "idle");
+    action.resolve(saved);
+  } catch (e) {
+    await checkConfigRecovery();
+    const existing = settingsJobs.get("rules");
+    // 目标冲突不连带打断其他预设健康的防抖草稿，也不覆盖已有草稿报错。
+    if (action.retryDraft || settingsRecoveryBlocked || (existing && !existing.error && !isRuleConflictError(e))) {
+      const patch = changedSettings({rules:CFG.rules}, settingsConfirmed);
+      if (patch.rules) {
+        clearTimeout(existing?.timer);
+        settingsJobs.set("rules", {section:"rules", patch:copySettings(patch), ready:false, error:formatError(e)});
+      }
+    }
+    updateRuleSaveStatus("idle");
+    action.reject(e);
+  }
+}
+
+function updateRuleSaveStatus(fallback) {
+  const pending = settingsJobs.get("rules");
+  settingsState("rules", pending?.error ? "error" : pending ? "saving" : fallback, pending?.error);
+}
+
 function showSettingsUndo(section, restore) {
   const id = "undo-" + section;
   $(id)?.remove();
@@ -324,14 +588,15 @@ let settingsRecoveryBlocked = false;
 async function checkConfigRecovery() {
   const state = await App.GetConfigLoadState();
   settingsRecoveryBlocked = !state.ready;
+  if (settingsRecoveryBlocked) settingsReady = false;
   const panel = $("config-recovery");
   panel.hidden = state.ready;
   $("config-recovery-message").textContent = state.message || "";
   for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button:not(.info-tip, #btn-fetch-models)')) el.disabled = settingsRecoveryBlocked;
+  syncRuleControls();
   modelPicker.setRecoveryBlocked(settingsRecoveryBlocked);
   panel.querySelector('[data-recover="restore_backup"]').disabled = !state.has_backup;
   if (settingsRecoveryBlocked) {
-    settingsReady = false;
     for (const job of settingsJobs.values()) {
       clearTimeout(job.timer); job.timer = null; job.ready = false;
       job.error ||= "配置需要恢复，输入已保留";
@@ -352,13 +617,19 @@ async function checkConfigRecovery() {
       let recoveryError = "";
       try {
         await settingsRunning;
+        const previousRules = settingsConfirmed.rules;
         await App.RecoverConfig(action);
         await loadSettings(); initSettingsBaseline();
+        ruleEditConflicts.clear();
         // 仅将尚未提交的字段改动合并回已恢复的配置基准上。
         let pending = {};
         for (const job of settingsJobs.values()) pending = mergeSettings(pending, job.patch || {});
+        if (pending.rules) {
+          pending.rules = rebaseRuleSettings(CFG.rules, previousRules, mergeSettings(previousRules, pending.rules), {protectConflicts:false});
+          settingsJobs.get("rules").patch = {rules:pending.rules};
+        }
         await loadSettings(mergeSettings(CFG, pending));
-        await checkConfigRecovery(); settingsReady = !settingsRecoveryBlocked;
+        await checkConfigRecovery(); settingsReady = !settingsRecoveryBlocked; syncRuleControls();
         for (const [section, job] of settingsJobs) {
           if (job.patch) job.patch = changedSettings(job.patch, settingsConfirmed);
           if (job.patch && !Object.keys(job.patch).length && !job.run) {
@@ -369,7 +640,7 @@ async function checkConfigRecovery() {
         }
         renderSidebarStatus();
       } catch (e) {
-        recoveryError = "恢复失败：" + String(e);
+        recoveryError = "恢复失败：" + formatError(e);
       } finally {
         await checkConfigRecovery();
         if (recoveryError) $("config-recovery-message").textContent = recoveryError;

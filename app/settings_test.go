@@ -205,6 +205,117 @@ func TestSettingsConcurrentSectionsAndFailure(t *testing.T) {
 	}
 }
 
+func TestApplyRulePresetAgainstLatestConfig(t *testing.T) {
+	a := settingsApp(t)
+	initial := a.GetConfig().Rules
+	physics, academic := initial.Presets[0], initial.Presets[1]
+	draft := "新的草稿"
+	if _, err := config.Update(func(c *config.Config) error {
+		c.Rules.Presets[0].DraftText = &draft
+		c.Rules.Presets = append(c.Rules.Presets, config.RulePreset{Name: "另一窗口", Text: "保留其他预设"})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := a.UpdateSettings(SettingsPatch{Rules: &RulesPatch{Active: &academic.Name}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Rules.Active != academic.Name || len(c.Rules.Presets) != 3 || c.Rules.Presets[0].DraftText == nil {
+		t.Fatalf("切换生效项时改动了预设列表: %+v", c.Rules)
+	}
+	applied := config.RulePreset{Name: physics.Name, Text: draft}
+	write := func(expected config.RulePreset) (*config.Config, error) {
+		return a.UpdateSettings(SettingsPatch{Rules: &RulesPatch{Active: &physics.Name, Edits: []RulePresetEdit{{Before: &expected, After: &applied}}}})
+	}
+	outdated := physics
+	if _, err := write(outdated); err == nil {
+		t.Fatal("不应覆盖其他窗口刚保存的草稿")
+	}
+	outdated.DraftText = &draft
+	outdated.Text += " 已过期"
+	if _, err := write(outdated); err == nil {
+		t.Fatal("不应覆盖已变化的生效正文")
+	}
+	if latest, err := config.Load(); err != nil || latest.Rules.Active != academic.Name {
+		t.Fatal("冲突写入不应切换生效项", err)
+	}
+	c, err = write(c.Rules.Presets[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Rules.Active != physics.Name || !sameRulePreset(c.Rules.Presets[0], applied) || len(c.Rules.Presets) != 3 || c.Rules.Presets[2].Name != "另一窗口" {
+		t.Fatalf("未原子应用所选正文，或丢失了其他预设: %+v", c.Rules)
+	}
+
+	if _, err := config.Update(func(c *config.Config) error {
+		c.Rules.Presets = append(c.Rules.Presets[:1], c.Rules.Presets[2:]...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.UpdateSettings(SettingsPatch{Rules: &RulesPatch{Active: &academic.Name}}); err == nil {
+		t.Fatal("应用已被另一窗口删除的预设应报错，而非静默选中第一条")
+	}
+}
+
+func TestRulePresetEditsRollbackOnConflict(t *testing.T) {
+	a := settingsApp(t)
+	physics, academic := a.GetConfig().Rules.Presets[0], a.GetConfig().Rules.Presets[1]
+	draft := "另一窗口的草稿"
+	if _, err := config.Update(func(c *config.Config) error {
+		c.Rules.Presets[1].DraftText = &draft
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 改名是删除旧名、插入新名并更新生效项的一次写入；任一修改冲突都不得落盘。
+	renamed := physics
+	renamed.Name = academic.Name
+	patch := &RulesPatch{Active: &renamed.Name, Edits: []RulePresetEdit{{Before: &physics}, {After: &renamed}}}
+	if _, err := a.UpdateSettings(SettingsPatch{Rules: patch}); err == nil {
+		t.Fatal("不应改成已经存在的名称")
+	}
+	c, err := config.Load()
+	if err != nil || c.Rules.Active != physics.Name || !sameRulePreset(c.Rules.Presets[0], physics) {
+		t.Fatal("同一批中较早的删除不应落盘", err)
+	}
+	renamed.Name = "物理改名"
+	c, err = a.UpdateSettings(SettingsPatch{Rules: patch})
+	if err != nil || c.Rules.Active != renamed.Name || c.Rules.Presets[0].Name != renamed.Name ||
+		c.Rules.Presets[1].DraftText == nil || *c.Rules.Presets[1].DraftText != draft {
+		t.Fatal("改名应更新原位置和生效项，并保留其他预设的草稿", err)
+	}
+}
+
+func TestRestoreDefaultRulePresetsClearsPreviousDrafts(t *testing.T) {
+	a := settingsApp(t)
+	_, err := a.UpdateSettings(patchJSON(t, `{"rules":{"active":"自建","presets":[{"name":"物理","text":"修改后的物理","draft_text":"物理草稿"},{"name":"通用学术","text":"修改后的通用学术","draft_text":""},{"name":"自建","text":"自建规则"}]},"llm":{"model":"keep-this-model"},"glossary_rows":[{"en":"sample","zh":"例子"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaults := config.Default().Rules
+	if _, err := a.UpdateSettings(SettingsPatch{Rules: &RulesPatch{Active: &defaults.Active, Presets: &defaults.Presets}}); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Rules.Active != defaults.Active || len(c.Rules.Presets) != len(defaults.Presets) {
+		t.Fatalf("unexpected restored preset set: active=%q count=%d", c.Rules.Active, len(c.Rules.Presets))
+	}
+	for i, want := range defaults.Presets {
+		if got := c.Rules.Presets[i]; got != want {
+			t.Fatalf("preset %d was not restored: name=%q hasDraft=%t", i, got.Name, got.DraftText != nil)
+		}
+	}
+	if c.LLM.Model != "keep-this-model" || len(c.Glossary) != 1 || c.Glossary[0].En != "sample" {
+		t.Fatal("restoring rules changed unrelated settings")
+	}
+}
+
 func TestRulesDraftAndIncompleteGlossaryPersist(t *testing.T) {
 	a := settingsApp(t)
 	p := patchJSON(t, `{"rules":{"active":"demo","presets":[{"name":"demo","text":"applied","draft_text":""}]},"glossary_rows":[{"en":"term","zh":"译名"},{"en":"unfinished","zh":""}]}`)

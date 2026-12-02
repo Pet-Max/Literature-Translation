@@ -2,7 +2,7 @@
 REM package.bat - produces two local artifacts from one payload:
 REM   portable  build\bin\Literature-Translation-<ver>-windows-amd64-portable.zip
 REM   installer build\bin\Literature-Translation-Setup-<ver>-windows-amd64.exe (needs Inno Setup 6)
-REM payload: main exe + LICENSE (translation engine is built in)
+REM payload: main exe, project license and bundled resource licenses
 setlocal
 cd /d "%~dp0.."
 chcp 65001 >nul
@@ -21,8 +21,12 @@ echo [2/5] staging payload ...
 set STAGE=build\package\Literature-Translation
 if exist "build\package" rmdir /s /q "build\package"
 mkdir "%STAGE%"
-copy /y "build\bin\Literature-Translation.exe" "%STAGE%\" >nul
-copy /y LICENSE "%STAGE%\" >nul
+copy /y "build\bin\Literature-Translation.exe" "%STAGE%\" >nul || exit /b 1
+copy /y LICENSE "%STAGE%\" >nul || exit /b 1
+mkdir "%STAGE%\licenses" || exit /b 1
+copy /y "internal\render\assets\katex\LICENSE" "%STAGE%\licenses\KaTeX-MIT.txt" >nul || exit /b 1
+copy /y "internal\render\assets\lxgw\LICENSE" "%STAGE%\licenses\LXGW-WenKai-Webfont-MIT.txt" >nul || exit /b 1
+copy /y "internal\render\assets\lxgw\OFL.txt" "%STAGE%\licenses\LXGW-WenKai-OFL.txt" >nul || exit /b 1
 
 echo [3/5] portable zip ...
 powershell -NoProfile -Command "Compress-Archive -Force -Path 'build\package\Literature-Translation' -DestinationPath 'build\bin\Literature-Translation-%VER%-windows-amd64-portable.zip'"

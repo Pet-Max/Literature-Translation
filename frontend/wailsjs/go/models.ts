@@ -32,9 +32,26 @@ export namespace app {
 	        this.msg = source["msg"];
 	    }
 	}
+	export class RulePresetEdit {
+	    before?: config.RulePreset;
+	    after?: config.RulePreset;
+	    position?: number;
+
+	    static createFrom(source: any = {}) {
+	        return new RulePresetEdit(source);
+	    }
+
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.before = source["before"] ? config.RulePreset.createFrom(source["before"]) : undefined;
+	        this.after = source["after"] ? config.RulePreset.createFrom(source["after"]) : undefined;
+	        this.position = source["position"];
+	    }
+	}
 	export class RulesPatch {
 	    active?: string;
 	    presets?: config.RulePreset[];
+	    edits?: RulePresetEdit[];
 	
 	    static createFrom(source: any = {}) {
 	        return new RulesPatch(source);
@@ -44,6 +61,7 @@ export namespace app {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.active = source["active"];
 	        this.presets = this.convertValues(source["presets"], config.RulePreset);
+	        this.edits = this.convertValues(source["edits"], RulePresetEdit);
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -117,6 +135,8 @@ export namespace app {
 	    kind: string;
 	    mode: string;
 	    source_lang?: string;
+	    resume_export?: boolean;
+	    checkpoint_uncertain?: boolean;
 	    source_path: string;
 	    status: string;
 	    stage: string;
@@ -145,6 +165,8 @@ export namespace app {
 	        this.kind = source["kind"];
 	        this.mode = source["mode"];
 	        this.source_lang = source["source_lang"];
+	        this.resume_export = source["resume_export"];
+	        this.checkpoint_uncertain = source["checkpoint_uncertain"];
 	        this.source_path = source["source_path"];
 	        this.status = source["status"];
 	        this.stage = source["stage"];

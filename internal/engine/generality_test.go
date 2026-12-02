@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -135,14 +136,19 @@ func TestLLMRetryOn524And408WithRetryAfter(t *testing.T) {
 
 func TestBilingualFailedSegmentNotDuplicated(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusUnauthorized) // 不可重试失败
-		_, _ = w.Write([]byte("bad key"))
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "Unique english failure marker.") {
+			w.WriteHeader(http.StatusUnauthorized) // 不可重试失败
+			_, _ = w.Write([]byte("bad key"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"# 成功章节\n\n这段英语正文已翻译成中文。"}}]}`))
 	}))
 	defer srv.Close()
 
 	out := filepath.Join(t.TempDir(), "out.md")
 	res, err := TranslateContext(context.Background(), TranslateOptions{
-		MDText:    "# Heading\n\nUnique english failure marker.",
+		MDText:    "# Heading\n\nThis English paragraph can be translated.\n\n## Failure\n\nUnique english failure marker.",
 		OutPath:   out,
 		Bilingual: true,
 		LLM:       LLMOptions{BaseURL: srv.URL, APIKey: "k", Model: "m", Concurrency: 1},
@@ -150,7 +156,7 @@ func TestBilingualFailedSegmentNotDuplicated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(res.Failed) != 1 {
+	if res.Done != 1 || len(res.Failed) != 1 {
 		t.Fatalf("期望 1 个失败段，got %+v", res.Failed)
 	}
 	data, err := os.ReadFile(out)

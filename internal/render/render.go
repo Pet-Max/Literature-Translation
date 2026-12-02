@@ -18,8 +18,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
 	"github.com/yuin/goldmark/parser"
+	gmtext "github.com/yuin/goldmark/text"
 
 	"literature-translation/internal/repair"
 )
@@ -34,6 +36,15 @@ func AssetsSub() fs.FS {
 		panic(err) // 编译期已保证存在
 	}
 	return sub
+}
+
+// RelativeImageURL 将旧式文档根路径转为相对于文档页面的 URL。
+// 资源校验与 Markdown 渲染必须使用同样的转换；协议相对的外部 URL 不变。
+func RelativeImageURL(src string) string {
+	if strings.HasPrefix(src, "/") && !strings.HasPrefix(src, "//") {
+		return "./" + src[1:]
+	}
+	return src
 }
 
 // Options 控制最终 HTML 组装。
@@ -233,7 +244,17 @@ func markdownToHTML(md string, fx *texFixer) string {
 	// （<script>、<img onerror> 等）转义成纯文本。数学/代码回填发生在
 	// 转换之后、由本包自己拼接可信 HTML，不依赖 raw pass-through。
 	var buf strings.Builder
-	if err := gm.Convert([]byte(text), &buf); err != nil {
+	source := []byte(text)
+	doc := gm.Parser().Parse(gmtext.NewReader(source))
+	_ = ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if img, ok := node.(*ast.Image); entering && ok {
+			if src := string(img.Destination); strings.HasPrefix(src, "/") {
+				img.Destination = []byte(RelativeImageURL(src))
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	if err := gm.Renderer().Render(&buf, source, doc); err != nil {
 		return "<pre>" + html.EscapeString(md) + "</pre>"
 	}
 	out := buf.String()

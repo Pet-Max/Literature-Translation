@@ -12,6 +12,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
 	"literature-translation/internal/config"
+	"literature-translation/internal/pipeline"
 )
 
 // SettingsPatch 仅包含本次编辑显式改动的叶子字段；nil 表示保留原值。
@@ -48,6 +49,84 @@ type SettingsPatch struct {
 type RulesPatch struct {
 	Active  *string              `json:"active,omitempty"`
 	Presets *[]config.RulePreset `json:"presets,omitempty"`
+	Edits   []RulePresetEdit     `json:"edits,omitempty"`
+}
+
+// RulePresetEdit 按名称核对旧值并只修改对应预设；缺少旧值表示新增，缺少新值表示删除。
+type RulePresetEdit struct {
+	Before   *config.RulePreset `json:"before,omitempty"`
+	After    *config.RulePreset `json:"after,omitempty"`
+	Position int                `json:"position,omitempty"`
+}
+
+func applyRulesPatch(r *config.Rules, patch *RulesPatch) error {
+	if patch.Presets != nil {
+		if len(patch.Edits) != 0 {
+			return fmt.Errorf("不能同时替换整组预设和修改单条预设")
+		}
+		// 整组替换不复用旧元素，以免省略的草稿残留。
+		r.Presets = *patch.Presets
+	}
+	for _, edit := range patch.Edits {
+		find := func(name string) int {
+			for i, p := range r.Presets {
+				if p.Name == name {
+					return i
+				}
+			}
+			return -1
+		}
+		if edit.Before == nil {
+			if edit.After == nil {
+				return fmt.Errorf("缺少规则预设")
+			}
+			if find(edit.After.Name) >= 0 {
+				return fmt.Errorf("预设「%s」已存在，请重新读取规则后再修改", edit.After.Name)
+			}
+			i := max(0, min(edit.Position, len(r.Presets)))
+			r.Presets = append(r.Presets, config.RulePreset{})
+			copy(r.Presets[i+1:], r.Presets[i:])
+			r.Presets[i] = *edit.After
+			continue
+		}
+		i := find(edit.Before.Name)
+		if i < 0 || !sameRulePreset(r.Presets[i], *edit.Before) {
+			return fmt.Errorf("预设「%s」已被其他窗口修改或删除，请重新读取规则后再修改", edit.Before.Name)
+		}
+		if edit.After == nil {
+			r.Presets = append(r.Presets[:i], r.Presets[i+1:]...)
+		} else {
+			r.Presets[i] = *edit.After
+		}
+	}
+	if len(r.Presets) == 0 {
+		return fmt.Errorf("至少保留一套规则预设")
+	}
+	seen := map[string]bool{}
+	for _, p := range r.Presets {
+		name := strings.TrimSpace(strings.ReplaceAll(p.Name, "\n", " "))
+		if name == "" || utf8.RuneCountInString(name) > 20 || seen[name] {
+			return fmt.Errorf("预设名称应唯一，且为 1–20 个字符")
+		}
+		seen[name] = true
+	}
+	if patch.Active != nil {
+		if !seen[*patch.Active] {
+			return fmt.Errorf("目标预设已不存在，请重新读取规则后再应用")
+		}
+		r.Active = *patch.Active
+	}
+	return nil
+}
+
+func sameRulePreset(a, b config.RulePreset) bool {
+	if a.Name != b.Name || a.Text != b.Text {
+		return false
+	}
+	if a.DraftText == nil || b.DraftText == nil {
+		return a.DraftText == b.DraftText
+	}
+	return *a.DraftText == *b.DraftText
 }
 
 // updateConfig 为所有 GUI 设置写入串行执行读取、修改、落盘与快照发布。
@@ -109,9 +188,10 @@ func (a *App) UpdateSettings(patch SettingsPatch) (*config.Config, error) {
 		if err = json.Unmarshal(b, &fields); err != nil {
 			return err
 		}
+		delete(fields, "rules") // 规则补丁在锁内按预设单独处理。
 		// 嵌套指针字段缺省时序列化为 null，合并前予以剔除，防止覆盖既有配置。
 		for key, raw := range fields {
-			if key == "rules" || key == "glossary_rows" {
+			if key == "glossary_rows" {
 				continue
 			}
 			var leaves map[string]json.RawMessage
@@ -130,16 +210,8 @@ func (a *App) UpdateSettings(patch SettingsPatch) (*config.Config, error) {
 			return err
 		}
 		if patch.Rules != nil {
-			if len(c.Rules.Presets) == 0 {
-				return fmt.Errorf("至少保留一套规则预设")
-			}
-			seen := map[string]bool{}
-			for _, p := range c.Rules.Presets {
-				name := strings.TrimSpace(strings.ReplaceAll(p.Name, "\n", " "))
-				if name == "" || utf8.RuneCountInString(name) > 20 || seen[name] {
-					return fmt.Errorf("预设名称应唯一，且为 1–20 个字符")
-				}
-				seen[name] = true
+			if err := applyRulesPatch(&c.Rules, patch.Rules); err != nil {
+				return err
 			}
 		}
 		if patch.Export != nil && patch.Export.OutputDir != nil {
@@ -210,10 +282,26 @@ func validateTaskSettings(kind string, c *config.Config) error {
 	return nil
 }
 
+func validateQueuedTask(t Task, c *config.Config) error {
+	err := validateTaskSettings(t.Kind, c)
+	if err == nil || (t.resumeExportRequested() && pipeline.CanResumeArchivedExport(c, t.SourcePath)) {
+		return nil
+	}
+	return err
+}
+
 // FrontendReady 在前端完成事件监听注册后才允许执行退出保存握手。
 func (a *App) FrontendReady() { a.frontendReady.Store(true) }
-func (a *App) FinishSettingsClose() {
+func (a *App) FinishSettingsClose(discardQueue bool) error {
 	a.stopQueue()
+	if err := a.flushQueueNow(); err != nil {
+		a.logEmit("error", "退出前任务列表未保存："+err.Error())
+		if !discardQueue {
+			a.startQueueWorker() // 取消退出后仍可手动启动任何任务。
+			return fmt.Errorf("任务列表保存失败：%w", err)
+		}
+	}
 	a.closeAllowed.Store(true)
 	runtime.Quit(a.ctx)
+	return nil
 }

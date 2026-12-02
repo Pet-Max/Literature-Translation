@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 
+	"literature-translation/internal/config"
 	"literature-translation/internal/engine"
 	"literature-translation/internal/version"
 )
@@ -192,6 +193,17 @@ func (p *Pipeline) finishRun(ctx context.Context, source, input, out string, pla
 	m.Total, m.Done, m.References = tr.Total, tr.Done, tr.KeptReferences
 	m.Complete = tr.Total > 0 && tr.Done == tr.Total && len(tr.Failed) == 0
 	return writeRunMeta(ctx, path, m)
+}
+
+// CanResumeArchivedExport 只读核对本地归档，供启动前确认任务能否离线重导出。
+// 开始实际打印前，ResumeExport 仍须重新验证归档。
+func CanResumeArchivedExport(cfg *config.Config, source string) bool {
+	plan, err := archivePlan(cfg.Export.OutputDir, source, false)
+	if err != nil {
+		return false
+	}
+	_, err = (&Pipeline{Cfg: cfg}).resumableRun(plan)
+	return err == nil
 }
 
 func (p *Pipeline) resumableRun(plan *ArchivePlan) (runMeta, error) {

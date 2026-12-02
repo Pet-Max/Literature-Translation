@@ -57,7 +57,7 @@ const MOCK_LOGS = [
 ];
 
 // 出厂双预设文案与 internal/config 的 DefaultRules / GeneralRules 保持同源
-// （前端「恢复默认」按预设名区分还原源：物理→MOCK_IRON，其余→MOCK_GENERAL）。
+// （前端「恢复本条默认」按预设名区分还原源：物理→MOCK_IRON，其余→MOCK_GENERAL）。
 const MOCK_IRON = "你是一名物理学/学术文献翻译引擎。将用户消息中的 Markdown 学术文本完整、准确地翻译为流畅严谨的简体中文，严格遵守：\n\n1. 占位符与公式：⟦F1⟧、⟦F2⟧ 这类 ⟦F数字⟧ 占位符（代表公式、代码块、图片）必须原样保留，不得增删、改写或解读；独立成段的占位符保持原段落位置，行内占位符可随中文语序自然调整但须保持准确对应。不要擅自增删 $ / $$ 公式定界符。\n2. 忠实与单位：逐句完整翻译，不遗漏、不概括、不增补；按中文学术习惯合理调整长难句语序。首次出现的「全称（缩写）」保留英文缩写；数值后的国际单位与统计记号（如 nm、m/s、mg/kg、p < 0.05）保持原符号，不译成汉字单位。\n3. 引用与结构标签：Eq./Equation、Fig./FIG./Figure、Table/TABLE、Ref.、arXiv/DOI 及附录编号（如 Fig. S1、S IV）等交叉引用标记连同编号保留原样，不翻译标记词，也不在前面重复加「如图/见表」（写作「见 Fig. 1」而非「如图 Fig. 1」）；章节与习题标签统一中译（Chapter→第 N 章、Section/Sec.→第 N 节、Exercise→习题）。\n4. Markdown 与表格：保持标题层级（# 数量）、列表、引用块、链接、表格与原文一一对应；标题译文简洁忠实。链接仅译显示文字，URL 保持原样且 ] 与 ( 间不加空格；加粗/斜体紧贴中文引号或括号时将全角标点置于标记外侧。表格逐行保持竖线 |、列数、分隔行及单元格内 \\| 不变，单元格内不换行，不新增 <br> 等 HTML 标签；<sup>/<sub> 仅用于短角标或化学式，切勿将普通中文词句放入 <sup>/<sub> 内。\n5. 物理记号与代码：狄拉克记号（|00⟩、⟨01|）、希腊字母（Λ、Ω、ψ）、上下标变量、行内代码（反引号 `...`），以及无法识别的乱码字符均原样保留，不翻译、不删除、不猜测含义、不改写。\n6. 人名与专名：历史著名学者与定名概念统一采用学界通用中译（如 Schrödinger→薛定谔、von Neumann→冯·诺依曼、Bayes→贝叶斯）；正文引用的论文作者与作者栏保留原文姓氏（如 Smith et al.→Smith 等），英文姓名间保留半角逗号；无通用中译的专名保留原文。若遇参考文献条目，保留原文不译。\n7. 术语统一：若下方提供术语表，严格按表统一译名（含单复数与大小写变体）；未列出的专业术语采用该学科规范中文译名并保持全篇前后一致，不随意混用不同译法或中途夹杂英文原词。\n8. 只输出译文本身。不要任何解释、前言、结语、思考过程或外层代码围栏包裹。";
 
 const MOCK_GENERAL = "你是一名学术文献翻译引擎。将用户消息中的 Markdown 学术文本完整、准确地翻译为流畅严谨的简体中文，严格遵守：\n\n1. 占位符与公式：⟦F1⟧、⟦F2⟧ 这类 ⟦F数字⟧ 占位符（代表公式、代码块、图片）必须原样保留，不得增删、改写或解读；独立成段的占位符保持原段落位置，行内占位符可随中文语序自然调整但须保持准确对应。不要擅自增删 $ / $$ 公式定界符。\n2. 忠实与单位：逐句完整翻译，不遗漏、不概括、不增补；按中文学术习惯合理调整长难句语序。首次出现的「全称（缩写）」保留英文缩写；数值后的国际单位与统计记号（如 nm、m/s、mg/kg、p < 0.05）保持原符号，不译成汉字单位。\n3. 引用与结构标签：Eq./Equation、Fig./FIG./Figure、Table/TABLE、Ref.、arXiv/DOI 及附录编号（如 Fig. S1、S IV）等交叉引用标记连同编号保留原样，不翻译标记词，也不在前面重复加「如图/见表」（写作「见 Fig. 1」而非「如图 Fig. 1」）；章节与习题标签统一中译（Chapter→第 N 章、Section/Sec.→第 N 节、Exercise→习题）。\n4. Markdown 与表格：保持标题层级（# 数量）、列表、引用块、链接、表格与原文一一对应；标题译文简洁忠实。链接仅译显示文字，URL 保持原样且 ] 与 ( 间不加空格；加粗/斜体紧贴中文引号或括号时将全角标点置于标记外侧。表格逐行保持竖线 |、列数、分隔行及单元格内 \\| 不变，单元格内不换行，不新增 <br> 等 HTML 标签；<sup>/<sub> 仅用于短角标或化学式，切勿将普通中文词句放入 <sup>/<sub> 内。\n5. 学科记号与代码：行内代码（反引号 `...`）、代码标识符与文件路径、数学/物理记号（|00⟩、⟨01|、希腊字母、上下标变量）、化学式（H<sub>2</sub>O）、生物拉丁学名与基因名斜体（*E. coli*、*BRCA1*），以及无法识别的乱码字符均原样保留，不翻译、不删除、不猜测含义、不改写。\n6. 人名与专名：历史著名学者与定名概念统一采用学界通用中译（如 Schrödinger→薛定谔、von Neumann→冯·诺依曼、Bayes→贝叶斯）；正文引用的论文作者与作者栏保留原文姓氏（如 Smith et al.→Smith 等），英文姓名间保留半角逗号；无通用中译的专名保留原文。若遇参考文献条目，保留原文不译。\n7. 术语统一：若下方提供术语表，严格按表统一译名（含单复数与大小写变体）；未列出的专业术语采用该学科规范中文译名并保持全篇前后一致，不随意混用不同译法或中途夹杂英文原词。\n8. 只输出译文本身。不要任何解释、前言、结语、思考过程或外层代码围栏包裹。";
@@ -135,10 +135,34 @@ const mockApp = {
     return cloneMock(MOCK_CFG);
   },
   UpdateSettings: async patch => {
-    const captured = cloneMock(patch); mockState.calls.push({method:"save",patch:captured});
+    const captured = cloneMock(patch); mockState.calls.push({method:"save",patch:cloneMock(captured)});
     await waitMock();
     if (mockState.failSaves || mockState.corrupt) throw new Error("模拟磁盘写入失败");
+    const rules = captured.rules, edits = rules?.edits || [];
+    if (rules) delete rules.edits;
     const next = mergeMock(MOCK_CFG,captured);
+    if (rules) {
+      if (rules.presets && edits.length) throw new Error("不能同时替换整组预设和修改单条预设");
+      next.rules = cloneMock(next.rules);
+      for (const {before, after, position = 0} of edits) {
+        const i = next.rules.presets.findIndex(p => p.name === (before ?? after).name);
+        const old = next.rules.presets[i];
+        if (before ? (!old || old.text !== before.text || old.draft_text !== before.draft_text) : i !== -1) throw new Error("预设已被其他窗口修改或删除，请重新读取规则后再修改");
+        const pos = Math.max(0, Math.min(position, next.rules.presets.length));
+        next.rules.presets.splice(before ? i : pos, before ? 1 : 0, ...(after ? [cloneMock(after)] : []));
+      }
+      if (!next.rules.presets.length) throw new Error("至少保留一套规则预设");
+      const seen = new Set();
+      for (const p of next.rules.presets) {
+        const name = String(p.name || "").replace(/\n/g, " ").trim();
+        if (!name || [...name].length > 20 || seen.has(name)) throw new Error("预设名称应唯一，且为 1–20 个字符");
+        seen.add(name);
+      }
+      if (!next.rules.presets.some(p => p.name === next.rules.active)) {
+        if (rules.active !== undefined) throw new Error("目标预设已不存在，请重新读取规则后再应用");
+        next.rules.active = next.rules.presets[0].name;
+      }
+    }
     if (next.glossary_rows) next.glossary = next.glossary_rows.filter(g=>g.en.trim() && g.zh.trim()).map(g=>({en:g.en.trim(),zh:g.zh.trim()}));
     next.mineru.token = cleanMock(next.mineru.token); next.llm.api_key = cleanMock(next.llm.api_key);
     next.llm.base_url = next.llm.base_url.trim().replace(/\/+$/, "");
@@ -169,7 +193,10 @@ const mockApp = {
   GeneralRules: async () => MOCK_GENERAL,
   PickFiles: async () => [],
   QueueState: async () => ({running:false,paused:true,pending:EMPTY ? 0:2}),
-  QueueStart: async () => { mockState.calls.push({method:"start",config:cloneMock(MOCK_CFG)}); },
+  QueueStart: async () => {
+    if (mockState.queueStartError) throw new Error(mockState.queueStartError);
+    mockState.calls.push({method:"start",config:cloneMock(MOCK_CFG)});
+  },
   QueuePause: async () => true,
   QueuePauseNow: async () => { mockState.calls.push({method:"pauseNow"}); },
   QueueStartOne: async () => true,
@@ -197,7 +224,11 @@ const mockApp = {
   PickFontFile: async () => "mock.ttf",
   PickDirectory: async () => mockState.pickedDir ?? "D:" + _bs + "Demo" + _bs + "CustomLibrary",
   FrontendReady: async () => {mockState.ready=true;},
-  FinishSettingsClose: async () => {mockState.closed=true;},
+  FinishSettingsClose: async (discardQueue) => {
+    mockState.lastQueueDiscard = discardQueue;
+    if (mockState.queueSaveError && !discardQueue) throw new Error(mockState.queueSaveError);
+    mockState.closed = true;
+  },
   GetLogTail: async () => MOCK_LOGS,
   ClearLog: async () => {MOCK_LOGS.splice(0);},
   OpenPath: async () => true,

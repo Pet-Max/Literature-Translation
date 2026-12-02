@@ -57,18 +57,19 @@ type LLMOptions struct {
 
 // TranslateOptions 一次翻译任务的全部输入。MDText 与 MDPath 二选一。
 type TranslateOptions struct {
-	MDText         string
-	MDPath         string
-	OutPath        string
-	ProgressPath   string // 空 = OutPath + ".progress.jsonl"
-	Glossary       [][]string
-	SystemRules    string
-	UserRules      string
-	Bilingual      bool
-	SkipReferences bool
-	LLM            LLMOptions
-	OnEvent        func(Event)                   // 进度事件回调（可为 nil）
-	Logf           func(format string, a ...any) // 诊断日志回调（对齐引擎 stderr，可为 nil）
+	MDText          string
+	MDPath          string
+	OutPath         string
+	ProgressPath    string // 空 = OutPath + ".progress.jsonl"
+	Glossary        [][]string
+	SystemRules     string
+	UserRules       string
+	Bilingual       bool
+	SkipReferences  bool
+	LLM             LLMOptions
+	OnEvent         func(Event)                   // 进度事件回调（可为 nil）
+	CheckpointError func(error)                   // 本轮断点首次未能写盘（可为 nil）
+	Logf            func(format string, a ...any) // 诊断日志回调（对齐引擎 stderr，可为 nil）
 }
 
 // TranslateResult 是翻译调用的结果结构。
@@ -339,6 +340,18 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 		logf("断点续跑：复用已完成的 %d 段（源段哈希匹配）", reused)
 	}
 
+	var checkpointWarning sync.Once
+	reportCheckpoint := func(err error) {
+		if err != nil {
+			checkpointWarning.Do(func() {
+				logf("断点写入失败，本轮后续断点不再保存: %v", err)
+				if opts.CheckpointError != nil {
+					opts.CheckpointError(err)
+				}
+			})
+		}
+	}
+
 	client := NewLLMClient(opts.LLM.BaseURL, opts.LLM.APIKey, opts.LLM.Model, 180.0, 4)
 	defer client.Close()
 	concurrency := opts.LLM.Concurrency
@@ -430,7 +443,7 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 			return "", false
 		}
 		reason := strings.Join(lastReasons, "；")
-		progress.RecordFailed(i, reason)
+		reportCheckpoint(progress.RecordFailed(i, reason))
 		appendFailed(i, reason)
 		return "", false
 	}
@@ -479,7 +492,7 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 		if ctx.Err() != nil {
 			return
 		}
-		acceptSegment(i, frozen, zh, chunks, progress, &mu, results, okSet)
+		reportCheckpoint(acceptSegment(i, frozen, zh, chunks, progress, &mu, results, okSet))
 	}
 
 	// 有序工作池：索引经 FIFO channel 派发（并发=1 时严格按段序执行，保持事件顺序一致）。
@@ -558,7 +571,7 @@ dispatch:
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			acceptSegment(i, frozen, zh, chunks, progress, &mu, results, okSet)
+			reportCheckpoint(acceptSegment(i, frozen, zh, chunks, progress, &mu, results, okSet))
 			logf("收尾补翻：第 %d 段已救回", i+1)
 			emitProgress(true)
 		}
@@ -571,6 +584,22 @@ dispatch:
 			logf("收尾补翻：失败段全部救回")
 		}
 		emitProgress(true)
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if total > nRefs && len(okSet) == nRefs {
+		var first *SegmentFailure
+		for i := range failed {
+			if first == nil || failed[i].I < first.I {
+				first = &failed[i]
+			}
+		}
+		if first != nil && first.Reasons != "" {
+			return nil, fmt.Errorf("所有应翻正文均未翻译成功（第 %d 段：%s），未生成新译文", first.I+1, first.Reasons)
+		}
+		return nil, fmt.Errorf("所有应翻正文均未翻译成功，未生成新译文")
 	}
 
 	// 组装：完成段用译文，失败段保留英文原文
@@ -630,13 +659,14 @@ dispatch:
 
 // acceptSegment 回填占位符、落断点、登记成功。
 func acceptSegment(i int, frozen Frozen, zhRaw string, chunks []string, progress *Progress,
-	mu *sync.Mutex, results map[int]string, okSet map[int]bool) {
+	mu *sync.Mutex, results map[int]string, okSet map[int]bool) error {
 	zh := Unfreeze(zhRaw, frozen.Mapping)
-	progress.Record(i, chunks[i], zh)
+	err := progress.Record(i, chunks[i], zh)
 	mu.Lock()
 	results[i] = zh
 	okSet[i] = true
 	mu.Unlock()
+	return err
 }
 
 func absPath(p string) string {

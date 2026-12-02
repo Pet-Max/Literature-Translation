@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"literature-translation/internal/render"
+
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/text"
@@ -105,7 +107,7 @@ func resourceFiles(mdPath string) (map[string]string, error) {
 	})
 	files := map[string]string{}
 	for _, raw := range paths {
-		u, e := url.Parse(raw)
+		u, e := url.Parse(render.RelativeImageURL(raw))
 		if e != nil {
 			return nil, fmt.Errorf("无效图片地址: %q", raw)
 		}
@@ -116,8 +118,8 @@ func resourceFiles(mdPath string) (map[string]string, error) {
 			return nil, fmt.Errorf("本地图片不支持该地址类型: %q", raw)
 		}
 		local := filepath.FromSlash(u.Path)
-		if local == "" || filepath.IsAbs(local) || strings.Contains(local, ":") {
-			return nil, fmt.Errorf("图片须使用文档目录内的相对路径: %q", raw)
+		if local == "" || strings.HasPrefix(local, string(filepath.Separator)) || filepath.IsAbs(local) || strings.Contains(local, ":") {
+			return nil, fmt.Errorf("图片须指向文档目录内的文件: %q", raw)
 		}
 		resolved, e := resolvedPath(filepath.Join(root, local))
 		if e != nil {

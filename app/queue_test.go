@@ -129,7 +129,7 @@ func TestQueueAddRouting(t *testing.T) {
 				<-release
 				return 201, "Quantum mechanics in nanoscience and engineering.", nil
 			case scanPDF:
-				return 1, "", nil
+				return 1, "Page 1", nil
 			default:
 				return 0, "", fmt.Errorf("unexpected PDF: %s", path)
 			}
@@ -217,7 +217,7 @@ func TestQueueAddPDFInspectionFailures(t *testing.T) {
 				if path == badPDF {
 					return 0, "", tc.err
 				}
-				return 1, "Quantum mechanics in nanoscience.", nil
+				return 1, "Quantum mechanics in nanoscience and materials engineering.", nil
 			}
 			if ts, err := a.QueueAddPDF([]string{badPDF, goodPDF}, "auto"); err != nil || len(ts) != 2 {
 				t.Fatalf("precheck failure should not block queueing: tasks=%+v err=%v", ts, err)

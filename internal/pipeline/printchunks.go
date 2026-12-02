@@ -30,8 +30,12 @@ const (
 // 瞬时拦截、内存吃紧等）过几秒重开一次通常就能恢复，自动重试；其余
 // 错误（KaTeX/打印/写盘类）是确定性的，不重试。打印本身幂等。
 func (p *Pipeline) printWithRetry(ctx context.Context, dir, html, out, fontsDir string) (string, error) {
+	printPDF := p.printPDFFn
+	if printPDF == nil {
+		printPDF = export.PrintPDF
+	}
 	for attempt := 1; ; attempt++ {
-		got, err := export.PrintPDF(ctx, dir, html, out, fontsDir,
+		got, err := printPDF(ctx, dir, html, out, fontsDir,
 			func(msg string) { p.warnf("%s", msg) })
 		if err == nil || attempt >= 3 || !isBrowserLaunchErr(err) {
 			return got, err
@@ -60,72 +64,59 @@ func splitMarkdownChunks(md string, target int, maxN int) []string {
 		n = 2
 	}
 	fences := markdownFenceRanges(md)
-	inFence := func(pos int) bool {
-		for _, r := range fences {
-			if pos >= r[0] && pos <= r[1] {
-				return true
-			}
-			if r[0] > pos {
-				break
-			}
-		}
-		return false
-	}
+	fence := 0
 	isSafeCut := func(cut int) bool {
-		return cut > 0 && cut+2 <= len(md) && md[cut-1] != '\n' && !inFence(cut)
+		for fence < len(fences) && fences[fence][1] <= cut {
+			fence++
+		}
+		return cut > 0 && md[cut-1] != '\n' && (fence == len(fences) || cut < fences[fence][0])
 	}
 
-	var chunks []string
-	last := 0
-	for rem := n; rem > 0 && last < len(md); rem-- {
-		if rem == 1 {
-			chunks = append(chunks, md[last:])
-			break
+	// 记录原始字节位置，兼容 LF、CRLF 和混合换行，不改原文。
+	var cuts []int
+	for i := 0; i+1 < len(md); i++ {
+		if md[i] != '\n' {
+			continue
 		}
-		size := (len(md) - last + rem - 1) / rem
-		ideal := last + size
-		if ideal >= len(md) {
-			chunks = append(chunks, md[last:])
-			break
+		cut := i
+		if cut > 0 && md[cut-1] == '\r' {
+			cut--
 		}
-		chosen := -1
-		// 在 (last, ideal] 内向前回退找最近的安全段落边界
-		searchTo := ideal
-		for searchTo > last {
-			idx := strings.LastIndex(md[last:searchTo], "\n\n")
-			if idx <= 0 {
-				break
+		j := i + 1
+		if md[j] == '\r' {
+			j++
+		}
+		if j < len(md) && md[j] == '\n' && isSafeCut(cut) {
+			// 连续空行只保留第一处切点，不产生纯换行的最后一段。
+			for j < len(md) && (md[j] == '\r' || md[j] == '\n') {
+				j++
 			}
-			cand := last + idx
-			if isSafeCut(cand) {
-				chosen = cand
-				break
+			if j < len(md) {
+				cuts = append(cuts, cut)
 			}
-			searchTo = cand
+			i = j - 1
 		}
-		// 窗口内无安全边界则向后找
-		if chosen < 0 {
-			pos := ideal
-			for pos < len(md) {
-				fwd := strings.Index(md[pos:], "\n\n")
-				if fwd < 0 {
-					break
-				}
-				cand := pos + fwd
-				if cand > last && isSafeCut(cand) {
-					chosen = cand
-					break
-				}
-				pos = cand + 2
-			}
-		}
-		if chosen < 0 || chosen <= last {
-			chunks = append(chunks, md[last:])
-			break
-		}
-		chunks = append(chunks, md[last:chosen])
-		last = chosen
 	}
+	var chunks []string
+	last, next := 0, 0
+	for rem := n; rem > 1; rem-- {
+		ideal := last + (len(md)-last+rem-1)/rem
+		first := next
+		for next < len(cuts) && cuts[next] <= ideal {
+			next++
+		}
+		chosen := next - 1
+		if chosen < first {
+			if next == len(cuts) {
+				break
+			}
+			chosen = next
+			next++
+		}
+		chunks = append(chunks, md[last:cuts[chosen]])
+		last = cuts[chosen]
+	}
+	chunks = append(chunks, md[last:])
 	return chunks
 }
 
@@ -155,7 +146,11 @@ func markdownFenceRanges(md string) [][2]int {
 					mark = m
 				}
 			} else if m == mark && strings.Trim(trimmed, m[:1]) == "" {
-				ranges = append(ranges, [2]int{open, lineEnd})
+				end := lineEnd
+				if end > pos && md[end-1] == '\r' {
+					end--
+				}
+				ranges = append(ranges, [2]int{open, end})
 				open = -1
 				mark = ""
 			}
@@ -171,13 +166,12 @@ func markdownFenceRanges(md string) [][2]int {
 // chunkedExport 分段打印合并：逐段渲染打印（首段注入整本目录），pdfcpu
 // 合并为单个 PDF。任一段失败即整体失败——不产出残缺成品。页脚页码按
 // 分段各自计数，与整本直出的连续页码无法一致，属可用的降级折中。
-func (p *Pipeline) chunkedExport(ctx context.Context, mdBytes []byte, t zhTarget, outPDF string,
-	cfg *config.Config, useTOC, useTwo bool, fontsDir, fullHTML string) (string, error) {
-	chunks := splitMarkdownChunks(string(mdBytes), chunkTargetBytes, chunkMaxCount)
+func (p *Pipeline) chunkedExport(ctx context.Context, chunks []string, t zhTarget, stagedPDF string,
+	cfg *config.Config, useTOC, useTwo bool, fontsDir, fullHTML string) error {
 	p.logf("分段打印：%d 段（单段目标约 %d KB），逐段渲染打印…", len(chunks), chunkTargetBytes>>10)
 	tmpDir, err := os.MkdirTemp("", "lit-chunks-*")
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -203,35 +197,18 @@ func (p *Pipeline) chunkedExport(ctx context.Context, mdBytes []byte, t zhTarget
 		out := filepath.Join(tmpDir, fmt.Sprintf("chunk-%03d.pdf", i))
 		got, err := p.printWithRetry(ctx, t.Dir, doc, out, fontsDir)
 		if err != nil {
-			return "", fmt.Errorf("分段打印第 %d/%d 段失败: %w", i+1, len(chunks), err)
+			return fmt.Errorf("分段打印第 %d/%d 段失败: %w", i+1, len(chunks), err)
 		}
 		parts = append(parts, got)
 	}
-	// 合并到成品同目录的临时文件，成功后原子改名——合并中途失败不在
-	// 成品路径留半成品；目标被占用（可能被阅读器打开）时另存时间戳名，
-	// 对齐 PrintPDF 的占用降级行为
-	tmpMerged, err := os.CreateTemp(filepath.Dir(outPDF), ".merge-*.pdf")
-	if err != nil {
-		return "", err
+	// 合并到管线的暂存路径，最终复检通过后才对外发布。
+	if err := api.MergeCreateFile(ctx, parts, stagedPDF, false, nil); err != nil {
+		return fmt.Errorf("分段合并失败: %w", err)
 	}
-	tmpPath := tmpMerged.Name()
-	tmpMerged.Close()
-	defer func() { _ = os.Remove(tmpPath) }()
-	if err := api.MergeCreateFile(ctx, parts, tmpPath, false, nil); err != nil {
-		return "", fmt.Errorf("分段合并失败: %w", err)
-	}
-	if err := os.Rename(tmpPath, outPDF); err != nil {
-		alt := strings.TrimSuffix(outPDF, ".pdf") + time.Now().Format("_150405") + ".pdf"
-		if err2 := os.Rename(tmpPath, alt); err2 != nil {
-			return "", fmt.Errorf("分段合并写入失败: %w", err)
-		}
-		p.warnf("原目标文件被占用（可能正被阅读器打开），已另存为新文件")
-		outPDF = alt
-	}
-	if n, err := pdftext.PageCount(outPDF); err == nil {
+	if n, err := pdftext.PageCount(stagedPDF); err == nil {
 		p.logf("分段打印合并完成：%d 段 → %d 页", len(parts), n)
 	}
-	return outPDF, nil
+	return nil
 }
 
 // injectFullTOC 把整本渲染的目录块（含全部章节条目）替换到分段渲染的

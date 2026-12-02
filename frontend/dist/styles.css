@@ -467,12 +467,12 @@ select.in option{background:var(--panel);color:var(--ink)}
 .g-add{margin-top:10px}
 
 /* ================= 规则预设卡片 ================= */
+.set-card[data-section="rules"]{border-color:var(--line);transition:none}
+.set-card[data-section="rules"] :is(.btn,.info-tip){transition:none}
+.set-card[data-section="rules"] .btn:active{transform:none}
 .rule-list{display:flex;flex-direction:column;gap:9px}
-.rule-card{
-  border:1px solid var(--line);border-radius:12px;background:var(--panel);
-  transition:border-color .2s ease,transform .2s var(--spring),box-shadow .25s ease;
-}
-.rule-card:hover{border-color:var(--line-strong);transform:translateY(-1px)}
+.rule-toolbar{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.rule-card{border:1px solid var(--line);border-radius:12px;background:var(--panel)}
 .rule-card.open{border-color:var(--line-strong)}
 .rule-card.live{border-color:var(--accent-line-strong)}
 .rule-row{display:flex;align-items:center;gap:9px;padding:8.5px 15px;cursor:pointer;border-radius:12px}
@@ -501,7 +501,10 @@ select.in option{background:var(--panel);color:var(--ink)}
   font-size:12.5px;line-height:1.9;color:var(--ink-2);
   white-space:pre-wrap;max-height:190px;overflow-y:auto;
 }
-.rule-actions{display:flex;align-items:center;gap:10px;margin-top:10px}
+.rule-note{font-size:11px;color:var(--ink-3)}
+.rule-preview-note{margin-bottom:6px}
+.rule-actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:10px}
+.rule-actions [data-rdel]{display:flex;align-items:center;justify-content:center;line-height:1.25;margin-left:auto}
 .rules-edit{
   font-family:var(--f-mono);font-size:12px;line-height:1.8;
   resize:vertical;min-height:220px;background:var(--log-bg);

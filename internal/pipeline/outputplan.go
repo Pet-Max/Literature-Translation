@@ -19,7 +19,7 @@ const (
 	archiveFolderMax = 100 // 档案夹名长度上限（防超长路径）
 )
 
-// ArchivePlan 一篇文献的归档路径方案（目录均已创建）。
+// ArchivePlan 一篇文献的归档路径方案。
 type ArchivePlan struct {
 	Dir          string // 文献档案夹（打开文件夹直达这里）
 	EnPDFDir     string // 01_en_pdf
@@ -27,7 +27,7 @@ type ArchivePlan struct {
 	ZhMDDir      string // 03_zh_md
 	ZhPDFDir     string // 04_zh_pdf
 	ProcessDir   string // _process
-	MineruDir    string // _process/mineru：MinerU 解包目录 + 渲染 HTTP root
+	MineruDir    string // _process/mineru：MinerU 解包目录
 	EnMDPath     string // 02_en_md/<原名>.md
 	EnPDFPath    string // 01_en_pdf/<原名>.pdf（仅 PDF 上传时有）
 	ZhMDPath     string // 03_zh_md/<原名>_zh.md
@@ -63,6 +63,10 @@ func isBadArchiveName(name string) bool {
 // 档案夹名 = <原文件名去扩展名>；同名文件夹若来源不同则加 -2/-3 后缀，
 // 同源重跑复用同一个档案夹（文件覆盖，幂等）。
 func NewArchivePlan(root, sourcePath string) (*ArchivePlan, error) {
+	return archivePlan(root, sourcePath, true)
+}
+
+func archivePlan(root, sourcePath string, create bool) (*ArchivePlan, error) {
 	sourcePath, _ = filepath.Abs(sourcePath)
 	stem := strings.TrimSuffix(filepath.Base(sourcePath), filepath.Ext(sourcePath))
 	stem = sanitizeName(stem) // 归档文件名同样清洗（Windows 保留名/结尾点）
@@ -73,11 +77,28 @@ func NewArchivePlan(root, sourcePath string) (*ArchivePlan, error) {
 	if r := []rune(base); len(r) > archiveFolderMax {
 		base = string(r[:archiveFolderMax])
 	}
+	if create {
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return nil, fmt.Errorf("创建归档根目录失败: %w", err)
+		}
+	}
 	dir := filepath.Join(root, base)
+	created := false
 	for i := 2; ; i++ {
-		data, err := os.ReadFile(filepath.Join(dir, dirProcess, "source.txt"))
-		if err != nil || strings.TrimSpace(string(data)) == sourcePath {
-			break // 新文件夹，或同源重跑
+		if create {
+			// 独占新目录，不覆盖来源不明的现有目录。
+			if err := os.Mkdir(dir, 0o755); err == nil {
+				created = true
+				break
+			} else if !os.IsExist(err) {
+				return nil, fmt.Errorf("预留归档目录失败: %w", err)
+			}
+		} else if _, err := os.Stat(dir); err != nil {
+			return nil, err
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, dirProcess, "source.txt")); err == nil &&
+			strings.TrimRight(string(data), "\r\n") == sourcePath {
+			break
 		}
 		dir = filepath.Join(root, fmt.Sprintf("%s-%d", base, i))
 	}
@@ -99,14 +120,18 @@ func NewArchivePlan(root, sourcePath string) (*ArchivePlan, error) {
 	if strings.HasSuffix(strings.ToLower(sourcePath), ".pdf") {
 		plan.EnPDFPath = filepath.Join(plan.EnPDFDir, filepath.Base(sourcePath))
 	}
+	if !create {
+		return plan, nil
+	}
 	for _, d := range []string{plan.Dir, plan.EnPDFDir, plan.EnMDDir, plan.ZhMDDir, plan.ZhPDFDir, plan.ProcessDir, plan.MineruDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, fmt.Errorf("创建归档目录失败: %w", err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(plan.ProcessDir, "source.txt"),
-		[]byte(sourcePath), 0o644); err != nil {
-		return nil, fmt.Errorf("写入归档来源失败: %w", err)
+	if created {
+		if err := os.WriteFile(filepath.Join(plan.ProcessDir, "source.txt"), []byte(sourcePath), 0o644); err != nil {
+			return nil, fmt.Errorf("写入归档来源失败: %w", err)
+		}
 	}
 	return plan, nil
 }

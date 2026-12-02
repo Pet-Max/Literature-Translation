@@ -377,31 +377,72 @@ console.log("\n[10] 设置持久化与时序回归");
   await p.evaluate(()=>flushSettings());
   ok("草稿不覆盖应用版本", await p.evaluate(old=>MOCK_CFG.rules.presets[0].text===old && MOCK_CFG.rules.presets[0].draft_text==="DRAFT-ONLY",applied));
   await p.reload({waitUntil:"load"});await until(()=>p.evaluate(()=>window.__settingsMock.ready));
-  await p.click('.nav-item[data-view="settings"]');await p.click('[data-rrow="0"]');await p.click('[data-redit="0"]');
-  ok("重载恢复草稿", await p.locator("[data-rtext]").inputValue()==="DRAFT-ONLY");
-  await p.fill("[data-rtext]","x".repeat(4001));await p.click('[data-rsave="0"]');
+  await p.click('.nav-item[data-view="settings"]');await p.click('[data-rrow="0"]');
+  const applyPhysics = p.locator('[data-rapply="0"]');
+  const editPhysics = p.locator('[data-redit="0"]');
+  const saveDraft = async () => {
+    await p.locator("[data-rsave]").click();
+    await p.locator("[data-rapply]").waitFor();
+  };
+  ok("展开后显示四个操作，删除单独靠右", await p.locator("#rule-list .rule-actions").evaluate(el=>{
+    const buttons = [...el.querySelectorAll("button")];
+    return buttons.map(b=>b.textContent).join("|") === "应用到新任务|编辑|恢复本条默认|删除" &&
+      buttons[3].getBoundingClientRect().right >= el.getBoundingClientRect().right - 1;
+  }));
+  ok("重载后可预览草稿，且明确标记未生效", await p.locator(".rule-preview").textContent()==="DRAFT-ONLY" &&
+    (await p.locator(".rule-preview-note").textContent()).includes("尚未用于翻译") &&
+    (await p.locator(".r-draft").textContent()) === "有未应用修改");
+  await editPhysics.click();
+  ok("编辑区只有保存按钮，且恢复上次草稿", await p.locator("#rule-list .rule-actions button").allTextContents().then(t=>t.join() === "保存") &&
+    await p.locator("[data-rtext]").inputValue()==="DRAFT-ONLY");
+  const beforeNoopSave = await p.evaluate(()=>__settingsMock.calls.length);
+  await saveDraft();
+  ok("未改文字时点保存只返回预览，不重复写入", await p.evaluate(n=>__settingsMock.calls.length===n,beforeNoopSave));
+  await editPhysics.click();
+  await p.fill("[data-rtext]","x".repeat(4001));await saveDraft();
+  ok("保存只落盘草稿并回到预览，不替换正在用的规则", await p.evaluate(old=>MOCK_CFG.rules.presets[0].text===old &&
+    MOCK_CFG.rules.presets[0].draft_text.length===4001,applied) && await p.locator(".rule-preview-note").isVisible());
+  await applyPhysics.click();
   await until(()=>p.locator("#modal-scrim").isVisible());
   ok("超限规则禁止应用",(await p.locator("#modal-title").textContent())==="规则尚不能应用");
   await p.keyboard.press("Escape");
-  await p.fill("[data-rtext]","APPLIED-WITH-⟦F1⟧");await p.click('[data-rsave="0"]');
-  await until(()=>p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-WITH-⟦F1⟧"));
-  ok("含占位符规则直接应用无额外弹窗",await p.locator("#modal-scrim").isHidden());
-  await p.click('[data-redit="0"]');
-  await p.fill("[data-rtext]","APPLIED-NEW");await p.click('[data-rsave="0"]');
+
+  await editPhysics.click();
+  await p.evaluate(()=>{__settingsMock.failSaves=true;});
+  await p.fill("[data-rtext]","APPLIED-WITH-⟦F1⟧");await p.locator('[data-rsave="0"]').click();
+  await until(()=>p.locator("#save-rules").textContent().then(t=>t.includes("保存失败")));
+  ok("保存草稿失败留在编辑界面，保留输入和原生效正文", await p.locator("[data-rtext]").inputValue()==="APPLIED-WITH-⟦F1⟧" &&
+    await p.evaluate(old=>MOCK_CFG.rules.presets[0].text===old,applied));
+  await p.evaluate(()=>{__settingsMock.failSaves=false;});
+  await saveDraft();
+  await p.evaluate(()=>{__settingsMock.failSaves=true;});
+  await applyPhysics.click();
+  await until(()=>p.locator("#modal-title").textContent().then(t=>t === "无法应用规则"));
+  ok("应用保存失败保留原生效正文和可重试的草稿", await p.locator("#modal-title").textContent() === "无法应用规则" &&
+    await p.evaluate(old=>CFG.rules.presets[0].text===old && MOCK_CFG.rules.presets[0].text===old &&
+      CFG.rules.presets[0].draft_text==="APPLIED-WITH-⟦F1⟧" && MOCK_CFG.rules.presets[0].draft_text==="APPLIED-WITH-⟦F1⟧",applied));
+  await p.getByRole("button", {name:"知道了", exact:true}).click();
+  await p.evaluate(()=>{__settingsMock.failSaves=false;});
+  await applyPhysics.click();
+  await until(()=>p.evaluate(()=>!ruleWritePending && MOCK_CFG.rules.presets[0].text==="APPLIED-WITH-⟦F1⟧"));
+  ok("含占位符规则直接应用，已生效且无草稿时不能重复应用", await p.locator("#modal-scrim").isHidden() && await applyPhysics.isDisabled() &&
+    await p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-WITH-⟦F1⟧" && MOCK_CFG.rules.presets[0].draft_text===undefined));
+  await editPhysics.click();
+  await p.fill("[data-rtext]","APPLIED-NEW");await saveDraft();
+  await applyPhysics.click();
   await until(()=>p.locator("#modal-scrim").isVisible());
   ok("无占位符规则弹出二次确认",(await p.locator("#modal-title").textContent())==="规则未包含占位符说明");
   await p.locator("#modal-btns button").first().click();
   await until(()=>p.locator("#modal-scrim").isHidden());
-  await p.evaluate(()=>flushSettings());
-  ok("取消无占位符确认时保留编辑态与原已应用规则",await p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-WITH-⟦F1⟧" && MOCK_CFG.rules.presets[0].draft_text==="APPLIED-NEW"));
-  await p.click('[data-rsave="0"]');
-  await until(()=>p.locator("#modal-scrim").isVisible());
+  ok("取消应用确认时保留预览中的草稿与原已应用规则",await p.locator(".rule-preview").textContent()==="APPLIED-NEW" &&
+    await p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-WITH-⟦F1⟧" && MOCK_CFG.rules.presets[0].draft_text==="APPLIED-NEW"));
+  await applyPhysics.click();
   await p.locator("#modal-btns button").nth(1).click();
-  await until(()=>p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-NEW"));
-  ok("显式确认或含占位符均能提交规则",await p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-NEW" && MOCK_CFG.rules.presets[0].draft_text===undefined));
+  await until(()=>p.evaluate(()=>!ruleWritePending && MOCK_CFG.rules.presets[0].text==="APPLIED-NEW"));
+  ok("显式确认后可应用规则",await p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-NEW" && MOCK_CFG.rules.presets[0].draft_text===undefined));
   await p.click("#btn-rule-add");await p.evaluate(()=>flushSettings());
-  await p.fill("[data-rtext]","SECOND-DRAFT");await p.evaluate(()=>flushSettings());
-  await p.click("[data-rcancel]");await p.click('[data-rdel="2"]');await p.click("#modal-btns .danger");
+  await p.fill("[data-rtext]","SECOND-DRAFT");await saveDraft();
+  await p.click('[data-rdel="2"]');await p.click("#modal-btns .danger");
   await until(()=>p.locator("#undo-rules button").isVisible());await p.click("#undo-rules button");await p.evaluate(()=>flushSettings());
   ok("删除规则可撤销且草稿保留",await p.evaluate(()=>MOCK_CFG.rules.presets.length===3 && MOCK_CFG.rules.presets[2].draft_text==="SECOND-DRAFT"));
   await p.evaluate(()=>window.__settingsMock.failSaves=true);
@@ -411,12 +452,32 @@ console.log("\n[10] 设置持久化与时序回归");
   await p.evaluate(()=>window.__settingsMock.failSaves=false);
   await p.click("#undo-rules button");await p.evaluate(()=>flushSettings());
   ok("规则删除失败可撤销并恢复保存",await p.evaluate(()=>MOCK_CFG.rules.presets.length===3 && MOCK_CFG.rules.presets[2].draft_text==="SECOND-DRAFT"));
-  await p.click('[data-rrow="2"]');await p.click('[data-rlive="2"]');
+  await p.click('[data-rrow="1"]');await p.click('[data-rapply="1"]');
+  await until(()=>p.locator('[data-ri="1"]').evaluate(el=>el.classList.contains("live")));
+  ok("应用没有草稿的预设会直接启用它，不会应用其他预设的草稿", await p.evaluate(()=>MOCK_CFG.rules.active==="通用学术" &&
+    MOCK_CFG.rules.presets[2].draft_text==="SECOND-DRAFT"));
+  await p.click('[data-rrow="2"]');await p.click('[data-rapply="2"]');
+  await p.getByRole("button", {name:"仍要应用", exact:true}).click();
+  await until(()=>p.locator('[data-ri="2"]').evaluate(el=>el.classList.contains("live")));
+  ok("应用未启用预设的草稿会同时更新正文和生效项", await p.evaluate(()=>MOCK_CFG.rules.active===MOCK_CFG.rules.presets[2].name &&
+    MOCK_CFG.rules.presets[2].text==="SECOND-DRAFT" && MOCK_CFG.rules.presets[2].draft_text===undefined));
+  await p.click('[data-rreset="2"]');
   await p.evaluate(()=>flushSettings());
-  ok("设为生效不提交草稿",await p.evaluate(()=>MOCK_CFG.rules.active===MOCK_CFG.rules.presets[2].name && MOCK_CFG.rules.presets[2].text!=="SECOND-DRAFT" && MOCK_CFG.rules.presets[2].draft_text==="SECOND-DRAFT"));
-  await p.click('[data-rrow="0"]');await p.click('[data-redit="0"]');await p.click('[data-rreset]');
+  ok("自建预设按通用学术还原草稿，不改变它的名称或已生效正文", await p.evaluate(()=>MOCK_CFG.rules.active===MOCK_CFG.rules.presets[2].name &&
+    MOCK_CFG.rules.presets[2].text==="SECOND-DRAFT" && MOCK_CFG.rules.presets[2].draft_text===MOCK_GENERAL));
+
+  await p.click('[data-rrow="0"]');await editPhysics.click();
+  await p.fill("[data-rtext]","KEEP-MY-DRAFT");await saveDraft();
+  await p.click('[data-rreset="0"]');
+  ok("恢复本条默认会先确认是否替换已有草稿", await p.locator("#modal-title").textContent()==="恢复本条默认？");
+  await p.getByRole("button", {name:"取消", exact:true}).click();
+  ok("取消还原不清除草稿", await p.locator(".rule-preview").textContent()==="KEEP-MY-DRAFT");
+  await p.click('[data-rreset="0"]');await p.getByRole("button", {name:"恢复", exact:true}).click();
   await p.evaluate(()=>flushSettings());
-  ok("恢复默认只改草稿",await p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-NEW" && MOCK_CFG.rules.presets[0].draft_text===MOCK_IRON));
+  ok("恢复本条默认只改当前草稿，不切换生效项",await p.evaluate(()=>MOCK_CFG.rules.presets[0].text==="APPLIED-NEW" &&
+    MOCK_CFG.rules.presets[0].draft_text===MOCK_IRON && MOCK_CFG.rules.active===MOCK_CFG.rules.presets[2].name &&
+    MOCK_CFG.rules.presets[2].draft_text===MOCK_GENERAL));
+  await editPhysics.click();
   await p.click('[data-rname="0"]');await p.fill(".prename","改名后的预设");await p.locator(".prename").blur();
   await p.evaluate(()=>flushSettings());
   ok("编辑时改名保留草稿并自动保存",await p.evaluate(()=>MOCK_CFG.rules.presets[0].name==="改名后的预设" && MOCK_CFG.rules.presets[0].draft_text===MOCK_IRON));
@@ -474,6 +535,365 @@ console.log("\n[10] 设置持久化与时序回归");
   await q.locator("#modal-btns button").nth(2).click();await until(()=>q.evaluate(()=>window.__settingsMock.closed));
   ok("放弃未保存修改并退出保留已存版本",await q.evaluate(old=>window.__settingsMock.closed && MOCK_CFG.llm.model===old,previous));
   await q.close();
+}
+
+// ============ [10a] 恢复默认规则预设 ============
+console.log("\n[10a] 恢复默认规则预设");
+{
+  const p = await browser.newPage({viewport:{width:1280,height:900}});
+  await p.goto(PAGE_URL, {waitUntil:"load"});
+  await until(()=>p.evaluate(()=>window.__settingsMock.ready));
+  await p.click('.nav-item[data-view="settings"]');
+  const reset = p.locator("#btn-rule-reset"), confirm = p.getByRole("button", {name:"确认", exact:true});
+  ok("出厂规则未变时恢复按钮置灰", await reset.isDisabled());
+  await p.click('[data-rrow="0"]');
+  await p.click('[data-redit="0"]');
+  await p.fill('[data-rtext]', "PHYSICS-DRAFT");
+  await p.evaluate(()=>flushSettings());
+  ok("仅有草稿也可以恢复默认", await reset.isEnabled());
+  await reset.click();
+  ok("恢复确认使用指定文案，默认焦点在取消", await p.locator("#modal-title").textContent() === "恢复默认预设？" &&
+    await p.locator("#modal-body").textContent() === "将还原为内置的「物理」和「通用学术」，并启用「物理」。自建预设将被清除。" &&
+    await p.getByRole("button", {name:"取消", exact:true}).evaluate(el=>el === document.activeElement));
+  const savesBeforeCancel = await p.evaluate(()=>window.__settingsMock.calls.length);
+  await p.keyboard.press("Enter");
+  ok("按回车取消恢复，不清草稿也不发出写入", await p.locator("#modal-scrim").isHidden() &&
+    await p.evaluate(n=>window.__settingsMock.calls.length === n && CFG.rules.presets[0].draft_text === "PHYSICS-DRAFT", savesBeforeCancel));
+
+  await p.click("#btn-rule-add");
+  await p.click('[data-rsave="2"]');
+  await p.click('[data-rapply="2"]');
+  await until(()=>p.locator('[data-ri="2"]').evaluate(el=>el.classList.contains("live")));
+  await p.click('[data-redit="2"]');
+  await p.evaluate(() => {
+    __settingsMock.failSaves = true;
+    const draft = document.querySelector("[data-rtext]");
+    draft.value = "CUSTOM-DRAFT";
+    draft.dispatchEvent(new Event("input", {bubbles:true}));
+    document.getElementById("btn-rule-reset").click();
+    document.querySelector("#modal-btns .danger").click();
+  });
+  await until(()=>p.locator("#modal-title").textContent().then(t=>t === "无法恢复默认预设"));
+  ok("恢复保存失败时保留原预设、当前生效项和未保存草稿", await p.locator("#modal-title").textContent() === "无法恢复默认预设" &&
+    await p.inputValue("[data-rtext]") === "CUSTOM-DRAFT" && await p.evaluate(()=>CFG.rules.active !== "物理" && MOCK_CFG.rules.presets.length === 3));
+  await p.getByRole("button", {name:"知道了", exact:true}).click();
+  await p.evaluate(()=>{__settingsMock.failSaves = false;});
+  await p.locator("#save-rules button").click();
+  await p.evaluate(()=>flushSettings());
+  ok("普通保存重试只保存原草稿，不会偷偷恢复默认", await p.evaluate(()=>MOCK_CFG.rules.presets.length === 3 &&
+    MOCK_CFG.rules.presets[2].draft_text === "CUSTOM-DRAFT"));
+
+  await p.click("#btn-rule-add");
+  await p.click('[data-rsave="3"]');
+  await p.locator('[data-rapply="3"]').waitFor();
+  await p.evaluate(()=>{__settingsMock.delay = 400;});
+  await p.click('[data-rdel="3"]');
+  await p.click("#modal-btns .danger");
+  await reset.click();
+  await confirm.click();
+  ok("恢复写入期间不允许继续改规则", await p.locator("#btn-rule-add").isDisabled() &&
+    await p.locator("#rule-list").evaluate(el=>el.inert));
+  const restored = () => p.evaluate(()=>MOCK_CFG.rules.active === "物理" && MOCK_CFG.rules.presets.length === 2 &&
+    MOCK_CFG.rules.presets[0].name === "物理" && MOCK_CFG.rules.presets[0].text === MOCK_IRON &&
+    MOCK_CFG.rules.presets[1].name === "通用学术" && MOCK_CFG.rules.presets[1].text === MOCK_GENERAL &&
+    MOCK_CFG.rules.presets.every(p=>p.draft_text === undefined));
+  await until(async()=>await restored() && await p.locator("#rule-list .rule-card").count() === 2);
+  ok("在途保存不会覆盖恢复结果，清除规则草稿和旧撤销入口", await restored() && await reset.isDisabled() &&
+    await p.locator("#rule-list .r-draft, #undo-rules").count() === 0);
+  ok("恢复仅写入规则设置", await p.evaluate(()=>Object.keys(__settingsMock.calls.filter(c=>c.method === "save").at(-1).patch).join() === "rules"));
+  await p.reload({waitUntil:"load"});
+  await until(()=>p.evaluate(()=>window.__settingsMock.ready));
+  await p.click('.nav-item[data-view="settings"]');
+  ok("重新打开仍保持内置规则和生效状态", await restored() && await reset.isDisabled() && await p.locator(".rule-card.live .r-name").textContent() === "物理");
+
+  await p.click('[data-rrow="0"]');
+  await p.click('[data-redit="0"]');
+  await p.fill('[data-rtext]', "ONLY-DRAFT");
+  await p.evaluate(()=>{MOCK_CFG.rules.active = "通用学术";});
+  await reset.click();
+  await confirm.click();
+  await until(async()=>await restored() && await reset.isDisabled());
+  ok("恢复写入完整规则和生效项，不漏掉页面外修改过的生效项", await restored() && await p.evaluate(()=>{
+    const {rules} = __settingsMock.calls.filter(c=>c.method === "save").at(-1).patch;
+    return rules.active === "物理" && rules.presets.length === 2;
+  }));
+
+  await p.click('[data-rrow="1"]');await p.click('[data-rdel="1"]');
+  await p.locator("#modal-btns .danger").click();
+  await p.click('[data-rrow="0"]');
+  ok("最后一套预设保留删除按钮但不可删除", await p.locator('[data-rdel="0"]').isDisabled());
+  await p.close();
+}
+
+// ============ [10b] 并行配置更改与显式规则提交 ============
+console.log("\n[10b] 规则提交并发与恢复保护");
+{
+  const p = await browser.newPage({viewport:{width:1280,height:900}});
+  const errors=[]; p.on("pageerror", e=>errors.push(String(e)));
+  await p.goto(PAGE_URL,{waitUntil:"load"});
+  await p.waitForFunction(()=>__settingsMock.ready);
+  await p.click('.nav-item[data-view="settings"]');
+  const row = i => p.locator(`[data-rrow="${i}"]`);
+  const apply = i => p.locator(`[data-rapply="${i}"]`);
+  const edit = i => p.locator(`[data-redit="${i}"]`);
+  const modalOK = p.getByRole("button",{name:"知道了",exact:true});
+  const holdNextSave = async () => {
+    await p.evaluate(()=>{
+      const update=App.UpdateSettings;
+      App.UpdateSettings=async patch=>{
+        App.UpdateSettings=update;
+        const fail=await new Promise(resolve=>{window.finishRuleTestWrite=resolve;});
+        if (fail) throw new Error("模拟前一笔写入失败");
+        return update(patch);
+      };
+      delete window.finishRuleTestWrite;
+    });
+  };
+  const finishSave = async () => {
+    await p.waitForFunction(()=>window.finishRuleTestWrite);
+    await p.evaluate(()=>window.finishRuleTestWrite(true));
+  };
+
+  await p.evaluate(()=>MOCK_CFG.rules.presets.push({name:"另一窗口新增",text:"保留外部预设"}));
+  await row(0).click(); await edit(0).click();
+  await holdNextSave();
+  await p.fill("[data-rtext]","待保存的物理草稿 ⟦F1⟧");
+  ok("输入时草稿标签不跳到箭头后", await p.locator(".r-draft").evaluate(el=>el.nextElementSibling?.matches(".r-chev, .r-peek")));
+  await p.waitForFunction(()=>window.finishRuleTestWrite);
+  await row(1).click(); await apply(1).click(); await finishSave();
+  await p.waitForFunction(()=>!ruleWritePending && MOCK_CFG.rules.active === "通用学术");
+  ok("旧草稿失败后仍尝试切换；另一条草稿与外部预设都保留", await p.evaluate(()=>{
+    const last = __settingsMock.calls.filter(c=>c.method==="save").at(-1).patch.rules;
+    return !last.presets && !last.edits && CFG.rules.presets.length === 3 && settingsConfirmed.rules.presets.length === 3 &&
+      CFG.rules.presets[0].draft_text === "待保存的物理草稿 ⟦F1⟧" && settingsJobs.get("rules")?.error;
+  }));
+  await p.locator("#save-rules button").click(); await p.evaluate(()=>flushSettings());
+  ok("重试只保存待存草稿，不会再切换规则或覆盖外部列表", await p.evaluate(()=>MOCK_CFG.rules.presets[0].draft_text === "待保存的物理草稿 ⟦F1⟧" &&
+    MOCK_CFG.rules.presets[2].name === "另一窗口新增" && MOCK_CFG.rules.active === "通用学术"));
+
+  await row(0).click(); await edit(0).click();
+  await holdNextSave(); await p.fill("[data-rtext]","旧一笔 ⟦F1⟧");
+  await p.waitForFunction(()=>window.finishRuleTestWrite);
+  await p.fill("[data-rtext]","手动保存的新版 ⟦F1⟧"); await p.locator("[data-rsave]").click(); await finishSave();
+  await apply(0).waitFor();
+  ok("旧自动保存失败，不取消新的手动保存", await p.evaluate(()=>MOCK_CFG.rules.presets[0].draft_text === "手动保存的新版 ⟦F1⟧"));
+
+  await edit(0).click(); await holdNextSave(); await p.fill("[data-rtext]","将直接应用 ⟦F1⟧");
+  await p.waitForFunction(()=>window.finishRuleTestWrite);
+  await row(0).click(); await row(0).click(); await apply(0).click(); await finishSave();
+  await p.waitForFunction(()=>!ruleWritePending);
+  ok("旧草稿未落盘时仍可原子应用选中的正文", await p.evaluate(()=>MOCK_CFG.rules.active === "物理" &&
+    MOCK_CFG.rules.presets[0].text === "将直接应用 ⟦F1⟧" && !MOCK_CFG.rules.presets[0].draft_text && !settingsJobs.has("rules")));
+
+  await row(1).click();
+  for (const destination of ["task", "close"]) {
+    await holdNextSave(); await apply(1).click();
+    await p.waitForFunction(()=>window.finishRuleTestWrite);
+    if (destination === "task") {
+      // 导航本身也等待保存；直接触发任务按钮以独立覆盖任务入口的保护。
+      await p.locator("#btn-queue-toggle").evaluate(el=>el.click());
+    } else await p.locator("#win-close").click();
+    await finishSave();
+    await p.locator("#modal-scrim").waitFor();
+    const abortMsg = await p.locator("#modal-body").textContent();
+    ok(destination === "task" ? "在途应用失败并阻止启动时合并提示" : "在途应用失败并阻止退出时合并提示",
+      !abortMsg.includes("Error:") && abortMsg.includes(destination === "task" ? "未启动任务" : "本次未退出"));
+    await modalOK.click();
+    ok(destination === "task" ? "应用在途失败，不用旧规则启动任务" : "应用在途失败，不误退出", await p.evaluate(()=>
+      !__settingsMock.calls.some(c=>c.method==="start") && !__settingsMock.closed && MOCK_CFG.rules.active === "物理"));
+    await p.click('.nav-item[data-view="settings"]');
+  }
+
+  await p.evaluate(()=>MOCK_CFG.rules.presets.splice(1,1));
+  await apply(1).click(); await modalOK.click();
+  ok("目标被其他窗口删除，应用显示失败且不切换", await p.evaluate(()=>MOCK_CFG.rules.active === "物理" && CFG.rules.active === "物理"));
+
+  await edit(1).click(); await holdNextSave(); await p.fill("[data-rtext]","旧自动保存故障后的整组恢复");
+  await p.waitForFunction(()=>window.finishRuleTestWrite);
+  await p.locator("#btn-rule-reset").click();
+  await p.getByRole("button",{name:"确认",exact:true}).click(); await finishSave();
+  await p.waitForFunction(()=>!ruleWritePending);
+  ok("旧自动保存失败，不取消用户确认的整组恢复", await p.evaluate(()=>
+    MOCK_CFG.rules.presets.length===2 && MOCK_CFG.rules.active==="物理" && MOCK_CFG.rules.presets[0].text===MOCK_IRON && !settingsJobs.has("rules")));
+
+  await row(0).click(); await edit(0).click(); await p.fill("[data-rtext]","恢复前保留的草稿 ⟦F1⟧");
+  await p.locator("[data-rsave]").click(); await apply(0).waitFor();
+  await p.evaluate(()=>{__settingsMock.failSaves=true;});
+  await p.locator('[data-rreset="0"]').click();
+  await p.getByRole("button",{name:"恢复",exact:true}).click(); await modalOK.click();
+  ok("恢复本条默认写入失败时，原草稿和生效正文不变", await p.evaluate(()=>CFG.rules.presets[0].draft_text === "恢复前保留的草稿 ⟦F1⟧" &&
+    MOCK_CFG.rules.presets[0].draft_text === CFG.rules.presets[0].draft_text && MOCK_CFG.rules.presets[0].text === MOCK_IRON));
+  await p.evaluate(()=>{__settingsMock.failSaves=false;});
+
+  const blockSaving = async (open, suffix) => {
+    await holdNextSave(); await p.fill("#cfg-llm-model","触发配置恢复" + suffix);
+    await p.waitForFunction(()=>window.finishRuleTestWrite);
+    await open(); await p.evaluate(()=>{__settingsMock.corrupt=true;}); await finishSave();
+    await p.waitForFunction(()=>settingsRecoveryBlocked);
+  };
+  const recover = async () => {
+    await p.locator('[data-recover="restore_backup"]').click();
+    await p.waitForFunction(()=>settingsReady && !settingsRecoveryBlocked);
+    await p.evaluate(()=>flushSettings(true));
+  };
+  await blockSaving(()=>p.locator('[data-rreset="0"]').click(), "1");
+  await p.getByRole("button",{name:"恢复",exact:true}).click(); await modalOK.click();
+  ok("确认框打开期间进入恢复状态，不会抹掉原草稿", await p.evaluate(()=>CFG.rules.presets[0].draft_text === "恢复前保留的草稿 ⟦F1⟧" && !settingsJobs.has("rules")));
+  await recover();
+  await row(1).click();
+  await blockSaving(()=>p.locator('[data-rdel="1"]').click(), "2");
+  await p.locator("#modal-btns").getByRole("button",{name:"删除",exact:true}).click(); await modalOK.click();
+  ok("确认删除时配置已经阻塞，保留预设且不出现撤销", await p.evaluate(()=>CFG.rules.presets.length===2 && !settingsJobs.has("rules") && !document.querySelector("#undo-rules")));
+  await recover();
+  await p.locator("#btn-rule-add").click(); await p.locator("[data-rsave]").click();
+  await apply(2).waitFor(); await p.locator('[data-rdel="2"]').click();
+  await p.locator("#modal-btns").getByRole("button",{name:"删除",exact:true}).click();
+  await p.evaluate(()=>flushSettings());
+  await blockSaving(()=>p.evaluate(()=>{ document.querySelector("[data-rname='0']").click(); document.querySelector(".prename").value="不应改名"; }), "3");
+  await p.evaluate(()=>{ruleOpen=0; ruleEditing=true; renderRules();});
+  ok("进入恢复状态不会提交失焦改名，重绘后仍禁止编辑、保存及撤销", await p.evaluate(()=>CFG.rules.presets[0].name === "物理") &&
+    await p.locator("[data-rtext]").isDisabled() && await p.locator("[data-rsave]").isDisabled() && await p.locator("#undo-rules button").isDisabled());
+  ok("规则并发回归无前端运行时错误", !errors.length, errors.join("; "));
+  await p.close();
+}
+
+// ============ [10c] 规则改名原子提交、冲突隔离与重新读取 ============
+console.log("\n[10c] 规则改名原子提交、冲突隔离与重新读取");
+{
+  const p = await browser.newPage({viewport:{width:1280,height:900}});
+  const errors = []; p.on("pageerror", e => errors.push(String(e)));
+  await p.goto(PAGE_URL, {waitUntil:"load"});
+  await p.waitForFunction(() => __settingsMock.ready);
+  await p.click('.nav-item[data-view="settings"]');
+  const row = i => p.locator(`[data-rrow="${i}"]`);
+  const apply = i => p.locator(`[data-rapply="${i}"]`);
+  const edit = i => p.locator(`[data-redit="${i}"]`);
+  const modalOK = p.getByRole("button", {name:"知道了", exact:true});
+
+  // 1. 编辑态无改动点击保存不显示「已保存」
+  await row(0).click(); await edit(0).click();
+  await p.locator("[data-rsave]").click(); await apply(0).waitFor();
+  ok("无改动点击保存不误报已保存", !(await p.locator("#save-rules").textContent()).includes("已保存"));
+
+  // 2. 改名保存失败一次后直接应用，原子替换旧名且不留重复预设
+  await p.evaluate(() => { __settingsMock.failSaves = true; });
+  await p.locator('[data-rname="1"]').click();
+  await p.fill(".prename", "学术2");
+  await p.locator(".prename").blur();
+  await until(() => p.locator("#save-rules").textContent().then(t => t.includes("保存失败")));
+  await p.evaluate(() => { __settingsMock.failSaves = false; });
+  await row(1).click(); await apply(1).click();
+  await p.waitForFunction(() => !ruleWritePending && MOCK_CFG.rules.active === "学术2");
+  ok("未落盘改名直接应用不产生重复预设", await p.evaluate(() =>
+    MOCK_CFG.rules.presets.length === 2 &&
+    MOCK_CFG.rules.presets.map(x => x.name).join(",") === "物理,学术2" &&
+    !settingsJobs.has("rules") && rulePendingRenames.size === 0));
+
+  // 3. 生效项改名未落盘后执行单条恢复，同样原子替换且保留生效项
+  await p.evaluate(() => { __settingsMock.failSaves = true; });
+  await p.locator('[data-rname="1"]').click();
+  await p.fill(".prename", "学术3");
+  await p.locator(".prename").blur();
+  await until(() => p.locator("#save-rules").textContent().then(t => t.includes("保存失败")));
+  await edit(1).click();
+  await p.fill("[data-rtext]", "学术3自定义草稿 ⟦F1⟧");
+  await row(1).click(); await row(1).click();
+  await p.evaluate(() => { __settingsMock.failSaves = false; });
+  await p.locator('[data-rreset="1"]').click();
+  await p.getByRole("button", {name:"恢复", exact:true}).click();
+  await p.waitForFunction(() => !ruleWritePending && MOCK_CFG.rules.active === "学术3");
+  ok("生效项未落盘改名后恢复本条默认不留重复预设", await p.evaluate(() =>
+    MOCK_CFG.rules.presets.length === 2 &&
+    MOCK_CFG.rules.presets[1].name === "学术3" &&
+    MOCK_CFG.rules.active === "学术3" &&
+    MOCK_CFG.rules.presets[1].draft_text === undefined &&
+    !settingsJobs.has("rules")));
+
+  // 恢复默认预设继续后续场景
+  await p.locator("#btn-rule-reset").click();
+  await p.getByRole("button", {name:"确认", exact:true}).click();
+  await p.waitForFunction(() => !ruleWritePending && MOCK_CFG.rules.presets[1].name === "通用学术");
+
+  // 4. 单条预设进入冲突集合，不阻塞其他无冲突预设保存，且可通过「重新读取」解除冲突
+  await p.evaluate(() => { MOCK_CFG.rules.presets[0].draft_text = "窗口B的草稿"; });
+  await row(0).click(); await edit(0).click();
+  await p.fill("[data-rtext]", "窗口A的冲突草稿 ⟦F1⟧");
+  await row(1).click(); await apply(1).click();
+  await p.waitForFunction(() => !ruleWritePending && MOCK_CFG.rules.active === "通用学术");
+  ok("外部修改物理草稿后本地草稿进入冲突集合", await p.evaluate(() =>
+    ruleEditConflicts.has("物理") && CFG.rules.presets[0].draft_text === "窗口A的冲突草稿 ⟦F1⟧"));
+  await edit(1).click();
+  await p.fill("[data-rtext]", "无冲突的学术草稿 ⟦F1⟧");
+  await p.locator("[data-rsave]").click();
+  await apply(1).waitFor();
+  const conflictBar = await p.locator("#save-rules").textContent();
+  ok("单条冲突不阻塞保存其他无冲突预设，且提示不含 Error 前缀并提供重新读取",
+    await p.evaluate(() => MOCK_CFG.rules.presets[1].draft_text === "无冲突的学术草稿 ⟦F1⟧") &&
+    !conflictBar.includes("Error:") &&
+    await p.locator("#save-rules [data-rules-reload]").isVisible());
+  await p.locator("#save-rules [data-rules-reload]").click();
+  await p.locator("#modal-btns .danger").click();
+  await p.waitForFunction(() => !ruleWritePending && ruleEditConflicts.size === 0 && !settingsJobs.has("rules"));
+  ok("点击重新读取同步磁盘规则并解除冲突", await p.evaluate(() =>
+    CFG.rules.presets[0].draft_text === "窗口B的草稿" &&
+    CFG.rules.presets[1].draft_text === "无冲突的学术草稿 ⟦F1⟧") &&
+    !(await p.locator("#save-rules").textContent()).includes("保存失败"));
+
+  // 5. 应用目标缺失报错不掐断另一条预设健康的 600ms 防抖草稿
+  await p.evaluate(() => { MOCK_CFG.rules.presets.splice(1, 1); });
+  await row(0).click(); await edit(0).click();
+  await p.fill("[data-rtext]", "防抖应照常落盘 ⟦F1⟧");
+  await row(1).click(); await apply(1).click();
+  await p.locator("#modal-scrim").waitFor();
+  const missingBody = await p.locator("#modal-body").textContent();
+  await modalOK.click();
+  await p.waitForFunction(() => MOCK_CFG.rules.presets[0].draft_text === "防抖应照常落盘 ⟦F1⟧");
+  ok("应用目标冲突不掐断无关防抖草稿，且弹窗无 Error 前缀", !missingBody.includes("Error:") &&
+    await p.evaluate(() => !settingsJobs.has("rules")));
+
+  // 6. rebase 重放本地删除时兜底 active，页面不会丢失生效中标记
+  await p.locator("#btn-rule-reset").click();
+  await p.getByRole("button", {name:"确认", exact:true}).click();
+  await p.waitForFunction(() => !ruleWritePending && MOCK_CFG.rules.presets.length === 2);
+  await p.locator("#btn-rule-add").click();
+  await p.locator("[data-rsave]").click();
+  await apply(2).waitFor();
+  await p.evaluate(() => { MOCK_CFG.rules.active = MOCK_CFG.rules.presets[2].name; __settingsMock.failSaves = true; });
+  await p.locator('[data-rdel="2"]').click();
+  await p.locator("#modal-btns .danger").click();
+  await until(() => p.locator("#save-rules").textContent().then(t => t.includes("保存失败")));
+  await p.evaluate(() => { __settingsMock.failSaves = false; });
+  await row(0).click(); await edit(0).click();
+  await p.fill("[data-rtext]", "临时草稿");
+  await row(0).click(); await row(0).click();
+  await p.locator('[data-rreset="0"]').click();
+  await p.getByRole("button", {name:"恢复", exact:true}).click();
+  await p.waitForFunction(() => !ruleWritePending);
+  ok("变基重放本地删除后兜底生效项，界面仍保留生效中标记", await p.evaluate(() =>
+    CFG.rules.presets.some(x => x.name === CFG.rules.active)) &&
+    await p.locator("#rule-list .rule-card.live").count() === 1);
+
+  // 7. 后台合并外部新增预设时不销毁正在输入的改名框
+  await p.evaluate(() => flushSettings(true));
+  await p.waitForFunction(() => MOCK_CFG.rules.presets.length === 2 && MOCK_CFG.rules.active === "物理");
+  await p.evaluate(() => {
+    __settingsMock.delay = 250;
+    MOCK_CFG.rules.presets.push({name:"后台新预设", text:"外部新增"});
+  });
+  await edit(0).click();
+  await p.fill("[data-rtext]", "触发后台同步 ⟦F1⟧");
+  await p.evaluate(() => saveRulesDraft(0));
+  await p.locator('[data-rname="1"]').click();
+  await p.fill(".prename", "输入一半的名称");
+  await p.waitForFunction(() => CFG.rules.presets.length === 3);
+  ok("后台合并外部新增预设时保留正在输入的改名框", await p.locator(".prename").inputValue() === "输入一半的名称" &&
+    await p.locator(".prename").evaluate(el => el === document.activeElement));
+  await p.evaluate(() => { __settingsMock.delay = 0; });
+  await p.keyboard.press("Escape");
+  await p.evaluate(() => flushSettings());
+
+  ok("规则扩展回归无前端运行时错误", !errors.length, errors.join("; "));
+  await p.close();
 }
 
 // ============ [11] 仅实际变更保存与反馈 ============
@@ -1034,6 +1454,7 @@ console.log("\n[21] 损坏恢复保留待保存输入与退出保护");
   ruleOpen=0;ruleEditing=true;renderRules();
   window.__settingsMock.recoveryConfig=JSON.parse(JSON.stringify(MOCK_CFG));
   window.__settingsMock.recoveryConfig.llm.model="BACKUP-MODEL";
+  window.__settingsMock.recoveryConfig.rules.presets.push({name:"备份中的预设",text:"保留这条预设"});
   document.getElementById("cfg-llm-model").value="PENDING-MODEL";
   document.getElementById("cfg-llm-model").dispatchEvent(new Event("input",{bubbles:true}));
   CFG.rules.presets[0].draft_text="pending draft";saveRulesDraft(600);
@@ -1059,13 +1480,15 @@ console.log("\n[21] 损坏恢复保留待保存输入与退出保护");
  ok("恢复后未自动覆盖备份，等待用户重试",await p.evaluate(()=>MOCK_CFG.llm.model==="BACKUP-MODEL" && settingsJobs.size===3 && [...settingsJobs.values()].every(j=>!!j.error && !j.ready)));
  await p.evaluate(()=>flushSettings(true));
  ok("显式重试后全部编辑持久化",await p.evaluate(()=>!settingsJobs.size && MOCK_CFG.llm.model==="PENDING-MODEL" && MOCK_CFG.rules.presets[0].draft_text==="pending draft" && MOCK_CFG.glossary_rows.some(x=>x.en==="pending term" && !x.zh)));
+ ok("保存恢复前的草稿不会覆盖备份里的其他预设",await p.evaluate(()=>MOCK_CFG.rules.presets.some(p=>p.name==="备份中的预设")));
  await p.fill("#cfg-llm-model","DISCARD-MODEL");
  await p.evaluate(()=>window.__settingsMock.corrupt=true);
  await p.evaluate(()=>flushSettings().catch(()=>{}));
  await p.evaluate(()=>{window.__evt["settings:before-close"]();});
  await until(()=>p.locator("#modal-scrim").isVisible());
  await p.locator("#modal-btns button").nth(2).click();
- ok("只有明确放弃才清除待保存队列",await p.evaluate(()=>!settingsJobs.size && MOCK_CFG.llm.model==="PENDING-MODEL"));
+ await until(() => p.evaluate(() => window.__settingsMock.closed && !closingSettings));
+ ok("只有明确放弃且确认退出才清除设置草稿",await p.evaluate(()=>!settingsJobs.size && MOCK_CFG.llm.model==="PENDING-MODEL"));
  ok("损坏恢复无前端运行时错误",errors.length===0,errors.join(" | "));
  await p.close();
 }
@@ -1680,6 +2103,75 @@ for (const keyOnly of [false,true]) {
     ok("晚到的成功响应不覆盖新列表或按钮提示",await fresh.isVisible() &&
       await pop.getByRole("option").count()===2 && await trigger.textContent()==="✓ 2 个");
   }
+  await p.close();
+}
+
+// ============ [26] 队列错误与断点提示 ============
+console.log("\n[26] 队列错误与断点提示");
+{
+  const p = await browser.newPage({ viewport: { width: 1040, height: 850 } });
+  await p.goto(PAGE_URL, { waitUntil: "load" });
+  await until(() => p.evaluate(() => window.__settingsMock.ready));
+  await p.evaluate(() => { window.__settingsMock.queueStartError = "模拟配置缺失"; });
+  await p.click("#btn-queue-toggle");
+  await until(() => p.locator("#modal-title").textContent().then(t => t === "队列操作失败"));
+  ok("顶部开始失败弹窗显示原因", (await p.locator("#modal-box").textContent()).includes("模拟配置缺失"));
+  await p.locator("#modal-btns button").first().click();
+
+  await p.evaluate(() => {
+    const paused = { id: "checkpoint-test", code: "V123", source_path: "paper.md", kind: "md",
+      status: "等待", stage: "翻译已暂停（已完成 2/3 段）", done: 2, total: 3, failed: 0, checkpoint_uncertain: true };
+    MOCK_TASKS.push(paused, { id: "refs-test", code: "V124", source_path: "paper-with-refs.md", kind: "md",
+      status: "完成", stage: "完成", done: 5, total: 5, failed: 0, refs_kept: 2 },
+      { id: "partial-test", code: "V125", source_path: "partial.md", kind: "md",
+        status: "完成", done: 2, total: 3, failed: 1, checkpoint_uncertain: true },
+      { id: "partial-saved-test", code: "V126", source_path: "partial-saved.md", kind: "md",
+        status: "完成", done: 2, total: 3, failed: 1 });
+    window.__evt["task:update"](paused);
+  });
+  const cardText = await p.locator("#task-checkpoint-test").textContent();
+  ok("断点写入失败时显示需要补翻，不显示已经保存", cardText.includes("可能需要补翻") && !cardText.includes("断点已保存"));
+  const doneText = await p.locator("#task-refs-test").textContent();
+  ok("保留原文的参考文献不计入已翻译段数", doneText.includes("3 段译文") && doneText.includes("参考文献 2 条保留原文"));
+
+  const partialText = await p.locator("#task-partial-test").textContent();
+  ok("部分完成且断点写入失败时不承诺只翻失败段", partialText.includes("部分已翻译段可能需要重新翻译") && !partialText.includes("只重翻失败段"));
+  ok("部分完成且断点正常时提示只翻失败段", (await p.locator("#task-partial-saved-test").textContent()).includes("只重翻失败段"));
+
+  await p.evaluate(() => { window.__settingsMock.queueSaveError = "模拟任务列表写入失败"; });
+  await p.click("#win-close");
+  await until(() => p.locator("#modal-title").textContent().then(t => t === "退出前无法保存任务列表"));
+  ok("任务列表没保存时先提示而不是直接关闭", !(await p.evaluate(() => window.__settingsMock.closed)) && await p.locator("#modal-btns button").count() === 3);
+  await p.locator("#modal-btns button").nth(1).click();
+  ok("留在应用后窗口未关闭", !(await p.evaluate(() => window.__settingsMock.closed)));
+  await p.click("#win-close");
+  await until(() => p.locator("#modal-scrim").isVisible());
+  await p.locator("#modal-btns button").nth(2).click();
+  await until(() => p.evaluate(() => window.__settingsMock.closed));
+  ok("只有明确放弃才允许带着未保存任务退出", await p.evaluate(() => window.__settingsMock.lastQueueDiscard === true));
+  await p.close();
+}
+
+{
+  const p = await browser.newPage({ viewport: { width: 1040, height: 850 } });
+  await p.goto(PAGE_URL, { waitUntil: "load" });
+  await until(() => p.evaluate(() => window.__settingsMock.ready));
+  await p.click('.nav-item[data-view="settings"]');
+  await p.evaluate(() => {
+    window.__settingsMock.failSaves = true;
+    window.__settingsMock.queueSaveError = "模拟任务列表写入失败";
+  });
+  await p.fill("#cfg-llm-model", "DRAFT-AFTER-CANCELLED-QUIT");
+  await p.click("#win-close");
+  await until(() => p.locator("#modal-title").textContent().then(t => t === "退出前保存失败"));
+  await p.getByRole("button", { name: "放弃未保存修改并退出", exact: true }).click();
+  await until(() => p.locator("#modal-title").textContent().then(t => t === "退出前无法保存任务列表"));
+  await p.getByRole("button", { name: "留在应用", exact: true }).click();
+  ok("连续保存失败后取消退出，设置输入仍保留", (await p.inputValue("#cfg-llm-model")) === "DRAFT-AFTER-CANCELLED-QUIT" &&
+    !(await p.evaluate(() => window.__settingsMock.closed)));
+  await p.evaluate(() => { window.__settingsMock.failSaves = false; });
+  await p.evaluate(() => flushSettings(true));
+  ok("取消退出后可保存原草稿，无需重新输入", await p.evaluate(() => MOCK_CFG.llm.model === "DRAFT-AFTER-CANCELLED-QUIT"));
   await p.close();
 }
 
