@@ -1,11 +1,11 @@
 # check.yml — 质量门工作流：任意分支 push / PR / 手动（可选 ref）。永不发布。
-# 四步门禁实现在 .github/actions/gate（与 release.yml 共用，改门禁只改那里）。
+# 四步门禁实现在 .github/actions/gate，发布流程需要补跑时也使用它。
 #
 # ── 触发场景对照 ─────────────────────────────────────────────────────
 #   push 任意分支 / PR / dispatch(可选 ref) → 运行本门禁（同 ref 自动取消旧跑）
-#   push v* tag / dispatch 发布              → 走 release.yml（内含同一门禁）
+#   push v* tag / dispatch 发布              → 优先复用同一主分支提交的通过记录
 # ─────────────────────────────────────────────────────────────────────
-name: check
+name: Check
 
 on:
   push:
@@ -32,5 +32,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
       - uses: ./.github/actions/gate
+      # 发布只认这一步通过的记录；旧工作流按分支名检出，不能证明测过目标提交。
+      - name: Confirm checked commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: |
+          $checked = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $checked -cne $env:GITHUB_SHA) {
+            throw '实际检查的提交与触发检查的提交不一致'
+          }

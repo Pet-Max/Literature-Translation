@@ -1,6 +1,6 @@
-# release.yml — 发布工作流：tag v* 推送 / 手动触发 → 解析版本 → 门禁 → 构建
+# release.yml — 发布工作流：tag v* 推送 / 手动触发 → 解析版本 → 核对门禁 → 构建
 #              → 打包便携版 ∥ 打包安装版（并行、各自计时）→ 发布 Release。
-# 门禁复用 .github/actions/gate（与 check.yml 同一实现）；本工作流永不触发于分支 push。
+# 优先复用同一提交的主分支检查，无可复用记录时补跑；本工作流不在分支 push 时触发。
 #
 # ── 触发场景对照 ─────────────────────────────────────────────────────
 #   push v* tag                   → 解析版本与守卫 → 门禁 → 构建 → 双包并行 → 稳定版发布
@@ -8,7 +8,7 @@
 #   dispatch（channel=prerelease）→ 版本覆盖或自动+1，预发布（版本核对；tag 可代建）
 #   dispatch（publish 不勾）      → 只构建不发布，产物留在 run Artifacts 供人工检查
 # ─────────────────────────────────────────────────────────────────────
-name: release
+name: Release
 
 on:
   push:
@@ -40,7 +40,7 @@ concurrency:
 
 jobs:
   # 解析先于门禁；门禁及构建固定使用解析出的提交。
-  # ── Job 1：质量门禁（复用 composite，与 check.yml 同一实现） ──────────
+  # ── Job 1：质量门禁（复用已通过的检查，或补跑完整门禁） ──────────────
   gate:
     name: 质量门禁
     needs: resolve
@@ -49,10 +49,15 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - name: 复用同一提交的完整检查
+        if: needs.resolve.outputs.reuse_check == 'true'
+        run: Write-Output '主分支已完整检查此提交，本次不重复运行。'
+      - if: needs.resolve.outputs.reuse_check != 'true'
+        uses: actions/checkout@v5
         with:
           ref: ${{ needs.resolve.outputs.checkout_ref }}
-      - uses: ./.github/actions/gate
+      - if: needs.resolve.outputs.reuse_check != 'true'
+        uses: ./.github/actions/gate
 
   # ── Job 2：解析版本号（通道决定守卫与推算；outputs 含 publish 门条件） ──
   resolve:
@@ -61,6 +66,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read # 查询同一提交的 CI 结果，只读
     env:
       GH_TOKEN: ${{ github.token }}
       EVENT: ${{ github.event_name }}
@@ -73,6 +79,7 @@ jobs:
       checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       publish: ${{ steps.resolve.outputs.publish }}
+      reuse_check: ${{ steps.check.outputs.reuse_check }}
     steps:
       # 解析脚本取自触发时的固定提交，目标标签由脚本解析
       - uses: actions/checkout@v5
@@ -83,6 +90,12 @@ jobs:
         shell: bash
         # 逻辑外置：.github/scripts/resolve-version.sh（env 经 job 级注入）
         run: bash .github/scripts/resolve-version.sh
+      - name: 核对主分支检查结果
+        id: check
+        timeout-minutes: 8
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.checkout_ref }}
+        run: python3 .github/scripts/check-release-gate.py
 
   # ── Job 3：构建主程序（只编译一次，staging 供两个打包 job 并行取料） ────
   build:
