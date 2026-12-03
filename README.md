@@ -136,7 +136,7 @@ literature-translation font add|list|use|remove    # 管理自定义字体
 
 ## 友情链接
 
-<p><a href="https://linux.do"><picture><source media="(prefers-color-scheme: dark)" srcset="images/linuxdo-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="images/linuxdo-logo-light.svg"><img alt="LINUX DO" src="images/linuxdo-logo-light.svg" height="28"></picture></a>&nbsp;&nbsp;欢迎佬友交流使用体验、反馈问题</p>
+<p><a href="https://linux.do"><picture><source media="(prefers-color-scheme: dark)" srcset="images/linuxdo-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="images/linuxdo-logo-light.svg"><img alt="LINUX DO" src="images/linuxdo-logo-light.svg" height="40" align="absmiddle"></picture></a>&nbsp;&nbsp;欢迎佬友交流使用体验、反馈问题</p>
 
 ## License
 
