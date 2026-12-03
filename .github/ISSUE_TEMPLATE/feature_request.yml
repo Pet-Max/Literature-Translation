@@ -1,0 +1,13 @@
+name: ✨ 功能建议
+description: 提出新功能或现有功能的改进想法
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 建议内容
+      description: 描述想解决什么问题或使用不便，以及期望做成什么样（可附参考或截图）
+      placeholder: 例如：……
+    validations:
+      required: true

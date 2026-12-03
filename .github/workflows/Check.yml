@@ -1,46 +1,51 @@
-# Check.yml — 质量门工作流：任意分支 push / PR / 手动（可选 ref）。永不发布。
-# 四步门禁实现在 .github/actions/gate，发布流程需要补跑时也使用它。
-#
-# ── 触发场景对照 ─────────────────────────────────────────────────────
-#   push 任意分支 / PR / dispatch(可选 ref) → 运行本门禁（同 ref 自动取消旧跑）
-#   push v* tag / dispatch 发布              → 优先复用同一主分支提交的通过记录
-# ─────────────────────────────────────────────────────────────────────
+# Check.yml — 日常质量检查：push main / PR / 手动触发。永不发布。
 name: Check
 
 on:
   push:
-    branches: ["**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "要检查的分支或标签（留空 = 触发时的 ref）"
-        required: false
-        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true # 同分支并发推送自动取消旧运行
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  Check:
+  check:
     name: Check
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
         with:
-          ref: ${{ inputs.ref || github.sha }}
-      - uses: ./.github/actions/gate
-      # 发布只认这一步通过的记录；旧工作流按分支名检出，不能证明测过目标提交。
-      - name: Confirm checked commit
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+          go-version: "1.26"
+
+      - name: go vet
         shell: pwsh
+        run: go vet ./...
+
+      - name: go test -race (unit + fuzz seeds + pipeline E2E)
+        shell: pwsh
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 -timeout=10m ./...
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: frontend E2E
+        shell: pwsh
+        env:
+          CHROME_PATH: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
         run: |
-          $checked = git rev-parse HEAD
-          if ($LASTEXITCODE -ne 0 -or $checked -cne $env:GITHUB_SHA) {
-            throw '实际检查的提交与触发检查的提交不一致'
-          }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/e2e_frontend.mjs

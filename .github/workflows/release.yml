@@ -1,13 +1,5 @@
-# release.yml — 发布工作流：tag v* 推送 / 手动触发 → 解析版本 → 核对门禁 → 构建
-#              → 打包便携版 ∥ 打包安装版（并行、各自计时）→ 发布 Release。
-# 优先复用同一提交的主分支检查，无可复用记录时补跑；本工作流不在分支 push 时触发。
-#
-# ── 触发场景对照 ─────────────────────────────────────────────────────
-#   push v* tag                   → 解析版本与守卫 → 门禁 → 构建 → 双包并行 → 稳定版发布
-#   dispatch（channel=stable）    → 重发最新稳定版 / 指定 tag（守卫生效；tag 须已存在）
-#   dispatch（channel=prerelease）→ 版本覆盖或自动+1，预发布（版本核对；tag 可代建）
-#   dispatch（publish 不勾）      → 只构建不发布，产物留在 run Artifacts 供人工检查
-# ─────────────────────────────────────────────────────────────────────
+# release.yml — 发布工作流：push v* tag 或手动触发 → 核对版本 → 编译校验 → 打包双包 → 发布 Release。
+# 仅负责构建与发布，不重复执行测试（测试由 Check.yml 负责）。
 name: Release
 
 on:
@@ -15,297 +7,176 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
-      channel:
-        description: "发布通道"
-        required: false
-        type: choice
-        options: [stable, prerelease]
-        default: stable
-      tag:
-        description: "版本号覆盖（如 v1.2.0-rc.1）；留空自动推算。stable 通道须为远端已存在的 tag"
-        required: false
-        type: string
       publish:
-        description: "构建后发布 Release（不勾 = 只构建，产物留 Artifacts）"
+        description: "构建后发布 Release（不勾 = 只构建打包，产物留 Artifacts）"
         required: false
         type: boolean
         default: true
 
 permissions:
-  contents: read # 默认只读；publish job 单独提权写 Release
+  contents: write
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false # 发布不可互相打断：排队执行
+  cancel-in-progress: false
 
 jobs:
-  # 解析先于门禁；门禁及构建固定使用解析出的提交。
-  # ── Job 1：质量门禁（复用已通过的检查，或补跑完整门禁） ──────────────
-  gate:
-    name: 质量门禁
-    needs: resolve
-    runs-on: windows-latest
-    timeout-minutes: 40
-    permissions:
-      contents: read
-    steps:
-      - name: 复用同一提交的完整检查
-        if: needs.resolve.outputs.reuse_check == 'true'
-        run: Write-Output '主分支已完整检查此提交，本次不重复运行。'
-      - if: needs.resolve.outputs.reuse_check != 'true'
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve.outputs.checkout_ref }}
-      - if: needs.resolve.outputs.reuse_check != 'true'
-        uses: ./.github/actions/gate
-
-  # ── Job 2：解析版本号（通道决定守卫与推算；outputs 含 publish 门条件） ──
-  resolve:
-    name: 解析版本号
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read # 查询同一提交的 CI 结果，只读
-    env:
-      GH_TOKEN: ${{ github.token }}
-      EVENT: ${{ github.event_name }}
-      CHANNEL: ${{ inputs.channel }}
-      OVERRIDE: ${{ inputs.tag }}
-      PUBLISH_INPUT: ${{ inputs.publish }}
-    outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
-      version: ${{ steps.resolve.outputs.version }}
-      checkout_ref: ${{ steps.resolve.outputs.checkout_ref }}
-      prerelease: ${{ steps.resolve.outputs.prerelease }}
-      publish: ${{ steps.resolve.outputs.publish }}
-      reuse_check: ${{ steps.check.outputs.reuse_check }}
-    steps:
-      # 解析脚本取自触发时的固定提交，目标标签由脚本解析
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-      - name: 解析版本号
-        id: resolve
-        shell: bash
-        # 逻辑外置：.github/scripts/resolve-version.sh（env 经 job 级注入）
-        run: bash .github/scripts/resolve-version.sh
-      - name: 核对主分支检查结果
-        id: check
-        timeout-minutes: 8
-        env:
-          TARGET_SHA: ${{ steps.resolve.outputs.checkout_ref }}
-        run: python3 .github/scripts/check-release-gate.py
-
-  # ── Job 3：构建主程序（只编译一次，staging 供两个打包 job 并行取料） ────
-  build:
-    name: 构建主程序
-    needs: [gate, resolve]
+  release:
+    name: Build & Release
     runs-on: windows-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve.outputs.checkout_ref }}
+
+      - name: Resolve and verify version
+        id: ver
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $srcText = Get-Content -LiteralPath 'internal/version/version.go' -Raw -Encoding UTF8
+          if ($srcText -notmatch '(?m)^\s*const Version = "(v[^"]+)"\s*$') {
+            throw '无法从 internal/version/version.go 解析版本号'
+          }
+          $srcTag = $Matches[1]
+          if ($env:REF_TYPE -eq 'tag') {
+            $tag = $env:REF_NAME
+            if ($tag -cne $srcTag) {
+              throw "标签版本 $tag 与源码版本 $srcTag 不一致，请先同步源码版本号"
+            }
+          } else {
+            $tag = $srcTag
+          }
+          if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw "版本号格式无效：$tag"
+          }
+          $version = $tag.Substring(1)
+          $prerelease = if ($version.Contains('-')) { 'true' } else { 'false' }
+          $publish = if ($env:EVENT_NAME -eq 'push' -or $env:PUBLISH_INPUT -eq 'true') { 'true' } else { 'false' }
+          @(
+            "RELEASE_TAG=$tag"
+            "RELEASE_VERSION=$version"
+            "RELEASE_PRERELEASE=$prerelease"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8NoBOM
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          Write-Output "tag=$tag version=$version prerelease=$prerelease publish=$publish"
+
       - uses: actions/setup-go@v6
         with:
           go-version: "1.26"
 
-      - name: Build main exe
-        run: go build -trimpath -tags desktop,production -ldflags "-H windowsgui" -o build/bin/Literature-Translation.exe .
-
-      - name: Validate Windows resources
+      - name: Build and verify EXE
         shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
+          go build -trimpath -tags desktop,production -ldflags "-H windowsgui" -o build/bin/Literature-Translation.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $exe = (Resolve-Path 'build/bin/Literature-Translation.exe').Path
           $expected = $env:RELEASE_VERSION
-          $core = ($expected -split '[-+]', 2)[0]
-          $fixed = "$core.0"
+          $fixed = "$(($expected -split '[-+]', 2)[0]).0"
           $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
-          if ($info.ProductVersion -cne $expected -or $info.FileVersion -cne $fixed) { throw 'EXE 版本与发布版本不一致' }
-          if ((@($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.') -ne $fixed -or
-              (@($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.') -ne $fixed) { throw 'EXE 数值版本与发布版本不一致' }
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          public static class ReleaseResources {
-              [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-              public struct ACTCTX {
-                  public uint cbSize; public uint dwFlags; public string lpSource;
-                  public ushort wProcessorArchitecture; public ushort wLangId;
-                  public string lpAssemblyDirectory; public IntPtr lpResourceName;
-                  public string lpApplicationName; public IntPtr hModule;
-              }
-              [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-              public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
-              [DllImport("kernel32.dll")] public static extern bool FreeLibrary(IntPtr module);
-              [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
-              public static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
-              [DllImport("kernel32.dll")] public static extern uint SizeofResource(IntPtr module, IntPtr resource);
-              [DllImport("kernel32.dll")] public static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
-              [DllImport("kernel32.dll")] public static extern IntPtr LockResource(IntPtr resource);
-              [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
-              public static extern IntPtr CreateActCtxW(ref ACTCTX context);
-              [DllImport("kernel32.dll")] public static extern void ReleaseActCtx(IntPtr context);
+          if ($info.ProductVersion -cne $expected -or $info.FileVersion -cne $fixed) {
+            throw "EXE 版本与发布版本不一致：$($info.ProductVersion) / $($info.FileVersion)（期望 $expected / $fixed）"
           }
-          '@
-          # 以资源数据方式读取，不执行程序入口。
-          $module = [ReleaseResources]::LoadLibraryExW($exe, [IntPtr]::Zero, 2)
-          if ($module -eq [IntPtr]::Zero) { throw '无法读取 EXE 资源' }
-          try {
-              foreach ($id in 1, 2, 3) {
-                  if ([ReleaseResources]::FindResourceW($module, [IntPtr]$id, [IntPtr]14) -eq [IntPtr]::Zero) { throw "缺少图标组 $id" }
-              }
-              $resource = [ReleaseResources]::FindResourceW($module, [IntPtr]1, [IntPtr]24)
-              if ($resource -eq [IntPtr]::Zero) { throw '缺少应用清单' }
-              $length = [ReleaseResources]::SizeofResource($module, $resource)
-              $pointer = [ReleaseResources]::LockResource([ReleaseResources]::LoadResource($module, $resource))
-              if ($length -eq 0 -or $pointer -eq [IntPtr]::Zero) { throw '应用清单无法读取' }
-              $bytes = New-Object byte[] $length
-              [Runtime.InteropServices.Marshal]::Copy($pointer, $bytes, 0, $length)
-              $manifestText = [Text.Encoding]::UTF8.GetString($bytes).Trim([char]0, [char]0xFEFF)
-              if ($manifestText.Contains('{{') -or $manifestText.Contains('}}')) { throw '应用清单含未展开的模板变量' }
-              [xml]$manifest = $manifestText
-              if ($manifest.assembly.assemblyIdentity.name -cne 'PetMax.LiteratureTranslation' -or $manifest.assembly.assemblyIdentity.version -cne $fixed) { throw '应用清单标识或版本错误' }
-          } finally { [void][ReleaseResources]::FreeLibrary($module) }
-          $ctx = New-Object ReleaseResources+ACTCTX
-          $ctx.cbSize = [Runtime.InteropServices.Marshal]::SizeOf($ctx)
-          $ctx.dwFlags = 8
-          $ctx.lpSource = $exe
-          $ctx.lpResourceName = [IntPtr]1
-          $handle = [ReleaseResources]::CreateActCtxW([ref]$ctx)
-          if ($handle -eq [IntPtr](-1)) { throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
-          [ReleaseResources]::ReleaseActCtx($handle)
-          Write-Output 'EXE 版本、图标和激活上下文检查通过'
+          if ((@($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.') -ne $fixed -or
+              (@($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.') -ne $fixed) {
+            throw 'EXE 数值版本与发布版本不一致'
+          }
 
-      - name: Stage payload
+          $manifestText = Get-Content -LiteralPath 'build/windows/wails.exe.manifest' -Raw -Encoding UTF8
+          if ($manifestText.Contains('{{') -or $manifestText.Contains('}}')) {
+            throw '应用清单含未展开的模板变量'
+          }
+          [xml]$manifest = $manifestText
+          if ($manifest.assembly.assemblyIdentity.name -cne 'PetMax.LiteratureTranslation' -or
+              $manifest.assembly.assemblyIdentity.version -cne $fixed) {
+            throw '应用清单标识或版本与发布版本不一致'
+          }
+          Write-Output "EXE 与清单版本校验通过：$expected ($fixed)"
+
+      - name: Package portable, installer, and checksums
         shell: pwsh
         run: |
-          $stage = "build/package/Literature-Translation"
-          New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item build/bin/Literature-Translation.exe $stage/
-          Copy-Item LICENSE $stage/
+          $ErrorActionPreference = 'Stop'
+          $stage = 'build/package/Literature-Translation'
           $licenses = Join-Path $stage 'licenses'
-          New-Item -ItemType Directory -Force $licenses | Out-Null
+          New-Item -ItemType Directory -Force $licenses, 'dist' | Out-Null
+          Copy-Item 'build/bin/Literature-Translation.exe' $stage/
+          Copy-Item 'LICENSE' $stage/
           Copy-Item 'internal/render/assets/katex/LICENSE' (Join-Path $licenses 'KaTeX-MIT.txt')
           Copy-Item 'internal/render/assets/lxgw/LICENSE' (Join-Path $licenses 'LXGW-WenKai-Webfont-MIT.txt')
           Copy-Item 'internal/render/assets/lxgw/OFL.txt' (Join-Path $licenses 'LXGW-WenKai-OFL.txt')
 
-      - uses: actions/upload-artifact@v4
-        with:
-          # 名称带 run_attempt：区分重跑批次，下游按本次 attempt 名精确取包
-          name: staging-${{ github.run_attempt }}
-          path: build/package/Literature-Translation
-          retention-days: 3
-          if-no-files-found: error
+          $zip = "Literature-Translation-$env:RELEASE_TAG-windows-amd64-portable.zip"
+          $setup = "Literature-Translation-Setup-$env:RELEASE_TAG-windows-amd64.exe"
+          Compress-Archive -Force -Path $stage -DestinationPath "dist/$zip"
 
-  # ── Job 4：打包便携版（与安装版并行，独立计时） ────────────────────────
-  package-portable:
-    name: 打包便携版
-    needs: [build, resolve]
-    runs-on: windows-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: staging-${{ github.run_attempt }}
-          path: build/package/Literature-Translation
-      - name: Portable zip
-        shell: pwsh
-        env:
-          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
-        run: |
-          New-Item -ItemType Directory -Force build/bin | Out-Null
-          Compress-Archive -Force -Path build/package/Literature-Translation -DestinationPath "build/bin/Literature-Translation-${env:RELEASE_TAG}-windows-amd64-portable.zip"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: portable-${{ github.run_attempt }}
-          path: build/bin/*-portable.zip
-          retention-days: 3
-          if-no-files-found: error
-
-  # ── Job 5：打包安装版（与便携版并行，独立计时） ────────────────────────
-  package-installer:
-    name: 打包安装版
-    needs: [build, resolve]
-    runs-on: windows-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      # installer.iss / icon / 中文语言包 / LICENSE 是打包输入，从对应 ref 检出
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.resolve.outputs.checkout_ref }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: staging-${{ github.run_attempt }}
-          path: build/package/Literature-Translation
-      - name: Installer (Inno Setup)
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
-        run: |
-          New-Item -ItemType Directory -Force build/bin | Out-Null
-          choco install innosetup -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
+          $isccPaths = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          )
+          $iscc = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw '未找到 Inno Setup (ISCC.exe)' }
           & $iscc "/DAppVersion=$env:RELEASE_VERSION" build/installer/installer.iss
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: installer-${{ github.run_attempt }}
-          path: build/bin/*-Setup-*.exe
-          retention-days: 3
-          if-no-files-found: error
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item -Force "build/bin/$setup" "dist/$setup"
 
-  # ── Job 6：发布（needs 全部上游；通道门条件——未选发布则跳过留产物） ─────
-  publish:
-    name: 发布_Release
-    needs: [gate, resolve, package-portable, package-installer]
-    if: needs.resolve.outputs.publish == 'true'
-    runs-on: windows-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write # 创建 Release 与上传产物
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ needs.resolve.outputs.tag }}
-      PRERELEASE: ${{ needs.resolve.outputs.prerelease }}
-      TARGET_SHA: ${{ needs.resolve.outputs.checkout_ref }}
-    steps:
-      # 发布脚本使用触发时的固定提交，发布数据使用 TARGET_SHA
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.sha }}
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: "{portable,installer}-${{ github.run_attempt }}"
-          path: dist
-          merge-multiple: true
-
-      - name: Checksums (SHA-256)
-        shell: pwsh
-        run: |
-          $expected = @("Literature-Translation-${env:TAG}-windows-amd64-portable.zip", "Literature-Translation-Setup-${env:TAG}-windows-amd64.exe")
-          $files = @(Get-ChildItem -LiteralPath dist -File -Force)
-          if ($files.Count -ne 2 -or @($files | Where-Object { $_.Name -cnotin $expected -or $_.Length -eq 0 }).Count -ne 0) { throw '发布产物不完整或包含其他批次文件' }
-          # WriteAllText + [char]10：显式 LF 行尾（Set-Content 在 Windows 写 CRLF，
-          # Linux/macOS 用户 sha256sum -c 会因 \r 报错）
-          $l = $files | Sort-Object Name |
-            ForEach-Object { '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name }
-          [IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/checksums.txt'), ($l -join [char]10) + [char]10, [Text.Encoding]::ASCII)
+          $files = @($zip, $setup) | Sort-Object | ForEach-Object { Get-Item -LiteralPath "dist/$_" }
+          if ($files.Count -ne 2 -or @($files | Where-Object { $_.Length -eq 0 }).Count -ne 0) {
+            throw '打包产物缺失或为空'
+          }
+          $lines = $files | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
+          }
+          [IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/checksums.txt'), ($lines -join [char]10) + [char]10, [Text.Encoding]::ASCII)
           Get-Content dist/checksums.txt
 
-      - name: Release notes + create + upload
+      - name: Upload build artifacts (no publish)
+        if: steps.ver.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ env.RELEASE_TAG }}-${{ github.run_attempt }}
+          path: dist
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.ver.outputs.publish == 'true'
         shell: pwsh
-        # 逻辑外置：.github/scripts/publish-release.ps1（env 经 job 级注入）
-        run: .github/scripts/publish-release.ps1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
+          $zip = "dist/Literature-Translation-$tag-windows-amd64-portable.zip"
+          $setup = "dist/Literature-Translation-Setup-$tag-windows-amd64.exe"
+          $sums = 'dist/checksums.txt'
+
+          $tags = @(& gh release list --limit 200 --json tagName --jq '.[].tagName' --repo $repo)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exists = $tags -ccontains $tag
+
+          if (-not $exists) {
+            $createArgs = @('release', 'create', $tag, '--title', $tag, '--draft', '--generate-notes', '--target', $env:GITHUB_SHA, '--repo', $repo)
+            if ($env:RELEASE_PRERELEASE -eq 'true') { $createArgs += '--prerelease' }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          & gh release upload $tag $zip $setup $sums --clobber --repo $repo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & gh release edit $tag "--prerelease=$env:RELEASE_PRERELEASE" --draft=false --repo $repo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

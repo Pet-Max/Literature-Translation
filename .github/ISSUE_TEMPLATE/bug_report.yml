@@ -1,0 +1,38 @@
+name: 🐛 Bug 反馈
+description: 报告安装、解析、翻译、排版或界面问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前建议先看一眼 [常见问题](https://github.com/Pet-Max/Literature-Translation#常见问题) 并搜索是否已有相同 Issue。
+
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本
+      description: 侧栏左下角显示的版本号（如与系统版本相关可一并注明）
+      placeholder: 例如 v1.4.6
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤
+      description: 说明做了什么操作、实际出现了什么现象，涉及界面或排版问题请直接粘贴截图
+      placeholder: |
+        1. 进行了什么操作（如拖入某 PDF 点击开始翻译）
+        2. 出现了什么异常 / 报错
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志内容（选填）
+      description: 可在软件「日志」视图中复制相关报错行
+      render: shell
+    validations:
+      required: false

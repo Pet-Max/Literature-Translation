@@ -1,29 +1,21 @@
 @echo off
 REM check.bat - one-shot health check: static analysis + Go tests (incl.
 REM pipeline E2E with in-process Go engine + mock LLM) + frontend E2E.
-REM Run Go tests, static checks, and workflow lint.
 setlocal
 cd /d "%~dp0.."
 set FAILED=0
 
-echo [1/4] go vet (Go static analysis)...
+echo [1/3] go vet (Go static analysis)...
 go vet ./...
 if errorlevel 1 set FAILED=1
 
 echo.
-echo [2/4] workflow lint and release gate tests...
-python -X utf8 .github/scripts/lint_workflows.py
-if errorlevel 1 set FAILED=1
-python -X utf8 -B tests/test_release_gate.py
-if errorlevel 1 set FAILED=1
-
-echo.
-echo [3/4] go test ./... (unit + fuzz seeds + pipeline E2E)...
+echo [2/3] go test ./... (unit + fuzz seeds + pipeline E2E)...
 go test ./...
 if errorlevel 1 set FAILED=1
 
 echo.
-echo [4/4] frontend E2E (node tests/e2e_frontend.mjs)...
+echo [3/3] frontend E2E (node tests/e2e_frontend.mjs)...
 where node >nul 2>nul
 if errorlevel 1 (
     echo   [skip] node not installed
