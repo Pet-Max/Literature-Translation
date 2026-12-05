@@ -133,6 +133,33 @@ try {
         return $Value.ToLowerInvariant()
     }
 
+    # Normalize CRLF -> LF only when explicitly configured ("eol": "lf") on text guard_files
+    # so SHA-256 checks stay invariant under Git core.autocrlf=true checkouts.
+    function Get-GuardFileSha256([string]$Path, [string]$EolMode) {
+        if ([string]::IsNullOrEmpty($EolMode)) {
+            return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        if ($EolMode -cne 'lf') {
+            throw "Unsupported guard_files eol mode '$EolMode' for '$Path'."
+        }
+        $rawBytes = [IO.File]::ReadAllBytes($Path)
+        $ms = [IO.MemoryStream]::new($rawBytes.Length)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try {
+            for ($i = 0; $i -lt $rawBytes.Length; $i++) {
+                if ($rawBytes[$i] -eq 13 -and ($i + 1) -lt $rawBytes.Length -and $rawBytes[$i + 1] -eq 10) {
+                    continue
+                }
+                $ms.WriteByte($rawBytes[$i])
+            }
+            $hashBytes = $sha.ComputeHash($ms.ToArray())
+            return ([BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $sha.Dispose()
+            $ms.Dispose()
+        }
+    }
+
     function Copy-AuditFile([string]$SourcePath, [string]$AuditSubPath) {
         if ([string]::IsNullOrWhiteSpace($AuditDirectory)) { return }
         $dest = Join-Path $AuditDirectory $AuditSubPath
@@ -249,11 +276,12 @@ try {
                     throw "guard_files entry for '$($b.id)' has an empty 'path'."
                 }
                 $gfSha = Assert-Sha256Hex ([string]$gf.sha256) "guard_files '$($b.id)' ($gfPath)"
+                $gfEol = if ($null -ne $gf.PSObject.Properties['eol']) { [string]$gf.eol } else { '' }
                 $fullGf = Join-Path $repoRoot ($gfPath.Replace('/', '\'))
                 if (!(Test-Path -LiteralPath $fullGf -PathType Leaf)) {
                     throw "Bundled notice guard file missing for '$($b.id)': $gfPath"
                 }
-                $actualFileSha = (Get-FileHash -LiteralPath $fullGf -Algorithm SHA256).Hash.ToLowerInvariant()
+                $actualFileSha = Get-GuardFileSha256 -Path $fullGf -EolMode $gfEol
                 if ($actualFileSha -cne $gfSha) {
                     throw "Bundled notice guard file SHA-256 drift for '$($b.id)' ($gfPath): expected $gfSha, got $actualFileSha. Re-audit third_party/notices/manifest.json."
                 }

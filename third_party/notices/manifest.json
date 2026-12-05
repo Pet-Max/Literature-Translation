@@ -13,9 +13,9 @@
       "source_file": "internal/render/assets/katex/LICENSE",
       "guard_files": [
         { "path": "internal/render/assets/katex/katex.min.js", "sha256": "e8d885505949f3a5f4abdd5dd0d53696bd1371ad26ffbf4f310dcd77c8cdae89" },
-        { "path": "internal/render/assets/katex/katex.min.css", "sha256": "19095127357ed6d29fe0a63a6b000c913a89f7f1963b765dd3715e97c9852e75" },
-        { "path": "internal/render/assets/katex/render.js", "sha256": "22020e81aeab1eef87beb2212562f324260b5d8f846f80cc438b22d7121a7119" },
-        { "path": "internal/render/assets/katex/LICENSE", "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3" }
+        { "path": "internal/render/assets/katex/katex.min.css", "eol": "lf", "sha256": "19095127357ed6d29fe0a63a6b000c913a89f7f1963b765dd3715e97c9852e75" },
+        { "path": "internal/render/assets/katex/render.js", "eol": "lf", "sha256": "c52e61fde56dde7b270a4e055d7c0168b027794397aa129dc842192ef7bc5cc3" },
+        { "path": "internal/render/assets/katex/LICENSE", "eol": "lf", "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3" }
       ]
     },
     {
@@ -66,9 +66,9 @@
       "copyright": "Copyright 2021-2023 LXGW; Copyright 2020 The Klee Project Authors",
       "source_file": "internal/render/assets/lxgw/OFL.txt",
       "guard_files": [
-        { "path": "internal/render/assets/lxgw/OFL.txt", "sha256": "932999b6451e2c5b61f93c9d9a34d22742f81e41a192d2ad65acc300ba942298" },
-        { "path": "internal/render/assets/lxgw/lxgwwenkai-regular.css", "sha256": "05878e854d5bfee18bc92ff6c5b85b3fd8ea10e3960a839423ff905d7df2b56f" },
-        { "path": "internal/render/assets/lxgw/lxgwwenkai-bold.css", "sha256": "c106df711132207863f25e23e9732316f2807b0501c58786ea99a4ea072de8fd" }
+        { "path": "internal/render/assets/lxgw/OFL.txt", "eol": "lf", "sha256": "932999b6451e2c5b61f93c9d9a34d22742f81e41a192d2ad65acc300ba942298" },
+        { "path": "internal/render/assets/lxgw/lxgwwenkai-regular.css", "eol": "lf", "sha256": "05878e854d5bfee18bc92ff6c5b85b3fd8ea10e3960a839423ff905d7df2b56f" },
+        { "path": "internal/render/assets/lxgw/lxgwwenkai-bold.css", "eol": "lf", "sha256": "c106df711132207863f25e23e9732316f2807b0501c58786ea99a4ea072de8fd" }
       ],
       "guard_dir": {
         "path": "internal/render/assets/lxgw/files",
@@ -87,7 +87,7 @@
       "copyright": "Copyright (c) 2021 Chawye Hsu",
       "source_file": "internal/render/assets/lxgw/LICENSE",
       "guard_files": [
-        { "path": "internal/render/assets/lxgw/LICENSE", "sha256": "93f6a553f49fa44ce45308a386c320a665b36ca10b4e96ae5f110827d9c2dd3c" }
+        { "path": "internal/render/assets/lxgw/LICENSE", "eol": "lf", "sha256": "93f6a553f49fa44ce45308a386c320a665b36ca10b4e96ae5f110827d9c2dd3c" }
       ]
     },
     {
@@ -353,7 +353,7 @@
       "maintainer": "Zhenghan Yang (Kira)",
       "source_file": "third_party/notices/inno-chinese-simplified-mit.txt",
       "guard_files": [
-        { "path": "build/installer/ChineseSimplified.isl", "sha256": "e0b0b350e2245f3c5e65586dfe43d574f6e7f06f2261149aba284954b3fc9a8d" }
+        { "path": "build/installer/ChineseSimplified.isl", "eol": "lf", "sha256": "bf0751fa176569c6faa2f6e17ed2734617bef325d5cc06eae030fdd0258ee778" }
       ]
     }
   ],
