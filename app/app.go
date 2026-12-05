@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -22,6 +21,7 @@ import (
 	"unicode"
 
 	"literature-translation/internal/config"
+	"literature-translation/internal/export"
 	"literature-translation/internal/fonts"
 	"literature-translation/internal/pdftext"
 	"literature-translation/internal/pipeline"
@@ -52,6 +52,9 @@ type App struct {
 	pdfInspectMu sync.Mutex // 串行化入队 PDF 预检，避免多文件并行触发冷启动 WASM 编译
 	// 测试可在启动预检前注入；nil 时使用真实 PDFium 检查，运行中不修改。
 	pdfInspector func(string) (int, string, error)
+	// 测试可注入自定义路径定位/打开钩子；nil 时使用 Windows 原生 Shell 实现。
+	openOps      *openTargetOps
+	openInFlight atomic.Bool // 限制同时仅一个路径定位/打开操作在途，防止超时后堆积后台 Shell 调用
 }
 
 // LogLine 日志页的一条记录。
@@ -76,6 +79,7 @@ func (a *App) Startup(ctx context.Context) {
 	a.cfg.Store(loaded)
 	a.logBuffer = []LogLine{}
 	a.cleanupLegacyWebviewData()
+	export.CleanupStaleJobs(func(s string) { a.pushLog("warn", s) })
 	a.queue = NewTaskQueue(a.runTaskSafe)
 	a.queue.onIdle = a.afterQueueChange
 	a.queue.onPersist = a.persistQueueAsync
@@ -425,13 +429,12 @@ func (a *App) runTask(t *Task) error {
 	// 归档方案：每篇文献在归档根下建独立档案夹（四类产物 + _process）
 	plan, err := pipeline.NewArchivePlan(taskCfg.Export.OutputDir, t.SourcePath)
 	if err != nil {
-		a.setTask(func(x *Task) {
-			x.Status = StatusFailed
-			x.Err = "建立归档失败: " + err.Error()
-		})
-		a.logEmit("error", t.Code+" 失败: 建立归档失败: "+err.Error())
-		return err
+		return a.finishTaskError(t.Code, fmt.Errorf("建立归档失败: %w", err))
 	}
+	// 建档成功即记录归档目录，避免后续步骤失败时卡片误退回源文件目录。
+	a.setTask(func(x *Task) {
+		x.WorkDir = plan.Dir
+	})
 
 	var res *pipeline.Result
 	attemptedExport := false
@@ -1220,25 +1223,3 @@ func (a *App) FontRemove(internalName string) (*config.Config, error) {
 }
 
 // ---------------------------------------------------------------- 其他
-
-// OpenPath 在资源管理器中打开文件所在位置（或直接打开文件夹）。
-func (a *App) OpenPath(path string) error {
-	args, err := openPathArgs(path)
-	if err != nil {
-		return err
-	}
-	return exec.Command("explorer", args...).Start()
-}
-
-// openPathArgs 依据目标路径为目录或文件决定 Explorer 调用参数：
-// 目录直接传入路径，文件则传入 "/select," 高亮定位。
-func openPathArgs(path string) ([]string, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.IsDir() {
-		return []string{"/select,", path}, nil
-	}
-	return []string{path}, nil
-}

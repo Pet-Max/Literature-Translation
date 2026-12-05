@@ -13,13 +13,27 @@ import (
 )
 
 func TestPrintUsesOneAdaptedPage(t *testing.T) {
+	if _, err := WebView2Version(); err != nil {
+		t.Skip(err)
+	}
 	d := t.TempDir()
+	// 外链脚本遵守生产CSP；最终PDF中的标记同时证明脚本执行且适配DOM未被重载。
+	probe := `window.name=String(Number(window.name||0)+1);
+const originalFit=fitPrintFormulas;
+fitPrintFormulas=function(){originalFit();if(!document.getElementById('adapted-probe')){
+const p=document.createElement('p');p.id='adapted-probe';p.textContent='ADAPTED_PAGE_'+window.name;document.querySelector('.content').appendChild(p);}};`
+	if err := os.WriteFile(filepath.Join(d, "probe.js"), []byte(probe), 0600); err != nil {
+		t.Fatal(err)
+	}
 	html := render.Build(`A valid equation $E=mc^2$.`, render.Options{Title: "single page"})
-	// window.name 在页面跳转间保留；若发生二次加载，会丢弃已适配的 DOM。
-	html = strings.Replace(html, "<head>", `<head><script>window.name=String(Number(window.name||0)+1);</script>`, 1)
-	html = strings.Replace(html, "</body>", `<script>const originalFit=fitWideFormulas;fitWideFormulas=function(){originalFit();if(Number(window.name)>1){window.__renderStats={errors:['page reloaded']};}};</script></body>`, 1)
-	if _, e := PrintPDF(context.Background(), d, html, filepath.Join(d, "single.pdf"), "", nil); e != nil {
-		t.Fatal(e)
+	html = strings.Replace(html, "</body>", `<script src="./probe.js"></script></body>`, 1)
+	out := filepath.Join(d, "single.pdf")
+	if _, err := PrintPDF(context.Background(), d, html, out, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	text, err := pdftext.ExtractText(out)
+	if err != nil || !strings.Contains(text, "ADAPTED_PAGE_1") || strings.Contains(text, "ADAPTED_PAGE_2") {
+		t.Fatalf("adapted DOM not retained: %q %v", text, err)
 	}
 }
 
@@ -28,14 +42,17 @@ func TestPrintUsesOneAdaptedPage(t *testing.T) {
 // 降级报告经 logf 送日志。
 func TestInvalidTeXDegradesButExports(t *testing.T) {
 	if _, e := FindBrowser(); e != nil {
-		t.Skip("本机无 Edge，无法执行打印验证")
+		t.Skip("本机未检测到 Edge 或 Chrome，跳过兼容导出验证")
 	}
 	d := t.TempDir()
 	out := filepath.Join(d, "invalid.pdf")
 	// \notARealCommand 既不在清洗字典也不存在对应物，必然走降级路径
 	html := render.Build(`Invalid $\notARealCommand{x}$ formula.`, render.Options{Title: "invalid"})
 	var logs []string
-	_, e := PrintPDF(context.Background(), d, html, out, "", func(msg string) { logs = append(logs, msg) })
+	report, e := PrintHTML(context.Background(), d, html, out, "", EngineLegacy, true, func(msg string) { logs = append(logs, msg) })
+	if e == nil && (!report.FormulaErrorsKnown || report.FormulaErrors != 1) {
+		t.Fatal("legacy formula count missing", report)
+	}
 	if e != nil {
 		t.Fatal("降级放行后不应失败:", e)
 	}
@@ -54,8 +71,8 @@ func TestInvalidTeXDegradesButExports(t *testing.T) {
 // 即收敛；层2（fixed 定宽保底）路径由真机验收目检覆盖（如 19 列周期表
 // 的英文原表）。
 func TestWideTableAndCodeNotClipped(t *testing.T) {
-	if _, e := FindBrowser(); e != nil {
-		t.Skip("本机无 Edge，无法执行打印验证")
+	if _, e := WebView2Version(); e != nil {
+		t.Skip(e)
 	}
 	d := t.TempDir()
 	out := filepath.Join(d, "wide.pdf")

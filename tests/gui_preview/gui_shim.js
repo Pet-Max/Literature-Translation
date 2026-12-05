@@ -76,7 +76,7 @@ const MOCK_CFG = {
   glossary: [
     { en: "Schrödinger equation", zh: "薛定谔方程" },
   ],
-  export: { bilingual: false, toc: false, two_column: false, user_font: "", output_dir: "" },
+  export: { engine: "webview2", bilingual: false, toc: false, two_column: false, user_font: "", output_dir: "" },
   translate: { skip_references: true },
   repair: { spelling: true },
   user_fonts: [],
@@ -94,7 +94,12 @@ const mergeMock = (a,b) => { const out = {...a}; for (const [k,v] of Object.entr
 const waitMock = () => new Promise(r => setTimeout(r,mockState.delay));
 const cleanMock = s => String(s || "").trim().replace(/^"|"$/g, "").replace(/^bearer\s+/i, "").trim();
 const mockApp = {
-  QueueList: async () => TASKS,
+  QueueList: async () => {
+    if (typeof mockState.queueList === "function") {
+      return cloneMock(await mockState.queueList());
+    }
+    return TASKS;
+  },
   QueueAddPDF: async (paths, mode) => {
     if (mode === "export") throw new Error("导出模式仅支持 MD 文件");
     if (mode === "translate") throw new Error("翻译模式跳过解析，仅收 MD；PDF 请用自动档");
@@ -117,12 +122,35 @@ const mockApp = {
     }
     return [];
   },
-  QueueRetry: async () => null,
+  QueueRetry: async (id) => {
+    mockState.calls.push({method:"retry",id});
+    const t = TASKS.find((x) => x.id === id);
+    if (!t) return null;
+    t.status = "等待";
+    t.stage = "重新排队";
+    t.err = "";
+    t.done = 0;
+    t.total = 0;
+    t.failed = 0;
+    t.out_pdf = "";
+    t.zh_md = "";
+    t.work_dir = "";
+    t.attempt = (t.attempt || 0) + 1;
+    return cloneMock(t);
+  },
   QueueRemove: async (id) => {
     const idx = TASKS.findIndex((t) => t.id === id);
     if (idx >= 0) TASKS.splice(idx, 1);
   },
-  QueueClearFinished: async () => [],
+  QueueClearFinished: async () => {
+    mockState.calls.push({method:"clear-finished"});
+    if (typeof mockState.clearFinished === "function") {
+      return cloneMock(await mockState.clearFinished());
+    }
+    const kept = TASKS.filter((t) => t.status !== "完成" && t.status !== "失败");
+    TASKS.splice(0, TASKS.length, ...kept);
+    return cloneMock(TASKS);
+  },
   GetConfig: async () => cloneMock(MOCK_CFG),
   GetConfigLoadState: async () => ({ready:!mockState.corrupt,message:mockState.corrupt ? "配置读取失败，原文件已保留" : "",has_backup:!!mockState.hasBackup}),
   RecoverConfig: async action => {
@@ -231,7 +259,27 @@ const mockApp = {
   },
   GetLogTail: async () => MOCK_LOGS,
   ClearLog: async () => {MOCK_LOGS.splice(0);},
-  OpenPath: async () => true,
+  OpenPath: async (target) => { mockState.calls.push({method:"open-path",target}); return true; },
+  LocatePath: async (target, kind, fallbackDir) => {
+    mockState.calls.push({method:"locate-path",target,kind,fallbackDir});
+    if (mockState.locateResult) {
+      const next = typeof mockState.locateResult === "function"
+        ? await mockState.locateResult(target, kind, fallbackDir)
+        : mockState.locateResult;
+      if (next) return cloneMock(next);
+    }
+    return {status:"ok",kind:kind || "file",path:target};
+  },
+  OpenFallbackDir: async (dirPath, targetFile) => {
+    mockState.calls.push({method:"open-fallback-dir",dirPath,targetFile});
+    if (mockState.fallbackDirResult) {
+      const next = typeof mockState.fallbackDirResult === "function"
+        ? await mockState.fallbackDirResult(dirPath, targetFile)
+        : mockState.fallbackDirResult;
+      if (next) return cloneMock(next);
+    }
+    return {status:"opened_folder_only",kind:"dir",path:dirPath,message:"已打开所在文件夹，但未能选中目标文件"};
+  },
 };
 window.go = {app:{App:mockApp}};
 const rtState={maximised:false};

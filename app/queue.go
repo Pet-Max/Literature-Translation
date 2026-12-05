@@ -56,6 +56,7 @@ type Task struct {
 	ZHMD       string     `json:"zh_md"`
 	WorkDir    string     `json:"work_dir"`
 	Err        string     `json:"err"`
+	Attempt    int        `json:"attempt,omitempty"` // 重试轮次（每次重新排队递增），供前端区分同卡片新旧操作提示
 	AddedAt    time.Time  `json:"added_at"`
 }
 
@@ -396,6 +397,7 @@ func (q *TaskQueue) Retry(id string) (Task, error) {
 	// 上次产物一并清空：重排队的卡片不该显示旧成品路径
 	t.OutPDF, t.ZHMD, t.WorkDir = "", "", ""
 	t.DoneIdx, t.FailedIdx, t.Sweeping = nil, nil, false
+	t.Attempt++
 	snapshot := *t
 	q.mu.Unlock()
 	q.persist()

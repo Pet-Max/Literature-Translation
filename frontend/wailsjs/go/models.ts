@@ -32,6 +32,26 @@ export namespace app {
 	        this.msg = source["msg"];
 	    }
 	}
+	export class OpenPathResult {
+	    status: string;
+	    kind?: string;
+	    path?: string;
+	    fallback_dir?: string;
+	    message?: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new OpenPathResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.status = source["status"];
+	        this.kind = source["kind"];
+	        this.path = source["path"];
+	        this.fallback_dir = source["fallback_dir"];
+	        this.message = source["message"];
+	    }
+	}
 	export class RulePresetEdit {
 	    before?: config.RulePreset;
 	    after?: config.RulePreset;
@@ -87,7 +107,7 @@ export namespace app {
 	    mineru?: any;
 	    // Go type: struct { BaseURL *string "json:\"base_url\""; APIKey *string "json:\"api_key\""; Model *string "json:\"model\""; Concurrency *int "json:\"concurrency\"" }
 	    llm?: any;
-	    // Go type: struct { Bilingual *bool "json:\"bilingual\""; TOC *bool "json:\"toc\""; TwoColumn *bool "json:\"two_column\""; OutputDir *string "json:\"output_dir\"" }
+	    // Go type: struct { Engine *string "json:\"engine\""; Bilingual *bool "json:\"bilingual\""; EnBg *string "json:\"enbg\""; ZhBg *string "json:\"zhbg\""; TOC *bool "json:\"toc\""; TwoColumn *bool "json:\"two_column\""; OutputDir *string "json:\"output_dir\"" }
 	    export?: any;
 	    // Go type: struct { SkipReferences *bool "json:\"skip_references\"" }
 	    translate?: any;
@@ -136,7 +156,9 @@ export namespace app {
 	    mode: string;
 	    source_lang?: string;
 	    resume_export?: boolean;
+	    resume_note?: string;
 	    checkpoint_uncertain?: boolean;
+	    pause_stage?: string;
 	    source_path: string;
 	    status: string;
 	    stage: string;
@@ -146,11 +168,14 @@ export namespace app {
 	    done_idx: number[];
 	    failed_idx: number[];
 	    sweeping: boolean;
+	    pages?: number;
+	    parts?: number;
 	    refs_kept: number;
 	    out_pdf: string;
 	    zh_md: string;
 	    work_dir: string;
 	    err: string;
+	    attempt?: number;
 	    // Go type: time
 	    added_at: any;
 	
@@ -166,7 +191,9 @@ export namespace app {
 	        this.mode = source["mode"];
 	        this.source_lang = source["source_lang"];
 	        this.resume_export = source["resume_export"];
+	        this.resume_note = source["resume_note"];
 	        this.checkpoint_uncertain = source["checkpoint_uncertain"];
+	        this.pause_stage = source["pause_stage"];
 	        this.source_path = source["source_path"];
 	        this.status = source["status"];
 	        this.stage = source["stage"];
@@ -176,11 +203,14 @@ export namespace app {
 	        this.done_idx = source["done_idx"];
 	        this.failed_idx = source["failed_idx"];
 	        this.sweeping = source["sweeping"];
+	        this.pages = source["pages"];
+	        this.parts = source["parts"];
 	        this.refs_kept = source["refs_kept"];
 	        this.out_pdf = source["out_pdf"];
 	        this.zh_md = source["zh_md"];
 	        this.work_dir = source["work_dir"];
 	        this.err = source["err"];
+	        this.attempt = source["attempt"];
 	        this.added_at = this.convertValues(source["added_at"], null);
 	    }
 	
@@ -286,7 +316,10 @@ export namespace config {
 	    }
 	}
 	export class Export {
+	    engine?: string;
 	    bilingual: boolean;
+	    enbg: string;
+	    zhbg: string;
 	    toc: boolean;
 	    two_column: boolean;
 	    font_preset: string;
@@ -300,7 +333,10 @@ export namespace config {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.engine = source["engine"];
 	        this.bilingual = source["bilingual"];
+	        this.enbg = source["enbg"];
+	        this.zhbg = source["zhbg"];
 	        this.toc = source["toc"];
 	        this.two_column = source["two_column"];
 	        this.font_preset = source["font_preset"];

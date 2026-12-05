@@ -6,12 +6,31 @@
 // （auto-render 的整文档遍历存在静默部分失败的问题）。
 // 字体先预加载再渲染，消除"先渲染后测量"的宽度竞态。
 window.__renderStats = { rendered: 0, errors: [] };
+// KaTeX tags are absolutely positioned: a formula can collide with its number
+// without increasing scrollWidth. Only visible HTML nodes participate; never
+// measure the hidden MathML accessibility copy.
+function formulaOverflowPx(el) {
+  var over = Math.max(0, el.scrollWidth - el.clientWidth);
+  var visual = el.querySelector(".katex-html");
+  if (!visual) { return over; }
+  var tag = null, bodyRight = -Infinity, bodyLeft = Infinity;
+  Array.from(visual.children).forEach(function (node) {
+    if (node.classList.contains("tag")) { tag = node; return; }
+    if (!node.classList.contains("base")) { return; }
+    var r = node.getBoundingClientRect();
+    bodyRight = Math.max(bodyRight, r.right);
+    bodyLeft = Math.min(bodyLeft, r.left);
+  });
+  var box = el.getBoundingClientRect();
+  if (Number.isFinite(bodyRight)) {
+    over = Math.max(over, 2 * (bodyRight - box.right), 2 * (box.left - bodyLeft));
+    if (tag) { over = Math.max(over, 2 * (bodyRight + 8 - tag.getBoundingClientRect().left)); }
+  }
+  return Math.max(0, over);
+}
 // fitWideFormulas — 行间公式宽度自适应：超宽者缩字号，其余不动。
-// 溢出只看 el.scrollWidth − clientWidth：KaTeX 的隐藏 MathML 副本
-// （.katex-mathml）自身 1px 且 overflow:hidden，其溢出不进入滚动区域，
-// 天然不参与测量。旧版逐节点量 getBoundingClientRect 会把这份隐形副本
-// 一起量进去，而 Chrome 对矩阵/数组的 MathML 排版明显偏宽，导致肉眼
-// 很短的公式也被误判超宽而缩小。
+// 同时检查滚动宽度、可见公式的边界和编号碰撞；不测量隐藏的 MathML
+// 副本，避免把辅助内容的尺寸误认为可见公式溢出。
 // 每轮先把字号复位到自然值再测：任何一轮的误判（字体晚到、窗口瞬时
 // 宽度、滚动条出现）都会在下一轮复原，缩小不再"粘住"，多次调用不累积。
 function fitWideFormulas() {
@@ -27,7 +46,7 @@ function fitWideFormulas() {
   list.forEach(function (el) {
     var base = parseFloat(el.dataset.baseFs);
     for (var i = 0; i < 8; i++) {
-      var over = el.scrollWidth - el.clientWidth;
+      var over = formulaOverflowPx(el);
       if (over <= 2) { return; }
       var cur = parseFloat(el.style.fontSize) || base;
       var fs = cur * el.clientWidth / (el.clientWidth + 2 * over);
@@ -75,21 +94,21 @@ function fitWideOverflow() {
 // fitPrintFormulas — 打印期第二阶段公式适配（只在导出打印通道调用，
 // 屏幕预览不调用、行为不变）：fitWideFormulas 有 0.55× 可读性下限，
 // 极宽行间公式在下限处仍会横向溢出，屏幕滚动无妨、打印即裁。对仍
-// 越界者继续缩放（无下限，硬底 6px）；行内 nowrap 公式越界者单条缩放。
+// 越界者继续缩放（最小 6px）；行内 nowrap 公式越界者单条缩放。
 // 已知边界：表格单元格内溢出单元格但未越打印盒的公式不处理；缩至
-// 6px 硬底仍溢出者仍会被页边裁切。
+// 缩至6px仍越界时，WebView2会拒绝行间公式溢出的成品；legacy需检查成品。
 function fitPrintFormulas() {
   var clip = document.querySelector(".content").getBoundingClientRect();
   if (!clip.width) { return; }
   var disps = [];
   document.querySelectorAll(".ktx-disp").forEach(function (el) {
-    if (el.scrollWidth > el.clientWidth + 2) {
+    if (formulaOverflowPx(el) > 2) {
       disps.push({ el: el, fs: parseFloat(getComputedStyle(el).fontSize) || 15 });
     }
   });
   disps.forEach(function (item) {
     var cur = item.fs;
-    for (var i = 0; i < 8 && item.el.scrollWidth > item.el.clientWidth + 2; i++) {
+    for (var i = 0; i < 8 && formulaOverflowPx(item.el) > 2; i++) {
       cur = Math.max(6, cur * 0.85);
       item.el.style.fontSize = cur + "px";
     }

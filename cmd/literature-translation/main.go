@@ -19,12 +19,16 @@ import (
 	"strings"
 
 	"literature-translation/internal/config"
+	"literature-translation/internal/export"
 	"literature-translation/internal/fonts"
 	"literature-translation/internal/pipeline"
 	"literature-translation/internal/version"
 )
 
 func main() {
+	if handled, code := export.HandleWorker(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -291,6 +295,7 @@ func unique(words []string) []string {
 func printCmd(args []string) error {
 	cfg := cfgLoad()
 	fs := flag.NewFlagSet("print", flag.ExitOnError)
+	engine := fs.String("engine", cfg.Export.Engine, "导出方式：webview2 / legacy（仅本次覆盖）")
 	out := fs.String("o", "", "输出 PDF 路径")
 	// 开关默认值跟随配置文件（命令行旗标仅作临时覆盖）
 	toc := fs.Bool("toc", cfg.Export.TOC, "生成目录")
@@ -304,6 +309,11 @@ func printCmd(args []string) error {
 	if strings.ContainsAny(fs.Arg(0), "\n\r") {
 		return fmt.Errorf("路径参数包含换行: %q", fs.Arg(0))
 	}
+	resolved, err := export.ResolveEngine(*engine)
+	if err != nil {
+		return err
+	}
+	cfg.Export.Engine = resolved
 	p, err := newPipeline(cfg)
 	if err != nil {
 		return err

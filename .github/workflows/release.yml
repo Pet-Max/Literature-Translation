@@ -111,6 +111,7 @@ jobs:
           Copy-Item 'internal/render/assets/katex/LICENSE' (Join-Path $licenses 'KaTeX-MIT.txt')
           Copy-Item 'internal/render/assets/lxgw/LICENSE' (Join-Path $licenses 'LXGW-WenKai-Webfont-MIT.txt')
           Copy-Item 'internal/render/assets/lxgw/OFL.txt' (Join-Path $licenses 'LXGW-WenKai-OFL.txt')
+          & ./scripts/collect-notices.ps1 -Binary (Join-Path $stage 'Literature-Translation.exe') -OutputDirectory $stage
 
           $zip = "Literature-Translation-$env:RELEASE_TAG-windows-amd64-portable.zip"
           $setup = "Literature-Translation-Setup-$env:RELEASE_TAG-windows-amd64.exe"

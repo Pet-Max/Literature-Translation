@@ -1,13 +1,13 @@
 // e2e_pipeline_test.go — 管线集成测试（第三层测试体系）。
 //
 // 用 Go 内嵌 httptest 起 mock LLM（OpenAI 兼容 /chat/completions），
-// 驱动内置 Go 引擎 + Go 排版 + Edge 打印，
+// 驱动内置 Go 引擎 + Go 排版 + 默认 PDF 导出方式，
 // 跑通 TranslateMD 全流程，断言归档体系四类产物落盘。
 // 不需要真 LLM、不烧 MinerU 配额。
 // 两个用例：全链路归档（TestE2ETranslateMDArchive）、断点续跑（TestE2ECheckpointResume）。
 //
 // 运行：go test ./tests/ -v -run TestE2E   （-short 跳过）
-// 依赖：本机 Edge（PDF 打印）；缺则跳过，不算失败。
+// 依赖：按默认导出方式检查本机 WebView2 Runtime 或 Edge/Chrome；缺则跳过，不算失败。
 package tests
 
 import (
@@ -49,7 +49,15 @@ func TestE2ETranslateMDArchive(t *testing.T) {
 	if testing.Short() {
 		t.Skip("集成测试，-short 跳过")
 	}
-	if _, err := export.FindBrowser(); err != nil {
+	engineName, err := export.ResolveEngine(config.Default().Export.Engine)
+	if err != nil {
+		t.Fatalf("默认导出方式无效: %v", err)
+	}
+	if engineName == export.EngineWebView2 {
+		if _, err := export.WebView2Version(); err != nil {
+			t.Skipf("本机未检测到可用 WebView2 Runtime，跳过管线集成测试: %v", err)
+		}
+	} else if _, err := export.FindBrowser(); err != nil {
 		t.Skip("本机没有 Edge/Chrome，跳过管线集成测试")
 	}
 

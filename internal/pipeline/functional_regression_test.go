@@ -13,8 +13,10 @@ import (
 	"testing"
 
 	"literature-translation/internal/config"
+	"literature-translation/internal/export"
 	"literature-translation/internal/mineru"
 	"literature-translation/internal/pdftext"
+	"literature-translation/internal/render"
 )
 
 func writeRegressionFile(t *testing.T, path, text string) {
@@ -45,35 +47,17 @@ func TestArchivePreservesUnownedSameNameFolder(t *testing.T) {
 	}
 }
 
-func TestSplitPrintFallbackPreservesWindowsLineEndings(t *testing.T) {
-	for _, blank := range []string{"\r\n\r\n", "\r\n\n", "\n\r\n"} {
-		fenced := "```text\r\ninside code" + blank + "still inside\r\n```"
-		md := strings.Repeat("paragraph of readable prose"+blank, 400) + fenced + blank + strings.Repeat("another paragraph"+blank, 400)
-		chunks := splitMarkdownChunks(md, 1500, 12)
-		if len(chunks) < 2 || len(chunks) > 12 || strings.Join(chunks, "") != md {
-			t.Fatalf("invalid split for %q: %d chunks", blank, len(chunks))
-		}
-		foundFence := false
-		for _, c := range chunks {
-			foundFence = foundFence || strings.Contains(c, fenced)
-		}
-		if !foundFence {
-			t.Fatalf("split inside fenced code with %q", blank)
-		}
-	}
-}
-
-func TestPrintFallbackDoesNotRepeatUnsplitDocument(t *testing.T) {
-	for _, size := range []int{chunkTargetBytes, chunkTargetBytes + 10} {
+func TestExportDoesNotRepeatTimeout(t *testing.T) {
+	for _, size := range []int{128 << 10, (128 << 10) + 10} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			d := t.TempDir()
 			md, target := filepath.Join(d, "paper.md"), filepath.Join(d, "result.pdf")
 			writeRegressionFile(t, md, strings.Repeat("x", size))
 			p, _ := New(config.Default(), Callbacks{})
 			calls := 0
-			p.printPDFFn = func(context.Context, string, string, string, string, func(string)) (string, error) {
+			p.printMarkdownFn = func(context.Context, string, string, string, export.MarkdownOptions, func(string)) (export.ExportReport, error) {
 				calls++
-				return "", fmt.Errorf("initial print: %w", context.DeadlineExceeded)
+				return export.ExportReport{}, fmt.Errorf("initial print: %w", context.DeadlineExceeded)
 			}
 			_, err := p.ExportMD(context.Background(), md, target, nil, nil)
 			if !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
@@ -89,13 +73,13 @@ func TestExportKeepsPreviousPDFWhenSourceChangesDuringPrint(t *testing.T) {
 	writeRegressionFile(t, md, "source used to generate this PDF")
 	writeRegressionFile(t, target, "original PDF")
 	p, _ := New(config.Default(), Callbacks{})
-	p.printPDFFn = func(_ context.Context, _, _, staged, _ string, _ func(string)) (string, error) {
+	p.printMarkdownFn = func(_ context.Context, _, _, staged string, _ export.MarkdownOptions, _ func(string)) (export.ExportReport, error) {
 		if staged == target {
 			t.Fatal("printer was given the live output path")
 		}
 		writeRegressionFile(t, md, "source changed while printing")
 		writeRegressionFile(t, staged, "stale staged PDF")
-		return staged, nil
+		return export.ExportReport{FormulaErrorsKnown: true}, nil
 	}
 	if _, err := p.ExportMD(context.Background(), md, target, nil, nil); err == nil || !strings.Contains(err.Error(), "源文件发生变化") {
 		t.Fatalf("source change was not rejected: %v", err)
@@ -143,12 +127,12 @@ func TestPDFScannedChineseStopsAndExplicitOutputDirectoryWins(t *testing.T) {
 				writeRegressionFile(t, md, text)
 				return &mineru.Result{MDPath: md}, nil
 			}
-			p.printPDFFn = func(_ context.Context, _, _, staged, _ string, _ func(string)) (string, error) {
+			p.printMarkdownFn = func(_ context.Context, _, _, staged string, _ export.MarkdownOptions, _ func(string)) (export.ExportReport, error) {
 				if zh {
 					t.Fatal("Chinese scanned PDF reached printing")
 				}
 				writeRegressionFile(t, staged, "mock complete PDF")
-				return staged, nil
+				return export.ExportReport{FormulaErrorsKnown: true}, nil
 			}
 			override := filepath.Join(d, "explicit-out")
 			res, err := p.RunPDF(context.Background(), pdf, override, nil)
@@ -181,7 +165,12 @@ func TestArchiveExportNormalizesLegacyRootImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, _ := New(config.Default(), Callbacks{})
-	p.printPDFFn = func(_ context.Context, workDir, html, staged, _ string, _ func(string)) (string, error) {
+	p.printMarkdownFn = func(_ context.Context, mdPath, workDir, staged string, opts export.MarkdownOptions, _ func(string)) (export.ExportReport, error) {
+		data, err := os.ReadFile(mdPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		html := render.Build(string(data), opts.Render)
 		if workDir != plan.ZhMDDir || !strings.Contains(html, `src="./images/legacy.png"`) || !strings.Contains(html, `src="images/ordinary.png"`) {
 			t.Fatal("HTML image URLs do not resolve under the document route")
 		}
@@ -191,7 +180,7 @@ func TestArchiveExportNormalizesLegacyRootImages(t *testing.T) {
 			}
 		}
 		writeRegressionFile(t, staged, "staged PDF")
-		return staged, nil
+		return export.ExportReport{FormulaErrorsKnown: true}, nil
 	}
 	res, err := p.ExportMDPlan(ctx, md, plan)
 	if err != nil || res.OutPDF == "" {

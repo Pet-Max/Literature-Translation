@@ -2,9 +2,11 @@ package main
 
 import (
 	"embed"
+	"os"
 
 	"literature-translation/app"
 	"literature-translation/internal/config"
+	"literature-translation/internal/export"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -16,6 +18,9 @@ import (
 var assets embed.FS
 
 func main() {
+	if handled, code := export.HandleWorker(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	a := app.NewApp()
 	err := wails.Run(&options.App{
 		Title:         "Literature Translation",

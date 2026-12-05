@@ -12,7 +12,9 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"golang.org/x/sys/windows"
 	"literature-translation/internal/config"
+	"literature-translation/internal/export"
 	"literature-translation/internal/pipeline"
+	"literature-translation/internal/winpath"
 )
 
 // SettingsPatch 仅包含本次编辑显式改动的叶子字段；nil 表示保留原值。
@@ -28,6 +30,7 @@ type SettingsPatch struct {
 		Concurrency *int    `json:"concurrency"`
 	} `json:"llm,omitempty"`
 	Export *struct {
+		Engine    *string `json:"engine"`
 		Bilingual *bool   `json:"bilingual"`
 		EnBg      *string `json:"enbg"`
 		ZhBg      *string `json:"zhbg"`
@@ -214,11 +217,33 @@ func (a *App) UpdateSettings(patch SettingsPatch) (*config.Config, error) {
 				return err
 			}
 		}
+		if _, err := export.ResolveEngine(c.Export.Engine); err != nil {
+			return err
+		}
 		if patch.Export != nil && patch.Export.OutputDir != nil {
 			return validateOutputDir(*patch.Export.OutputDir)
 		}
 		return nil
 	})
+}
+
+var probeDirWriteAccessFn = probeDirWriteAccessWindows
+
+func probeDirWriteAccessWindows(probePath string) error {
+	name, err := windows.UTF16PtrFromString(probePath)
+	if err != nil {
+		return fmt.Errorf("归档目录格式无效")
+	}
+	// OPEN_EXISTING 在不创建探测文件或目录的前提下校验目录写入权限；
+	// 对目录句柄而言，这两项权限对应创建文件（FILE_ADD_FILE）与建子目录（FILE_ADD_SUBDIRECTORY）。
+	h, err := windows.CreateFile(name, windows.FILE_WRITE_DATA|windows.FILE_APPEND_DATA,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return fmt.Errorf("归档目录或其父级不可写，请检查路径和权限")
+	}
+	windows.CloseHandle(h)
+	return nil
 }
 
 func validateOutputDir(value string) error {
@@ -241,20 +266,9 @@ func validateOutputDir(value string) error {
 			if !info.IsDir() {
 				return fmt.Errorf("归档路径或其父级是文件")
 			}
-			name, err := windows.UTF16PtrFromString(p)
-			if err != nil {
-				return fmt.Errorf("归档目录格式无效")
-			}
-			// OPEN_EXISTING 在不创建探测文件或目录的前提下校验目录写入权限；
-			// 对目录句柄而言，这两项权限对应创建文件（FILE_ADD_FILE）与建子目录（FILE_ADD_SUBDIRECTORY）。
-			h, err := windows.CreateFile(name, windows.FILE_WRITE_DATA|windows.FILE_APPEND_DATA,
-				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-				nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
-			if err != nil {
-				return fmt.Errorf("归档目录或其父级不可写，请检查路径和权限")
-			}
-			windows.CloseHandle(h)
-			return nil
+			// 超过传统路径上限的已存在目录，os.Stat 已自动走扩展路径；
+			// 此处直接调 windows.CreateFile 同样使用扩展路径，避免将可写长目录误判为不可写。
+			return probeDirWriteAccessFn(winpath.ExtendedPath(p))
 		}
 		if !os.IsNotExist(err) {
 			return fmt.Errorf("无法访问归档目录，请检查路径和权限")

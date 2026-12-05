@@ -13,7 +13,7 @@ body:
     attributes:
       label: 应用版本
       description: 侧栏左下角显示的版本号（如与系统版本相关可一并注明）
-      placeholder: 例如 v1.4.6
+      placeholder: 例如 v1.5.0
     validations:
       required: true
 

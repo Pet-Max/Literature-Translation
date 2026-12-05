@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'">
 <title>Literature Translation</title>
-<link rel="stylesheet" href="./styles.css?v=1.4.6">
+<link rel="stylesheet" href="./styles.css?v=1.5.0">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">
@@ -159,6 +159,12 @@
 
       <div class="set-card" data-section="layout">
         <h3><span class="card-title-group">排版选项<button type="button" class="info-tip" data-tip="译文版面样式、配色与解析损伤修复设置" aria-label="排版选项说明"></button></span></h3>
+        <div class="fgrid">
+          <span class="fgrid-label"><label for="cfg-export-engine">导出方式</label><button type="button" class="info-tip" data-tip="优先用系统自带的 WebView2，结束自动清理进程。仅导出异常时再切本机 Edge 或 Chrome" aria-label="导出方式说明"></button></span><div><select class="in f-ctrl-md" id="cfg-export-engine">
+            <option value="webview2">WebView2（推荐）</option>
+            <option value="legacy">Edge / Chrome 兼容</option>
+          </select></div>
+        </div>
         <div class="zhbg-row">
           <span class="t-name">中文底色</span><button type="button" class="info-tip" data-tip="页面颜色与文字颜色，正文、标题、目录一起变" aria-label="中文底色说明"></button>
         </div>
@@ -267,7 +273,7 @@
 </div>
 <div class="ui-tooltip" id="ui-tooltip" role="tooltip" hidden></div>
 <script defer src="/assets/katex/katex.min.js"></script>
-<script src="/main.js?v=1.4.6"></script>
-<script src="/autosave.js?v=1.4.6"></script>
+<script src="/main.js?v=1.5.0"></script>
+<script src="/autosave.js?v=1.5.0"></script>
 </body>
 </html>

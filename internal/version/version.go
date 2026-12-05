@@ -5,6 +5,6 @@
 // frontend/dist/index.html，并按 scripts/build.bat 中的说明重新生成 .syso。
 package version
 
-const Version = "v1.4.6"
+const Version = "v1.5.0"
 
 func Display() string { return Version }

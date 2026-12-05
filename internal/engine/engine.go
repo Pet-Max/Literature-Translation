@@ -22,6 +22,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"literature-translation/internal/markdownmeta"
 )
 
 // Event 翻译进度事件，由引擎直接发送。
@@ -617,7 +619,7 @@ dispatch:
 			for j, ln := range lines {
 				quoted[j] = "> " + ln
 			}
-			parts = append(parts, fmt.Sprintf("%s\n\n%s\n", zhBlock, strings.Join(quoted, "\n")))
+			parts = append(parts, markdownmeta.BilingualPair(zhBlock, strings.Join(quoted, "\n")))
 		} else {
 			parts = append(parts, strings.TrimSpace(zh))
 		}

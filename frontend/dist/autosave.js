@@ -19,6 +19,7 @@ let settingsReady = false;
 let closingSettings = false;
 const settingsComposing = new Set();
 const settingsFields = {
+  "cfg-export-engine": ["layout", "export.engine"],
   "cfg-mineru-token": ["service", "mineru.token"], "cfg-mineru-mode": ["service", "mineru.model_version"],
   "cfg-llm-url": ["service", "llm.base_url"], "cfg-llm-key": ["service", "llm.api_key"],
   "cfg-llm-model": ["service", "llm.model"], "cfg-llm-conc": ["service", "llm.concurrency"],

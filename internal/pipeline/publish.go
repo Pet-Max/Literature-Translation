@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// publishPDF is the only operation that can replace a finished PDF. The direct
-// and split printers both create their staging files on the destination volume.
+// publishPDF 是唯一允许替换成品 PDF 的入口；导出流程统一在目标所在目录创建暂存文件，
+// 校验通过后再原子替换，目标被占用时另存为新文件。
 func publishPDF(ctx context.Context, staged, target string, validate func(context.Context) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err

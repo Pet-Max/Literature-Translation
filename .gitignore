@@ -1,6 +1,10 @@
 # ============ 构建产物（build.bat / go build 本地产出，不入库） ============
 build/bin/
 build/package/
+# 发布工作流在根目录生成压缩包；frontend/dist/ 是源码，不能一并忽略。
+/dist/
+/Literature-Translation-*.zip
+/checksums.txt
 *.exe
 
 # ============ 依赖与本地环境 ============
@@ -10,6 +14,13 @@ node_modules/
 !.env.example
 !.env.sample
 !.env.template
+/.git-credentials
+/.aws/
+/.ssh/
+/.secrets/
+/.credentials/
+/secrets.json
+/credentials.json
 
 # ============ 测试与剖析的本地产物 ============
 .playwright-cli/
@@ -40,6 +51,10 @@ go.work.sum
 # ============ 本地文档（仅本机留存，不入库） ============
 /CHANGELOG.md
 /changelog.md
+/AGENTS.md
+/agents.md
+/CLAUDE.md
+/CLAUDE.local.md
 
 # ============ 操作系统与编辑器杂物 ============
 Thumbs.db
@@ -64,6 +79,9 @@ Literature Library/
 .queue-*
 .copy-*
 .run-*
+.lit-print-*/
+.parse-*/
+.probe-*/
 *.progress.jsonl
 *.md.run.json
 

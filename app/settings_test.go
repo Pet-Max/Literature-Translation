@@ -11,9 +11,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf16"
+
+	"golang.org/x/sys/windows"
 
 	"literature-translation/internal/config"
 	"literature-translation/internal/fonts"
+	"literature-translation/internal/winpath"
 )
 
 func settingsApp(t *testing.T) *App {
@@ -403,6 +407,90 @@ func TestOutputDirectoryValidationHasNoSideEffects(t *testing.T) {
 	p.Export.OutputDir = &empty
 	if c, err := a.UpdateSettings(p); err != nil || c.Export.OutputDir == "" {
 		t.Fatal("empty path did not restore default", err)
+	}
+}
+
+func TestValidateOutputDirHandlesLongPathsAndDeniesUnwritableLongDir(t *testing.T) {
+	a := settingsApp(t)
+	longExisting := t.TempDir()
+	for len(utf16.Encode([]rune(longExisting))) <= 262 {
+		longExisting = filepath.Join(longExisting, strings.Repeat("LongArchiveRoot_", 3)+"dir")
+	}
+	if err := os.MkdirAll(longExisting, 0o755); err != nil {
+		t.Fatalf("创建超长归档根目录失败: %v", err)
+	}
+
+	// 1) 已存在且可写的超长目录应通过校验，且实际传入 CreateFile 的路径必须带 \\?\ 前缀
+	var probedDir string
+	origProbe := probeDirWriteAccessFn
+	probeDirWriteAccessFn = func(p string) error {
+		probedDir = p
+		return origProbe(p)
+	}
+	t.Cleanup(func() { probeDirWriteAccessFn = origProbe })
+
+	if err := validateOutputDir(longExisting); err != nil {
+		t.Fatalf("已存在的可写超长目录不应被误判为不可写 (len=%d): %v", len(utf16.Encode([]rune(longExisting))), err)
+	}
+	wantExtended := `\\?\` + filepath.Clean(longExisting)
+	if probedDir != wantExtended {
+		t.Fatalf("超长目录写入权限探测必须传入 \\\\?\\ 扩展路径: got=%q want=%q", probedDir, wantExtended)
+	}
+
+	// 2) 超长目录下方尚未建立的子目录也应通过校验，且不产生建目录副作用
+	longPendingChild := filepath.Join(longExisting, "pending-sub", "library")
+	p := SettingsPatch{}
+	if err := json.Unmarshal([]byte(`{"export":{}}`), &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Export.OutputDir = &longPendingChild
+	c, err := a.UpdateSettings(p)
+	if err != nil || c.Export.OutputDir != longPendingChild {
+		t.Fatalf("超长父目录下的待建归档路径保存失败: got=%q err=%v", c.Export.OutputDir, err)
+	}
+	if _, err := os.Stat(filepath.Dir(longPendingChild)); !os.IsNotExist(err) {
+		t.Fatalf("校验超长待建归档目录不应提前创建目录: err=%v", err)
+	}
+
+	// 3) ACL 拒绝写入的超长目录必须被明确拒绝
+	ext := winpath.ExtendedPath(longExisting)
+	origSD, err := windows.GetNamedSecurityInfo(ext, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("读取目录原始安全描述符失败: %v", err)
+	}
+	origDACL, _, err := origSD.DACL()
+	if err != nil {
+		t.Fatalf("读取目录原始 DACL 失败: %v", err)
+	}
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("获取当前用户 SID 失败: %v", err)
+	}
+	denyACL, err := windows.ACLFromEntries([]windows.EXPLICIT_ACCESS{{
+		AccessPermissions: windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA,
+		AccessMode:        windows.DENY_ACCESS,
+		Inheritance:       windows.NO_INHERITANCE,
+		Trustee: windows.TRUSTEE{
+			TrusteeForm:  windows.TRUSTEE_IS_SID,
+			TrusteeType:  windows.TRUSTEE_IS_USER,
+			TrusteeValue: windows.TrusteeValueFromSID(tu.User.Sid),
+		},
+	}}, origDACL)
+	if err != nil {
+		t.Fatalf("构造拒绝写入 ACL 失败: %v", err)
+	}
+	if err := windows.SetNamedSecurityInfo(ext, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, denyACL, nil); err != nil {
+		t.Fatalf("应用拒绝写入 ACL 失败: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = windows.SetNamedSecurityInfo(ext, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION, nil, nil, origDACL, nil)
+	})
+
+	if err := validateOutputDir(longExisting); err == nil {
+		t.Fatal("不可写的超长目录应被 validateOutputDir 拒绝")
+	}
+	if err := validateOutputDir(longPendingChild); err == nil {
+		t.Fatal("父目录不可写的超长子目录也应被 validateOutputDir 拒绝")
 	}
 }
 

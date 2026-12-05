@@ -23,6 +23,7 @@ import (
 	"github.com/yuin/goldmark/parser"
 	gmtext "github.com/yuin/goldmark/text"
 
+	"literature-translation/internal/markdownmeta"
 	"literature-translation/internal/repair"
 )
 
@@ -50,11 +51,11 @@ func RelativeImageURL(src string) string {
 // Options 控制最终 HTML 组装。
 type Options struct {
 	Title        string // 文档标题（取文件名）
-	NoCoverTitle bool   // 禁止将首个一级标题提取为居中封面标题（供分段打印续段使用）
+	NoCoverTitle bool   // 保留开头的一级标题在正文中，不生成封面标题
 	FontCSS      string // 正文 font-family 声明
 	UserFontCSS  string // 用户导入字体的 @font-face 片段（空=无）
 	EnBg         string // 双语对照英文引用块配色预设键，空或 paper=默认米白
-	ZhBg         string // 中文正文纸色/墨色预设键，空或 paper=白纸黑墨现状
+	ZhBg         string // 中文正文纸色/墨色预设键，空或 paper=默认白底黑字
 	TOC          bool   // 是否生成目录
 	TwoColumn    bool   // 双栏排版
 }
@@ -81,9 +82,13 @@ func BuildWithStats(md string, opt Options) (string, BuildStats) {
 	fx := &texFixer{stats: TexFixStats{}}
 	// 封面标题优先取 MD 自身的一级标题（译文的真实标题），
 	// 并从正文移除避免与 doc-title 重复；没有一级标题才退回文件名。
-	// 协同红线：分段打印的第 2+ 段必须传 NoCoverTitle=true，防止后续章标题 H1 被
-	// 误抽成居中封面标题；第 0 段若因无标题省略 <nav class="toc">，injectFullTOC
-	// 依赖 <article class="content"> 锚点将整本目录插入正文前。
+	// 整份文档只解析一次；打印分段从生成后的 HTML 拆分，不重新提取章标题。
+	// 双语范围标记不参与标题识别，但仍须保留在正文里。
+	pairPrefix := ""
+	if trimmed := strings.TrimLeft(md, "\r\n"); strings.HasPrefix(trimmed, markdownmeta.BilingualStart+"\n") || strings.HasPrefix(trimmed, markdownmeta.BilingualStart+"\r\n") {
+		pairPrefix = markdownmeta.BilingualStart + "\n\n"
+		md = strings.TrimLeft(strings.TrimPrefix(trimmed, markdownmeta.BilingualStart), "\r\n")
+	}
 	title := strings.TrimSpace(opt.Title)
 	if !opt.NoCoverTitle {
 		if m := firstH1Re.FindStringSubmatchIndex(md); m != nil {
@@ -93,7 +98,7 @@ func BuildWithStats(md string, opt Options) (string, BuildStats) {
 			}
 		}
 	}
-	body := markdownToHTML(md, fx)
+	body := markdownToHTML(pairPrefix+md, fx)
 	rawOmitted := strings.Count(body, "<!-- raw HTML omitted -->")
 	toc := ""
 	if opt.TOC {
@@ -123,7 +128,7 @@ func BuildWithStats(md string, opt Options) (string, BuildStats) {
 	// 任何机器上正文/标题都命中 "LXGW WenKai"，不再回退到系统字体
 	b.WriteString(`<link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">` + "\n")
 	b.WriteString(`<link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">` + "\n")
-	// 公式横线减细：Edge 打印把 KaTeX 的 0.75pt 横线取整得偏粗，视觉上
+	// 公式横线减细：Chromium/WebView2 打印会把 KaTeX 默认 0.75pt 横线取整得偏粗，视觉上
 	// 明显重于 LaTeX 标准（0.476pt）。scaleY(0.6) 实测压到 ~0.45pt
 	// 该样式仅调整横线视觉厚度。
 	b.WriteString("<style>\n" + css + "\n" + twoCol + "\n" + quoteCSS +
@@ -230,6 +235,15 @@ func markdownToHTML(md string, fx *texFixer) string {
 	// 行间公式捕获段先经 stripQuotePrefix 剥除双语对照引用块的行首标记
 	// （围栏正则锚定行首，带前缀本就不命中，无需处理）。
 	text = fenceRe.ReplaceAllStringFunc(text, add)
+	// 仅放行本项目的两个完整注释标记；代码围栏已冻结，其他原始 HTML 仍由
+	// goldmark 过滤。标记独立成段，避免产生不平衡的 HTML 容器。
+	pairKeys := map[string]string{}
+	text = pairMarkerRe.ReplaceAllStringFunc(text, func(raw string) string {
+		marker := strings.TrimSpace(raw)
+		key := freezeSpan(marker)
+		pairKeys[key] = marker
+		return "\n\n" + key + "\n\n"
+	})
 	text = dispRe.ReplaceAllStringFunc(text, func(s string) string { return add(stripQuotePrefix(s)) })
 	text = replaceInlineMathRender(text, add)
 	text = supRe.ReplaceAllStringFunc(text, freezeSpan)
@@ -258,6 +272,9 @@ func markdownToHTML(md string, fx *texFixer) string {
 		return "<pre>" + html.EscapeString(md) + "</pre>"
 	}
 	out := buf.String()
+	for key, marker := range pairKeys {
+		out = strings.ReplaceAll(out, "<p>"+key+"</p>", marker)
+	}
 
 	// 正则单趟线性回填（外层 sup/sub 内含公式时最多补扫一趟），保持与文档长度和
 	// 公式总数呈线性时间复杂度，避免长文档场景下的 O(N²) 退化。
@@ -276,6 +293,8 @@ func markdownToHTML(md string, fx *texFixer) string {
 	}
 	return out
 }
+
+var pairMarkerRe = regexp.MustCompile("(?m)^[ \\t]*(?:" + regexp.QuoteMeta(markdownmeta.BilingualStart) + "|" + regexp.QuoteMeta(markdownmeta.BilingualEnd) + ")[ \\t]*\\r?$")
 
 // replaceInlineMathRender 在跳过货币符号误匹配后逐个冻结行内公式。
 func replaceInlineMathRender(text string, sub func(string) string) string {
@@ -439,7 +458,7 @@ const scriptTag = `<script src="/assets/katex/katex.min.js"></script>
 `
 
 // enQuoteCSS 双语对照英文引用块的配色覆盖。键与前端设置页的色板一一对应；
-// paper（米白现状）即 const css 里的默认值，无需覆盖。未知键一律回落默认，
+// paper（默认米白）即 const css 里的默认值，无需覆盖。未知键一律回落默认，
 // 手改配置文件填了预设外的值时不至于产出无样式引用块。
 func enQuoteCSS(key string) string {
 	switch key {
@@ -458,7 +477,7 @@ func enQuoteCSS(key string) string {
 
 // zhBodyCSS 中文正文纸色/墨色覆盖：中文区没有独立容器，逐段上色会出斑马纹，
 // 故整页纸色落在 body 上（PrintBackground 已开，PDF 同步）；墨色走 body color
-// 继承到标题/目录文字，英文引用块有独立 color 不受影响。paper=白纸黑墨现状，
+// 继承到标题/目录文字，英文引用块有独立 color 不受影响。paper 为默认白底黑字，
 // 不覆盖。色板键同样与前端一一对应。
 func zhBodyCSS(key string) string {
 	switch key {
@@ -511,6 +530,11 @@ blockquote {
 }
 blockquote p { margin:.25em 0; }
 img { max-width:100%; display:block; margin:1em auto; }
+@media print {
+  img { max-height:8.8in; width:auto; height:auto; object-fit:contain; break-inside:avoid; }
+  blockquote > :first-child { margin-top:0; }
+  blockquote > :last-child { margin-bottom:0; }
+}
 table { border-collapse:collapse; margin:1em auto; font-size:.95em; }
 th, td { border:1px solid var(--line); padding:.4em .8em; }
 th { background:#f1f2ec; }

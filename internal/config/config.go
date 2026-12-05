@@ -195,15 +195,16 @@ type UserFont struct {
 
 // Export 导出选项。
 type Export struct {
-	Bilingual  bool   `json:"bilingual"`   // 译文段后附原文（引用块）
-	EnBg       string `json:"enbg"`        // 英文引用块配色预设键：paper|cool|teal|warm|none，空=paper（现状米白）
-	ZhBg       string `json:"zhbg"`        // 中文正文纸色/墨色预设键：paper|cream|cool|teal|warm，空=paper（白纸黑墨现状）
-	TOC        bool   `json:"toc"`         // 按标题层级生成目录
-	TwoColumn  bool   `json:"two_column"`  // 双栏排版（公式多时建议关）
-	FontPreset string `json:"font_preset"` // lxgw | songti | yahei | custom（导入字体）
-	Font       string `json:"font"`        // 正文字体栈（中西文配对，含跨平台回退）
-	UserFont   string `json:"user_font"`   // 选中的用户字体内部名，空=不用
-	OutputDir  string `json:"output_dir"`  // 成品输出目录，空则用 PDF 同目录
+	Engine     string `json:"engine,omitempty"` // 空/webview2=隔离分段（默认），legacy=原浏览器兼容路线；不静默回退
+	Bilingual  bool   `json:"bilingual"`        // 译文段后附原文（引用块）
+	EnBg       string `json:"enbg"`             // 英文引用块配色预设键：paper|cool|teal|warm|none，空=paper（默认米白）
+	ZhBg       string `json:"zhbg"`             // 中文正文纸色/墨色预设键：paper|cream|cool|teal|warm，空=paper（默认白底黑字）
+	TOC        bool   `json:"toc"`              // 按标题层级生成目录
+	TwoColumn  bool   `json:"two_column"`       // 双栏排版（公式多时建议关）
+	FontPreset string `json:"font_preset"`      // lxgw | songti | yahei | custom（导入字体）
+	Font       string `json:"font"`             // 正文字体栈（中西文配对，含跨平台回退）
+	UserFont   string `json:"user_font"`        // 选中的用户字体内部名，空=不用
+	OutputDir  string `json:"output_dir"`       // 归档根目录；GUI 留空由配置归一化为默认归档目录，CLI 无归档模式回退源文件同目录
 }
 
 // Repair 解析后处理选项。
@@ -318,6 +319,7 @@ func Default() *Config {
 			{Name: "通用学术", Text: GeneralRules},
 		}},
 		Export: Export{
+			Engine: "webview2",
 			// 出厂默认关闭：纯译文为主，需要对照的用户在设置里自行打开
 			Bilingual:  false,
 			EnBg:       "paper",
@@ -439,6 +441,10 @@ func (c *Config) Save() error {
 
 // Normalize 规范化、修剪并修正越界配置项及遗留字段迁移。
 func (c *Config) Normalize() {
+	// 未指定导出器时使用默认路线；保留用户明确保存的兼容路线选择。
+	if c.Export.Engine == "" {
+		c.Export.Engine = "webview2"
+	}
 	if c.GlossaryRows != nil {
 		c.Glossary = []Term{}
 		for _, row := range *c.GlossaryRows {

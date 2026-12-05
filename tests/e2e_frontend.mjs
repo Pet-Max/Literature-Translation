@@ -109,6 +109,24 @@ console.log("\n[3] 设置视图");
   await until(() => page.locator("#save-layout").textContent().then(t=>t.includes("已保存")));
   ok("开关自动保存", await page.evaluate(()=>MOCK_CFG.export.bilingual) === true);
 
+  ok("未指定导出方式时默认使用 WebView2", await page.locator("#cfg-export-engine").inputValue() === "webview2");
+  ok("默认导出选项显示为 WebView2（推荐）", await page.locator('#cfg-export-engine option[value="webview2"]').textContent() === "WebView2（推荐）");
+  ok("兼容选项显示清晰易懂", await page.locator('#cfg-export-engine option[value="legacy"]').textContent() === "Edge / Chrome 兼容");
+  await page.selectOption("#cfg-export-engine", "legacy");
+  await until(() => page.evaluate(() => MOCK_CFG.export.engine === "legacy"));
+  ok("可手动切回兼容导出方式并保存", await page.evaluate(() => MOCK_CFG.export.engine) === "legacy");
+  await page.reload({ waitUntil: "load" });
+  await until(() => page.evaluate(() => window.__settingsMock.ready));
+  await page.click('.nav-item[data-view="settings"]');
+  ok("重载后保留明确选择的兼容导出方式", await page.locator("#cfg-export-engine").inputValue() === "legacy");
+  await page.selectOption("#cfg-export-engine", "webview2");
+  await until(() => page.evaluate(() => MOCK_CFG.export.engine === "webview2"));
+  ok("WebView2 导出方式选择自动保存", await page.evaluate(() => MOCK_CFG.export.engine) === "webview2");
+  await page.reload({ waitUntil: "load" });
+  await until(() => page.evaluate(() => window.__settingsMock.ready));
+  await page.click('.nav-item[data-view="settings"]');
+  ok("重载后保留 WebView2 导出方式", await page.locator("#cfg-export-engine").inputValue() === "webview2");
+
   // 开关圆角：.switch i 有 6 个（6 个 toggle-row），取第一个断言（strict 模式下必须 first()）
   const sw = await page.locator(".switch i").first().evaluate((el) => getComputedStyle(el).borderRadius);
   ok("开关胶囊圆角 999px", sw === "999px", sw);
@@ -1734,7 +1752,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   await until(() => p.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
   const alignCheck = await p.evaluate(() => {
     const labels = [...document.querySelectorAll(".fgrid > label, .fgrid-label > label")];
-    const allLeft = labels.length === 8 && labels.every((l) => getComputedStyle(l).textAlign === "left");
+    const allLeft = labels.length === 9 && labels.every((l) => getComputedStyle(l).textAlign === "left");
     const singleLine = labels.every((l) => l.getBoundingClientRect().height <= 24);
     const serviceCard = document.querySelector('.set-card[data-section="service"]');
     const h3Bottom = serviceCard.querySelector("h3").getBoundingClientRect().bottom;
@@ -1748,7 +1766,7 @@ console.log("\n[23] UI 精修与交互增强回归");
     const tips = tipButtons.map((b) => (b.dataset.tip || "").trim());
     const tipsPunctValid = tips.length > 0 && tips.every((t) => !/[;；]/.test(t) && !/[。；;.,!?！？]$/.test(t));
     return {
-      allLeft, singleLine,
+      labelCount: labels.length, allLeft, singleLine,
       linkBelowTitle: linkTop >= h3Bottom - 2 && linkTop < gridTop,
       linkText,
       concOptions,
@@ -1760,7 +1778,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   ok("设置页表单标签全部左对齐且单行不折行", alignCheck.allLeft && alignCheck.singleLine, JSON.stringify(alignCheck));
   ok("前往 MinerU API 管理链接文本及位置正确", alignCheck.linkBelowTitle && alignCheck.linkText.includes("前往 MinerU API 管理"), JSON.stringify(alignCheck));
   ok("并发段数选项文案层次完整", JSON.stringify(alignCheck.concOptions) === JSON.stringify(["1（最稳）", "3（推荐）", "5（高速）", "8（极速 · 易限流）"]), JSON.stringify(alignCheck.concOptions));
-  ok("15 枚 (i) 说明图标均有图形且提示文案无多余标点", alignCheck.tipCount === 15 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
+  ok("16 枚 (i) 说明图标均有图形且提示文案无多余标点", alignCheck.tipCount === 16 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
 
   const firstTipBtn = p.locator('.set-card[data-section="service"] h3 .info-tip');
   await firstTipBtn.evaluate((btn) => {
@@ -1929,7 +1947,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   const longUrl = "https://example.invalid/very/long/openai-compatible/proxy/endpoint/v1/chat/completions";
   const longModel = "claude-sonnet-4-5-20260929-thinking-enterprise-preview-extended";
   const longDir = "D:\\Research\\Papers\\Literature-Translation\\Archives\\2026\\Quantum-Optics-Export";
-  const longSecret = "sk-very-long-secret-token-0123456789abcdef0123456789abcdef0123456789";
+  const longSecret = "DUMMY-NOT-A-REAL-CREDENTIAL-".padEnd(68, "x");
   await p.fill("#cfg-llm-url", longUrl);
   await p.fill("#cfg-llm-model", longModel);
   await p.fill("#cfg-outdir", longDir);
@@ -2172,6 +2190,563 @@ console.log("\n[26] 队列错误与断点提示");
   await p.evaluate(() => { window.__settingsMock.failSaves = false; });
   await p.evaluate(() => flushSettings(true));
   ok("取消退出后可保存原草稿，无需重新输入", await p.evaluate(() => MOCK_CFG.llm.model === "DRAFT-AFTER-CANCELLED-QUIT"));
+  await p.close();
+}
+
+// ============ [27] 成品定位区分状态、显式文件夹兜底与失败提示 ============
+console.log("\n[27] 成品定位与错误兜底交互回归");
+{
+  const p = await browser.newPage({ viewport: { width: 1040, height: 850 } });
+  const errors = []; p.on("pageerror", (e) => errors.push(String(e)));
+  await p.goto(PAGE_URL, { waitUntil: "load" });
+  await until(() => p.evaluate(() => window.__settingsMock.ready));
+
+  const longOut = `D:\\Demo\\Library\\${"LongBook_".repeat(16)}folder\\04_zh_pdf\\${"Quantum_Mechanics_".repeat(6)}zh.pdf`;
+  const longDir = `D:\\Demo\\Library\\${"LongBook_".repeat(16)}folder`;
+  const normalOut = "D:\\Demo\\Library\\paper\\04_zh_pdf\\paper, vol1_zh.pdf";
+  const normalDir = "D:\\Demo\\Library\\paper";
+
+  await p.evaluate(({ longOut, longDir, normalOut, normalDir }) => {
+    window.__settingsMock.calls.length = 0;
+    MOCK_TASKS.splice(0, MOCK_TASKS.length,
+      {
+        id: "OPEN_LONG", code: "Q001", kind: "pdf", source_lang: "en",
+        source_path: "D:\\Demo\\Quantum.pdf", status: "完成", stage: "完成",
+        done: 10, total: 10, failed: 0, refs_kept: 0,
+        out_pdf: longOut, zh_md: "", work_dir: longDir, err: "",
+      },
+      {
+        id: "OPEN_NORMAL", code: "P001", kind: "pdf", source_lang: "en",
+        source_path: "D:\\Demo\\paper, vol1.pdf", status: "完成", stage: "完成",
+        done: 5, total: 5, failed: 0, refs_kept: 0,
+        out_pdf: normalOut, zh_md: "", work_dir: normalDir, err: "",
+      },
+      {
+        id: "OPEN_FAIL_WITH_DIR", code: "F001", kind: "pdf", source_lang: "en",
+        source_path: "D:\\Demo\\f1.pdf", status: "失败", stage: "翻译中",
+        done: 0, total: 0, failed: 0, refs_kept: 0,
+        out_pdf: "", zh_md: "", work_dir: "D:\\Demo\\Library\\f1", err: "模拟失败",
+      },
+      {
+        id: "OPEN_FAIL_NO_DIR", code: "F002", kind: "md", source_lang: "en",
+        source_path: "D:\\Demo\\f2.md", status: "失败", stage: "待开始",
+        done: 0, total: 0, failed: 0, refs_kept: 0,
+        out_pdf: "", zh_md: "", work_dir: "", err: "模拟未建档失败",
+      },
+    );
+    renderQueue();
+  }, { longOut, longDir, normalOut, normalDir });
+  await until(() => p.locator("#task-OPEN_LONG").count().then((n) => n === 1));
+
+  // 1) 两张成品卡交替点击，以及失败卡按有无归档区分「打开文件夹」与「打开源文件位置」
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  await p.locator("#task-OPEN_NORMAL button", { hasText: "中文 PDF" }).click();
+  await p.locator("#task-OPEN_LONG button", { hasText: "打开文件夹" }).click();
+  await p.locator("#task-OPEN_FAIL_WITH_DIR button", { hasText: "打开文件夹" }).click();
+  await p.locator("#task-OPEN_FAIL_NO_DIR button", { hasText: "打开源文件位置" }).click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path").length === 5));
+  const locateCalls = await p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path"));
+  ok("两张完成卡与失败卡各自携带准确路径、类型与按钮文案",
+    locateCalls.length === 5 &&
+    locateCalls[0].target === longOut && locateCalls[0].kind === "file" && locateCalls[0].fallbackDir === longDir &&
+    locateCalls[1].target === normalOut && locateCalls[1].kind === "file" && locateCalls[1].fallbackDir === normalDir &&
+    locateCalls[2].target === longDir && locateCalls[2].kind === "dir" &&
+    locateCalls[3].kind === "dir" && locateCalls[4].target === "D:\\Demo\\f2.md" && locateCalls[4].kind === "file");
+
+  // 1b) 失败的 Markdown 任务源文件缺失时提示「找不到源文件」，不得误报「找不到成品 PDF」
+  await p.evaluate(() => {
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => ({
+      status: "missing",
+      kind: "file",
+      path: target,
+      fallback_dir: "D:\\Demo",
+      message: "目标文件不存在或已被移动",
+    });
+  });
+  await p.locator("#task-OPEN_FAIL_NO_DIR button", { hasText: "打开源文件位置" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  const srcMissingTitle = await p.locator("#modal-title").textContent();
+  const srcMissingBody = await p.locator("#modal-box").textContent();
+  ok("失败的 Markdown 源文件缺失时不误报「找不到成品 PDF」",
+    srcMissingTitle === "找不到源文件" &&
+    !srcMissingBody.includes("找不到成品 PDF") &&
+    srcMissingBody.includes("f2.md"));
+  await p.locator("#modal-btns button", { hasText: "取消" }).click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+
+  // 2) 文件缺失/被移动：弹窗展示精确路径并支持取消
+  await p.evaluate(() => {
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => ({
+      status: "missing",
+      kind: "file",
+      path: target,
+      fallback_dir: "D:\\Demo\\Library\\paper\\04_zh_pdf",
+      message: "目标文件不存在或已被移动",
+    });
+  });
+  await p.locator("#task-OPEN_NORMAL button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  const missingBody = await p.locator("#modal-box").textContent();
+  ok("文件缺失时弹出明确提示与目标路径",
+    missingBody.includes("找不到成品 PDF") &&
+    missingBody.includes("paper, vol1_zh.pdf") &&
+    await p.locator("#modal-btns button").count() === 2);
+  await p.locator("#modal-btns button", { hasText: "取消" }).click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+  ok("取消缺失兜底时不调用打开文件夹", await p.evaluate(() => !window.__settingsMock.calls.some((c) => c.method === "open-fallback-dir")));
+
+  // 3) 文件存在但原生选中失败：询问是否打开所在文件夹；确认后记录「已打开所在文件夹，但未能选中 PDF」而非成功
+  await p.evaluate(({ longOut }) => {
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => ({
+      status: "select_failed",
+      kind: "file",
+      path: target,
+      fallback_dir: `${longOut.replace(/\\[^\\]+$/, "")}`,
+      message: "SHOpenFolderAndSelectItems 失败 (HRESULT=0x80070002)",
+    });
+  }, { longOut });
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  const selFailTitle = await p.locator("#modal-title").textContent();
+  const selFailBox = await p.locator("#modal-box").evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { text: el.textContent, fitsViewport: r.width <= window.innerWidth && el.scrollWidth <= el.clientWidth + 2 };
+  });
+  ok("长路径定位失败弹窗询问所在文件夹且不横向撑破弹窗",
+    selFailTitle === "无法选中 PDF" &&
+    selFailBox.text.includes("是否打开它所在的文件夹") &&
+    selFailBox.fitsViewport);
+  await p.locator("#modal-btns button", { hasText: "打开所在文件夹" }).click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+  await until(() => p.locator("#task-OPEN_LONG .warn-note").count().then((n) => n === 1));
+  const fallbackNote = await p.locator("#task-OPEN_LONG .warn-note").textContent();
+  ok("兜底打开文件夹后显式标记未选中文件，不伪装成定位成功",
+    fallbackNote.includes("已打开所在文件夹，但未能选中 PDF") &&
+    await p.evaluate(() => window.__settingsMock.calls.some((c) => c.method === "open-fallback-dir")));
+
+  // 4) 点击同一张卡的「打开文件夹」成功，不得错误清除 PDF 未选中警告；仅同一 PDF 定位成功才清除
+  await p.evaluate(() => { window.__settingsMock.locateResult = null; });
+  await p.locator("#task-OPEN_LONG button", { hasText: "打开文件夹" }).click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.some((c) => c.method === "locate-path" && c.kind === "dir")));
+  ok("打开普通文件夹不会错误清除 PDF 定位降级警告",
+    await p.locator("#task-OPEN_LONG .warn-note").count() === 1 &&
+    (await p.locator("#task-OPEN_LONG .warn-note").textContent()).includes("未能选中 PDF"));
+
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#task-OPEN_LONG .warn-note").count().then((n) => n === 0));
+  ok("同一成品 PDF 再次精准定位成功后才自动清除降级提示", true);
+
+  // 5) 定位在途期间刷新队列重建按钮后再点，不会发出重复请求，且不锁死移除等其他按钮
+  await p.evaluate(() => {
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = () => new Promise((resolve) => {
+      window.__resolveSlowLocate = () => resolve({ status: "ok", kind: "file", path: "slow" });
+    });
+  });
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path").length === 1));
+  await p.evaluate(() => renderQueue());
+  await until(() => p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).count().then((n) => n === 1));
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  const removeBtnDisabled = await p.locator("#task-OPEN_NORMAL button", { hasText: "移除" }).isDisabled();
+  ok("队列刷新重建按钮后在途防连点仍生效，且不锁死其他操作按钮",
+    await p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path").length === 1) &&
+    !removeBtnDisabled);
+  await p.evaluate(() => { window.__resolveSlowLocate?.(); window.__settingsMock.locateResult = null; });
+  await until(() => p.evaluate(() => !openPathInFlight));
+
+  // 6) 兜底打开在途时任务被重跑，迟到结果不得污染新轮次卡片
+  await p.evaluate(({ normalOut }) => {
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => ({
+      status: "select_failed",
+      kind: "file",
+      path: target,
+      fallback_dir: `${normalOut.replace(/\\[^\\]+$/, "")}`,
+      message: "SHOpenFolderAndSelectItems 失败 (HRESULT=0x80070002)",
+    });
+    window.__settingsMock.fallbackDirResult = (dirPath, targetFile) => new Promise((resolve) => {
+      window.__resolveLateFallback = () => resolve({
+        status: "opened_folder_only",
+        kind: "dir",
+        path: dirPath,
+        message: "已打开所在文件夹，但未能选中目标文件",
+      });
+    });
+  }, { normalOut });
+  await p.locator("#task-OPEN_NORMAL button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  await p.locator("#modal-btns button", { hasText: "打开所在文件夹" }).click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.some((c) => c.method === "open-fallback-dir")));
+  // 兜底仍在途时用户点击「重跑」，随后旧兜底迟到完成
+  await p.locator("#task-OPEN_NORMAL button", { hasText: "重跑" }).click();
+  await until(() => p.evaluate(() => MOCK_TASKS.find((t) => t.id === "OPEN_NORMAL")?.status === "等待"));
+  await p.evaluate(() => {
+    window.__resolveLateFallback?.();
+    window.__settingsMock.locateResult = null;
+    window.__settingsMock.fallbackDirResult = null;
+  });
+  await until(() => p.evaluate(() => !openPathInFlight));
+  ok("定位兜底未结束时重跑任务，迟到结果不会污染重跑后的卡片",
+    await p.locator("#task-OPEN_NORMAL .warn-note").count() === 0);
+
+  // 6b) 兜底打开在途时任务被移除，迟到结果不会残留或重新写入 openNotices
+  await p.evaluate(({ longOut }) => {
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => ({
+      status: "select_failed",
+      kind: "file",
+      path: target,
+      fallback_dir: `${longOut.replace(/\\[^\\]+$/, "")}`,
+      message: "SHOpenFolderAndSelectItems 失败 (HRESULT=0x80070002)",
+    });
+    window.__settingsMock.fallbackDirResult = (dirPath) => new Promise((resolve) => {
+      window.__resolveRemovedFallback = () => resolve({
+        status: "opened_folder_only",
+        kind: "dir",
+        path: dirPath,
+        message: "已打开所在文件夹，但未能选中目标文件",
+      });
+    });
+  }, { longOut });
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  await p.locator("#modal-btns button", { hasText: "打开所在文件夹" }).click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.some((c) => c.method === "open-fallback-dir")));
+  await p.locator("#task-OPEN_LONG button", { hasText: "移除" }).click();
+  await until(() => p.locator("#task-OPEN_LONG").count().then((n) => n === 0));
+  await p.evaluate(() => {
+    window.__resolveRemovedFallback?.();
+    window.__settingsMock.locateResult = null;
+    window.__settingsMock.fallbackDirResult = null;
+  });
+  await until(() => p.evaluate(() => !openPathInFlight));
+  ok("定位兜底未结束时移除任务，迟到结果不会重新写入 openNotices",
+    await p.evaluate(() => !openNotices["OPEN_LONG"]));
+
+  // 6c) 定位在途期间用户移除卡片，随后旧定位返回 select_failed：不得弹旧弹窗，也不得触发兜底
+  await p.evaluate(({ longOut, longDir }) => {
+    MOCK_TASKS.unshift({
+      id: "OPEN_STALE_LOCATE", code: "Q002", kind: "pdf", source_lang: "en",
+      source_path: "D:\\Demo\\Quantum2.pdf", status: "完成", stage: "完成",
+      done: 10, total: 10, failed: 0, refs_kept: 0,
+      out_pdf: longOut, zh_md: "", work_dir: longDir, err: "",
+    });
+    renderQueue();
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => new Promise((resolve) => {
+      window.__resolveStaleLocateFail = () => resolve({
+        status: "select_failed",
+        kind: "file",
+        path: target,
+        fallback_dir: `${longOut.replace(/\\[^\\]+$/, "")}`,
+        message: "SHOpenFolderAndSelectItems 失败 (HRESULT=0x80070002)",
+      });
+    });
+  }, { longOut, longDir });
+  await until(() => p.locator("#task-OPEN_STALE_LOCATE").count().then((n) => n === 1));
+  await p.locator("#task-OPEN_STALE_LOCATE button", { hasText: "中文 PDF" }).click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.some((c) => c.method === "locate-path")));
+  await p.locator("#task-OPEN_STALE_LOCATE button", { hasText: "移除" }).click();
+  await until(() => p.locator("#task-OPEN_STALE_LOCATE").count().then((n) => n === 0));
+  await p.evaluate(() => {
+    window.__resolveStaleLocateFail?.();
+    window.__settingsMock.locateResult = null;
+  });
+  await until(() => p.evaluate(() => !openPathInFlight));
+  ok("定位在途时移除卡片，迟到的失败结果不弹旧弹窗且不发起兜底",
+    await p.locator("#modal-scrim").isHidden() &&
+    await p.evaluate(() => !window.__settingsMock.calls.some((c) => c.method === "open-fallback-dir")));
+
+  // 6d) 失败弹窗出现后、点击确认前任务被重跑，点击「打开所在文件夹」不得启动旧目录兜底
+  await p.evaluate(({ longOut, longDir }) => {
+    MOCK_TASKS.unshift({
+      id: "OPEN_STALE_MODAL", code: "Q003", kind: "pdf", source_lang: "en",
+      source_path: "D:\\Demo\\Quantum3.pdf", status: "完成", stage: "完成",
+      done: 10, total: 10, failed: 0, refs_kept: 0,
+      out_pdf: longOut, zh_md: "", work_dir: longDir, err: "",
+    });
+    renderQueue();
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => ({
+      status: "select_failed",
+      kind: "file",
+      path: target,
+      fallback_dir: `${longOut.replace(/\\[^\\]+$/, "")}`,
+      message: "SHOpenFolderAndSelectItems 失败 (HRESULT=0x80070002)",
+    });
+  }, { longOut, longDir });
+  await until(() => p.locator("#task-OPEN_STALE_MODAL").count().then((n) => n === 1));
+  await p.locator("#task-OPEN_STALE_MODAL button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  // 模拟弹窗展示期间任务状态在后台发生重跑变化
+  await p.evaluate(async () => {
+    await App.QueueRetry("OPEN_STALE_MODAL");
+    renderQueue();
+  });
+  await until(() => p.evaluate(() => latestTasks.get("OPEN_STALE_MODAL")?.status === "等待"));
+  await p.locator("#modal-btns button", { hasText: "打开所在文件夹" }).click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+  await until(() => p.evaluate(() => !openPathInFlight));
+  ok("确认兜底前任务已重跑时，不再启动旧目录打开操作",
+    await p.evaluate(() => !window.__settingsMock.calls.some((c) => c.method === "open-fallback-dir")));
+
+  // 6e) 定位在途期间点击「清理已完成」且后端尚未回复：迟到失败不弹旧窗，等待清理期间也不允许受影响卡片发起新定位，等待中任务不受影响
+  await p.evaluate(({ longOut, longDir }) => {
+    MOCK_TASKS.splice(0, MOCK_TASKS.length,
+      {
+        id: "OPEN_CLEAR_RACE", code: "Q004", kind: "pdf", source_lang: "en",
+        source_path: "D:\\Demo\\Quantum4.pdf", status: "完成", stage: "完成",
+        done: 10, total: 10, failed: 0, refs_kept: 0,
+        out_pdf: longOut, zh_md: "", work_dir: longDir, err: "",
+      },
+      {
+        id: "OPEN_KEEP_PENDING", code: "Q005", kind: "md", source_lang: "en",
+        source_path: "D:\\Demo\\KeepPending.md", status: "等待", stage: "待开始",
+        done: 0, total: 0, failed: 0, refs_kept: 0,
+        out_pdf: "", zh_md: "", work_dir: "", err: "",
+      },
+    );
+    renderQueue();
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => new Promise((resolve) => {
+      window.__resolveClearRaceLocate = () => resolve({
+        status: "select_failed",
+        kind: "file",
+        path: target,
+        fallback_dir: `${longOut.replace(/\\[^\\]+$/, "")}`,
+        message: "SHOpenFolderAndSelectItems 失败 (HRESULT=0x80070002)",
+      });
+    });
+    window.__settingsMock.clearFinished = () => new Promise((resolve) => {
+      window.__resolveClearFinished = () => {
+        const kept = MOCK_TASKS.filter((t) => t.status !== "完成" && t.status !== "失败");
+        MOCK_TASKS.splice(0, MOCK_TASKS.length, ...kept);
+        resolve(kept);
+      };
+    });
+  }, { longOut, longDir });
+  await until(() => p.locator("#task-OPEN_CLEAR_RACE").count().then((n) => n === 1));
+  await p.locator("#task-OPEN_CLEAR_RACE button", { hasText: "中文 PDF" }).click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path").length === 1));
+  await p.locator("#btn-clear-finished").click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.some((c) => c.method === "clear-finished")));
+  // 清理 RPC 尚未回复时，旧定位返回 select_failed：不得弹旧弹窗
+  await p.evaluate(() => {
+    window.__resolveClearRaceLocate?.();
+    window.__settingsMock.locateResult = null;
+  });
+  await until(() => p.evaluate(() => !openPathInFlight || !document.getElementById("modal-scrim").hidden));
+  const modalStillHiddenDuringClear = await p.locator("#modal-scrim").isHidden();
+  // 清理 RPC 仍未回复时，再次点击受影响卡片的「中文 PDF」：不得发起新的定位请求
+  let noNewLocateWhileClearing = false;
+  if (modalStillHiddenDuringClear) {
+    await p.locator("#task-OPEN_CLEAR_RACE button", { hasText: "中文 PDF" }).click();
+    noNewLocateWhileClearing = await p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path").length === 1);
+  }
+  // 放行清理完成后，已完成卡片消失、等待中任务完好保留
+  await p.evaluate(() => {
+    window.__resolveClearFinished?.();
+    window.__settingsMock.clearFinished = null;
+  });
+  await until(() => p.locator("#task-OPEN_CLEAR_RACE").count().then((n) => n === 0));
+  ok("清理已完成在途时拦截迟到失败弹窗、阻止重复发起定位，且不影响等待中任务",
+    modalStillHiddenDuringClear &&
+    noNewLocateWhileClearing &&
+    await p.locator("#task-OPEN_KEEP_PENDING").count() === 1 &&
+    await p.evaluate(() => !window.__settingsMock.calls.some((c) => c.method === "open-fallback-dir")));
+
+  // 6f) 连续点击两次「清理已完成」：只发一次在途清理请求，保护不会因重入提前解除
+  await p.evaluate(({ longOut, longDir }) => {
+    MOCK_TASKS.splice(0, MOCK_TASKS.length,
+      {
+        id: "OPEN_CLEAR_DOUBLE", code: "Q006", kind: "pdf", source_lang: "en",
+        source_path: "D:\\Demo\\Quantum6.pdf", status: "完成", stage: "完成",
+        done: 10, total: 10, failed: 0, refs_kept: 0,
+        out_pdf: longOut, zh_md: "", work_dir: longDir, err: "",
+      },
+      {
+        id: "OPEN_KEEP_PENDING", code: "Q005", kind: "md", source_lang: "en",
+        source_path: "D:\\Demo\\KeepPending.md", status: "等待", stage: "待开始",
+        done: 0, total: 0, failed: 0, refs_kept: 0,
+        out_pdf: "", zh_md: "", work_dir: "", err: "",
+      },
+    );
+    renderQueue();
+    window.__settingsMock.calls.length = 0;
+    window.__clearDoubleResolvers = [];
+    window.__settingsMock.clearFinished = () => new Promise((resolve, reject) => {
+      window.__clearDoubleResolvers.push({
+        resolve: () => {
+          const kept = MOCK_TASKS.filter((t) => t.status !== "完成" && t.status !== "失败");
+          MOCK_TASKS.splice(0, MOCK_TASKS.length, ...kept);
+          resolve(kept);
+        },
+        reject: () => reject(new Error("simulated first clear error")),
+      });
+    });
+  }, { longOut, longDir });
+  await until(() => p.locator("#task-OPEN_CLEAR_DOUBLE").count().then((n) => n === 1));
+  await p.locator("#btn-clear-finished").click();
+  await until(() => p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "clear-finished").length === 1));
+  await p.locator("#btn-clear-finished").click();
+  const clearDoubleCallCount = await p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "clear-finished").length);
+  // 若存在第二次重入请求，模拟第一次先结束而第二次仍在途，验证保护是否提前解除
+  if (clearDoubleCallCount > 1) {
+    await p.evaluate(() => { window.__clearDoubleResolvers.shift()?.reject(); });
+    await p.waitForTimeout(30);
+  }
+  const stillProtectedDuringClear = await p.evaluate(() => clearingTaskIds.has("OPEN_CLEAR_DOUBLE"));
+  await p.locator("#task-OPEN_CLEAR_DOUBLE button", { hasText: "中文 PDF" }).click();
+  const noLocateDuringDoubleClear = await p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path").length === 0);
+  await p.evaluate(() => {
+    while (window.__clearDoubleResolvers.length) window.__clearDoubleResolvers.shift()?.resolve();
+    window.__settingsMock.clearFinished = null;
+  });
+  await until(() => p.locator("#task-OPEN_CLEAR_DOUBLE").count().then((n) => n === 0));
+  ok("连续点击两次清理已完成只发一次请求且保护不提前解除",
+    clearDoubleCallCount === 1 &&
+    stillProtectedDuringClear &&
+    noLocateDuringDoubleClear &&
+    await p.locator("#task-OPEN_KEEP_PENDING").count() === 1);
+
+  // 6g) 清理已完成已回复、但异步队列刷新延迟落地：旧 DOM 卡片点击不得发起定位，且早先滞后的列表快照不得回写覆盖
+  await p.evaluate(({ longOut, longDir }) => {
+    MOCK_TASKS.splice(0, MOCK_TASKS.length,
+      {
+        id: "OPEN_CLEAR_DELAYED", code: "Q007", kind: "pdf", source_lang: "en",
+        source_path: "D:\\Demo\\Quantum7.pdf", status: "完成", stage: "完成",
+        done: 10, total: 10, failed: 0, refs_kept: 0,
+        out_pdf: longOut, zh_md: "", work_dir: longDir, err: "",
+      },
+      {
+        id: "OPEN_KEEP_PENDING", code: "Q005", kind: "md", source_lang: "en",
+        source_path: "D:\\Demo\\KeepPending.md", status: "等待", stage: "待开始",
+        done: 0, total: 0, failed: 0, refs_kept: 0,
+        out_pdf: "", zh_md: "", work_dir: "", err: "",
+      },
+    );
+    renderQueue();
+  }, { longOut, longDir });
+  await until(() => p.locator("#task-OPEN_CLEAR_DELAYED").count().then((n) => n === 1));
+  await p.evaluate(() => {
+    window.__settingsMock.calls.length = 0;
+    const staleSnapshot = JSON.parse(JSON.stringify(MOCK_TASKS));
+    window.__queueListCalls = [];
+    window.__settingsMock.queueList = () => new Promise((resolve) => {
+      window.__queueListCalls.push({
+        resolveStale: () => resolve(staleSnapshot),
+        resolveCurrent: () => resolve(MOCK_TASKS),
+      });
+    });
+    // 先发起一次将在清理之后才返回的旧刷新，验证 queueReqSeq 顺序保护不被破坏
+    renderQueue();
+  });
+  await until(() => p.evaluate(() => window.__queueListCalls.length === 1));
+  await p.locator("#btn-clear-finished").click();
+  // 等待清理 RPC 已返回且触发了清理后的新一次 renderQueue()，但 QueueList 尚未落地（旧卡片仍在 DOM）
+  await until(() => p.evaluate(() => window.__queueListCalls.length === 2));
+  await p.waitForTimeout(30);
+  // 此时点击仍在 DOM 中的已删除卡片「中文 PDF」：不得发起新的定位请求
+  await p.locator("#task-OPEN_CLEAR_DELAYED button", { hasText: "中文 PDF" }).click();
+  const noLocateBeforeDelayedRefresh = await p.evaluate(() => window.__settingsMock.calls.filter((c) => c.method === "locate-path").length === 0);
+  // 先放行清理后的最新列表，再放行早先的旧快照：已删除卡片不得被旧快照回写回来
+  await p.evaluate(() => {
+    window.__settingsMock.queueList = null;
+    window.__queueListCalls[1].resolveCurrent();
+  });
+  await until(() => p.locator("#task-OPEN_CLEAR_DELAYED").count().then((n) => n === 0));
+  await p.evaluate(() => {
+    window.__queueListCalls[0].resolveStale();
+  });
+  await p.waitForTimeout(30);
+  ok("清理回复后异步刷新延迟落地时拦截旧卡片定位，且旧队列快照不回写",
+    noLocateBeforeDelayedRefresh &&
+    await p.locator("#task-OPEN_CLEAR_DELAYED").count() === 0 &&
+    await p.locator("#task-OPEN_KEEP_PENDING").count() === 1);
+
+  // 7) Shell 超时与后端在途 busy 均返回独立提示，不诱导立即二次打开文件夹
+  await p.evaluate(({ longOut, longDir }) => {
+    MOCK_TASKS.unshift({
+      id: "OPEN_LONG", code: "Q001", kind: "pdf", source_lang: "en",
+      source_path: "D:\\Demo\\Quantum.pdf", status: "完成", stage: "完成",
+      done: 10, total: 10, failed: 0, refs_kept: 0,
+      out_pdf: longOut, zh_md: "", work_dir: longDir, err: "",
+    });
+    renderQueue();
+    window.__settingsMock.calls.length = 0;
+    window.__settingsMock.locateResult = (target) => ({
+      status: "timeout",
+      kind: "file",
+      path: target,
+      message: "系统资源管理器响应较慢（超过 10s），操作仍在后台进行中且结果暂未确认",
+    });
+  }, { longOut, longDir });
+  await until(() => p.locator("#task-OPEN_LONG").count().then((n) => n === 1));
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  ok("Shell 超时返回「仍在处理中」提示且不诱导重复打开文件夹",
+    (await p.locator("#modal-title").textContent()) === "资源管理器仍在处理中" &&
+    await p.locator("#modal-btns button").count() === 1);
+  await p.locator("#modal-btns button").first().click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+
+  await p.evaluate(() => {
+    window.__settingsMock.locateResult = (target) => ({
+      status: "busy",
+      kind: "file",
+      path: target,
+      message: "上一次资源管理器定位仍在进行中，请稍候后再试",
+    });
+  });
+  await p.locator("#task-OPEN_LONG button", { hasText: "中文 PDF" }).click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  ok("后端在途门禁返回 busy 时提示上一次定位仍在进行中",
+    (await p.locator("#modal-title").textContent()) === "上一次定位仍在进行中" &&
+    await p.locator("#modal-btns button").count() === 1);
+  await p.locator("#modal-btns button").first().click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+
+  // 8) 设置页区分「非法相对路径」与「目录尚未创建」
+  await p.click('.nav-item[data-view="settings"]');
+  await until(() => p.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
+  await p.fill("#cfg-outdir", "D:folder");
+  await p.evaluate(() => {
+    window.__settingsMock.locateResult = (target) => ({
+      status: "invalid_path",
+      kind: "dir",
+      path: target,
+      message: "路径格式不正确，请填写完整的绝对路径（例如 D:\\目录）",
+    });
+  });
+  await p.click("#btn-outdir-open");
+  await until(() => p.locator("#modal-scrim").isVisible());
+  const invalidTitle = await p.locator("#modal-title").textContent();
+  const invalidBody = await p.locator("#modal-box").textContent();
+  ok("设置页相对路径明确提示格式不正确，不混成目录尚未创建",
+    invalidTitle === "归档路径格式不正确" && !invalidBody.includes("首次处理文献时自动建立"));
+  await p.locator("#modal-btns button").first().click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+
+  await p.fill("#cfg-outdir", "D:\\Demo\\MissingOutDir");
+  await p.evaluate(() => {
+    window.__settingsMock.locateResult = (target) => ({
+      status: "missing",
+      kind: "dir",
+      path: target,
+      message: "目标文件夹不存在或已被移动",
+    });
+  });
+  await p.click("#btn-outdir-open");
+  await until(() => p.locator("#modal-scrim").isVisible());
+  ok("设置页打开不存在绝对目录时明确提示目录尚未创建", (await p.locator("#modal-title").textContent()) === "目录尚未创建");
+  await p.locator("#modal-btns button").first().click();
+  await until(() => p.locator("#modal-scrim").isHidden());
+
+  ok("成品定位交互回归无运行时错误", errors.length === 0, errors.join(" | "));
   await p.close();
 }
 

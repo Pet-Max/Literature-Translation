@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strings"
 	"time"
 
@@ -66,9 +65,9 @@ type Pipeline struct {
 	// 创建时 Cfg 为 nil、由 PrepareTask 填充）——若用捕获 cfg 的闭包，
 	// 任务里拿到的就是 nil，实机曾触发（invalid memory address）。
 	// 测试注入打印器以模拟打印过程中输入变化或写盘失败。
-	printPDFFn   func(context.Context, string, string, string, string, func(string)) (string, error)
-	parseOneFn   func(ctx context.Context, pdfPath, workDir string, onState func(string)) (*mineru.Result, error)
-	parseBatchFn func(ctx context.Context, pdfPaths []string, workDir string, onState func(idx int, state string)) ([]*mineru.Result, []error, error)
+	printMarkdownFn func(context.Context, string, string, string, export.MarkdownOptions, func(string)) (export.ExportReport, error)
+	parseOneFn      func(ctx context.Context, pdfPath, workDir string, onState func(string)) (*mineru.Result, error)
+	parseBatchFn    func(ctx context.Context, pdfPaths []string, workDir string, onState func(idx int, state string)) ([]*mineru.Result, []error, error)
 }
 
 // New 创建进程内编排器；
@@ -123,7 +122,7 @@ type Result struct {
 	Warnings       []string         `json:"warnings"`
 }
 
-// Check 预检：配置完整性 + 内置 Go 引擎自检 + Edge。
+// Check 预检：配置完整性、内置 Go 引擎及所选导出方式的运行依赖。
 func (p *Pipeline) Check() error {
 	for _, m := range p.Cfg.ValidateAndReport() {
 		p.warnf("%s", m)
@@ -132,6 +131,19 @@ func (p *Pipeline) Check() error {
 		return fmt.Errorf("引擎自检失败: %v", err)
 	}
 	p.logf("引擎: OK（内置 Go 引擎）")
+	engineName, err := export.ResolveEngine(p.Cfg.Export.Engine)
+	if err != nil {
+		return err
+	}
+	if engineName == export.EngineWebView2 {
+		v, err := export.WebView2Version()
+		if err != nil {
+			return fmt.Errorf("WebView2 Runtime不可用（不会自动下载）: %w", err)
+		}
+		p.logf("WebView2 Runtime: %s（打印接口将在导出工人中实测）", v)
+		p.logf("✓ 预检完成")
+		return nil
+	}
 	browser, err := export.FindBrowser()
 	if err != nil {
 		return err
@@ -528,7 +540,7 @@ func (p *Pipeline) ExportMD(ctx context.Context, mdPath, outPDF string, toc, two
 
 // ExportMDPlan 归档体系的仅排版导出（中文 MD → 04_zh_pdf/<原名>.pdf）。
 // 将源 Markdown 和引用的图片复制到 03_zh_md，从归档目录读取资源。
-// 不启动翻译引擎，使用 Edge 或 Chrome 打印 PDF。
+// 不启动翻译引擎，按当前配置的导出方式打印 PDF。
 func (p *Pipeline) ExportMDPlan(ctx context.Context, mdPath string, plan *ArchivePlan) (*Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -581,7 +593,7 @@ func (p *Pipeline) ExportMDPlan(ctx context.Context, mdPath string, plan *Archiv
 // 返回值三态：
 //   - attempted=false：守卫未过（原因经 reason 返回并写日志），调用方回退全流程；
 //   - (res, true, "", nil)：已短路导出成功；
-//   - (nil, true, "", err)：短路导出本身失败——多为确定性错误（KaTeX/Edge），
+//   - (nil, true, "", err)：短路导出本身失败（如公式排版或 PDF 打印导出异常），
 //     自动回退全流程只会白烧配额，调用方应按任务失败处理；
 //     用户可删除归档 03_zh_md 译文后重试来强制全流程。
 //
@@ -668,10 +680,8 @@ type zhTarget struct {
 	Title  string // 文档标题（无一级标题时的回退）
 }
 
-// export 排版渲染 + Edge 打印。渲染结果经 /__final 内存路由提供给无头
-// 浏览器，不落盘、不污染用户的文档文件夹。预算 15 分钟 = 整本直出 6 分钟
-// + 分段打印回退余量；超时派生自任务 ctx（此前用 Background，任务取消
-// 拦不住导出）。
+// export 在独立工人中完成结构修复、分段打印与合并。工人链受统一预算（HTML 180秒、Markdown 1800秒）
+// 及任务取消约束，HTML写入归属可验证的临时目录；发布前复检输入。
 func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC, useTwo bool, validate func(context.Context) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -681,92 +691,71 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 	}
 	p.stage("排版中")
 	cfg := p.Cfg
-	mdBytes, err := os.ReadFile(t.MDPath)
+	engineName, err := export.ResolveEngine(cfg.Export.Engine)
 	if err != nil {
-		return "", fmt.Errorf("读取译文 Markdown 失败: %w", err)
+		return "", err
 	}
-	if norm, nst := repair.NormalizeStructure(string(mdBytes)); norm != string(mdBytes) {
-		mdBytes = []byte(norm)
-		if nst.Tables+nst.Syms+nst.SupSub > 0 {
-			p.logf("排版前结构还原：表格 %d，公式 %d，上下标 %d", nst.Tables, nst.Syms, nst.SupSub)
-		}
-	}
-	htmlDoc, buildStats := render.BuildWithStats(string(mdBytes), render.Options{
-		Title:       t.Title,
-		FontCSS:     fontStack(cfg),
-		UserFontCSS: userFontCSS(cfg),
-		EnBg:        cfg.Export.EnBg,
-		ZhBg:        cfg.Export.ZhBg,
-		TOC:         useTOC,
-		TwoColumn:   useTwo,
-	})
-	if buildStats.RawHTMLOmitted > 0 {
-		p.warnf("排版检测到 %d 处原始 HTML 标签未能直接渲染（已安全过滤）", buildStats.RawHTMLOmitted)
-	}
-	// 透明性：清洗命中必须可观察。干净文档零命中不产生任何日志；
-	// 干净书大量命中即说明管线自身（如合并缝合）出了损伤。
-	// 两个口径：Affected=受影响公式数；命中次数=规则触发次数，一条
-	// 公式可同时命中多条规则，故命中次数可能大于公式数。
-	if buildStats.Affected > 0 {
-		total := 0
-		parts := make([]string, 0, len(buildStats.Fixes))
-		for k, v := range buildStats.Fixes {
-			total += v
-			parts = append(parts, fmt.Sprintf("%s×%d", k, v))
-		}
-		sort.Strings(parts)
-		p.warnf("公式修复 %d 处（规则命中 %d 次：%s）",
-			buildStats.Affected, total, strings.Join(parts, "、"))
-	}
-	p.logf("排版渲染完成，Edge 打印 PDF …")
-	// 导出总预算（整本直出 + 分段打印回退）；超时派生自任务 ctx，保证任务取消能及时中止导出。
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
-	defer cancel()
 	fontsDir := p.fontsDir
 	if fontsDir == "" {
 		fontsDir, _ = fonts.Dir()
 	}
-	// 浏览器启动类故障在 printWithRetry 里自动重试；整本直出的打印规模
-	// 类失败（生成崩溃/超时）转分段打印回退——超大文档分段渲染打印更稳定
-	if err := os.MkdirAll(filepath.Dir(outPDF), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(outPDF), 0755); err != nil {
 		return "", err
 	}
 	stagingDir, err := os.MkdirTemp(filepath.Dir(outPDF), ".lit-print-*")
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(stagingDir)
-	stagedPDF := filepath.Join(stagingDir, "result.pdf")
-	_, err = p.printWithRetry(ctx, t.Dir, htmlDoc, stagedPDF, fontsDir)
-	if err != nil && export.IsPrintScaleErr(err) && ctx.Err() == nil && len(mdBytes) > chunkTargetBytes {
-		chunks := splitMarkdownChunks(string(mdBytes), chunkTargetBytes, chunkMaxCount)
-		if len(chunks) > 1 {
-			p.warnf("整本打印未成功（%v）——改用分段打印合并", err)
-			err = p.chunkedExport(ctx, chunks, t, stagedPDF, cfg, useTOC, useTwo, fontsDir, htmlDoc)
+	defer func() {
+		if err := os.RemoveAll(stagingDir); err != nil {
+			p.warnf("本次PDF暂存目录未清理：%s（%v）", stagingDir, err)
 		}
+	}()
+	staged := filepath.Join(stagingDir, "result.pdf")
+	seenWarnings := map[string]bool{}
+	forward := func(level, message string) {
+		if level == "warn" {
+			if seenWarnings[message] {
+				return
+			}
+			seenWarnings[message] = true
+			p.warnf("%s", message)
+		} else if level == "error" {
+			if p.CB.Log != nil {
+				p.CB.Log("error", message)
+			}
+		} else {
+			p.logf("%s", message)
+		}
+	}
+	printer := p.printMarkdownFn
+	if printer == nil {
+		printer = export.PrintMarkdown
+	}
+	report, err := printer(ctx, t.MDPath, t.Dir, staged, export.MarkdownOptions{
+		Engine: engineName, UserFontsDir: fontsDir, OnLog: forward,
+		Render: render.Options{Title: t.Title, FontCSS: fontStack(cfg), UserFontCSS: userFontCSS(cfg), EnBg: cfg.Export.EnBg, ZhBg: cfg.Export.ZhBg, TOC: useTOC, TwoColumn: useTwo},
+	}, func(s string) { p.logf("%s", s) })
+	for _, message := range report.Warnings {
+		forward("warn", message)
 	}
 	if err != nil {
 		return "", err
 	}
-	finalPath, err := publishPDF(ctx, stagedPDF, outPDF, validate)
+	if !report.FormulaErrorsKnown {
+		forward("warn", "导出器未返回完整公式错误统计，请检查成品")
+	} else if report.FormulaErrors > 0 {
+		p.warnf("导出完成，但有%d条公式显示错误提示，请检查原稿和成品", report.FormulaErrors)
+	}
+	finalPath, err := publishPDF(ctx, staged, outPDF, validate)
 	if err != nil {
 		return "", err
 	}
 	p.logf("✓ 成品：%s", finalPath)
 	if finalPath != outPDF {
-		p.warnf("原目标文件被占用（可能正被阅读器打开），已另存为新文件")
+		p.warnf("原目标文件被占用，已另存为新文件")
 	}
 	return finalPath, nil
-}
-
-// isBrowserLaunchErr 识别无头浏览器启动阶段的瞬时故障：进程未及打印
-// DevTools 端点就退出（chrome failed to start），或 20 秒内没等到端点
-// （websocket url timeout reached）。错误文案与 chromedp 版本耦合，
-// 升级其版本时需核对。
-func isBrowserLaunchErr(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "chrome failed to start") ||
-		strings.Contains(msg, "websocket url timeout reached")
 }
 
 func glossaryPairs(cfg *config.Config) [][]string {

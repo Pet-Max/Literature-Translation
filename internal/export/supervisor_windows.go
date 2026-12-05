@@ -1,0 +1,693 @@
+//go:build windows
+
+package export
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const maxWorkerLog = 256 << 10
+
+var (
+	exportSlot            = make(chan struct{}, 1)
+	cleanupBlocked        atomic.Bool
+	checkExportMemoryFn   = checkExportMemory
+	browserStartupTimeout = 30 * time.Second
+)
+
+type memoryStatus struct {
+	Length, Load                                                                                         uint32
+	TotalPhys, AvailPhys, TotalPageFile, AvailPageFile, TotalVirtual, AvailVirtual, AvailExtendedVirtual uint64
+}
+
+var globalMemoryStatusEx = windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalMemoryStatusEx")
+
+func checkExportMemory() error {
+	m := memoryStatus{}
+	m.Length = uint32(unsafe.Sizeof(m))
+	ok, _, err := globalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&m)))
+	if ok == 0 {
+		return fmt.Errorf("无法读取系统内存状态: %w", err)
+	}
+	if m.AvailPhys < 2<<30 || m.AvailPageFile < 1<<30 {
+		return fmt.Errorf("资源保护中止：可用物理内存 %.2f GiB，可用提交额度 %.2f GiB", float64(m.AvailPhys)/(1<<30), float64(m.AvailPageFile)/(1<<30))
+	}
+	return nil
+}
+
+type jobAccounting struct {
+	TotalUserTime, TotalKernelTime, ThisPeriodUserTime, ThisPeriodKernelTime int64
+	PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses         uint32
+}
+
+func newExportJob() (windows.Handle, error) {
+	h, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	_, err = windows.SetInformationJobObject(h, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits)))
+	if err != nil {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	return h, nil
+}
+
+func activeJobProcesses(job windows.Handle) (uint32, error) {
+	var a jobAccounting
+	err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation, uintptr(unsafe.Pointer(&a)), uint32(unsafe.Sizeof(a)), nil)
+	return a.ActiveProcesses, err
+}
+
+func waitEmptyJob(job windows.Handle, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
+	for {
+		n, err := activeJobProcesses(job)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("仍有 %d 个任务所属进程", n)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+type boundedOutput struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if n >= maxWorkerLog {
+		b.data = append(b.data[:0], p[n-maxWorkerLog:]...)
+	} else {
+		if len(b.data)+n > maxWorkerLog {
+			b.data = append(b.data[:0], b.data[len(b.data)+n-maxWorkerLog:]...)
+		}
+		b.data = append(b.data, p...)
+	}
+	return n, nil
+}
+func (b *boundedOutput) String() string { b.mu.Lock(); defer b.mu.Unlock(); return string(b.data) }
+
+type eventOutput struct {
+	mu          sync.Mutex
+	pending     []byte
+	final       *workerEvent
+	protocolErr error
+	ready       atomic.Bool
+	logf        func(string)
+	onLog       func(string, string)
+	job         windows.Handle
+}
+
+func (e *eventOutput) Write(p []byte) (int, error) {
+	e.mu.Lock()
+	var logs []workerEvent
+	defer func() {
+		e.mu.Unlock()
+		for _, event := range logs {
+			if e.onLog != nil {
+				e.onLog(event.Level, event.Message)
+			} else if e.logf != nil {
+				e.logf(event.Message)
+			}
+		}
+	}()
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			i = len(p) - 1
+		}
+		end := i + 1
+		if len(e.pending)+end > 64<<10 {
+			e.protocolErr = errors.New("工人协议单行超出64 KiB")
+			e.pending = nil
+			return n, nil
+		}
+		e.pending = append(e.pending, p[:end]...)
+		p = p[end:]
+		if e.pending[len(e.pending)-1] != '\n' {
+			continue
+		}
+		var event workerEvent
+		if err := json.Unmarshal(e.pending, &event); err != nil {
+			e.protocolErr = fmt.Errorf("工人返回无效JSON: %w", err)
+		} else {
+			switch event.Type {
+			case "log":
+				if event.Level == "" {
+					event.Level = "info"
+				}
+				if event.Level != "info" && event.Level != "warn" && event.Level != "error" {
+					e.protocolErr = errors.New("工人日志级别无效")
+				} else {
+					logs = append(logs, event)
+				}
+			case "browser-ready":
+				if err := verifyBrowserJob(e.job, event.PID); err != nil {
+					e.protocolErr = err
+				} else {
+					e.ready.Store(true)
+				}
+			case "result":
+				if e.final != nil {
+					e.protocolErr = errors.New("工人重复返回完成结果")
+				} else {
+					copy := event
+					e.final = &copy
+				}
+			default:
+				e.protocolErr = fmt.Errorf("未知工人事件 %q", event.Type)
+			}
+		}
+		e.pending = nil
+	}
+	return n, nil
+}
+
+// selectSupervisorTickCause 按严重度裁决同一监控周期内的停止原因：
+// 资源保护、主动取消/超时与协议异常均不得被 30 秒启动超时覆盖为可重试错误。
+func selectSupervisorTickCause(ctxErr, memErr, protocolErr error, browserStartup, ready bool, elapsed, startupBudget time.Duration) error {
+	switch {
+	case memErr != nil:
+		return memErr
+	case ctxErr != nil:
+		return ctxErr
+	case protocolErr != nil:
+		return protocolErr
+	case browserStartup && !ready && elapsed > startupBudget:
+		return &browserStartupError{errors.New("WebView2初始化超时（30秒）")}
+	default:
+		return nil
+	}
+}
+
+// runOwnedCommand is also exercised by the test host with gated fake workers.
+// Job ownership is established BEFORE sending GO; no PID/name based tree killing.
+func runOwnedCommand(ctx context.Context, args []string, browserStartup bool, logf func(string), onLog ...func(string, string)) (ExportReport, error) {
+	var report ExportReport
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
+	if err := checkExportMemoryFn(); err != nil {
+		return report, err
+	}
+	job, err := newExportJob()
+	if err != nil {
+		return report, fmt.Errorf("无法创建导出进程组: %w", err)
+	}
+	defer windows.CloseHandle(job)
+	exe, err := os.Executable()
+	if err != nil {
+		return report, err
+	}
+	cmd := exec.Command(exe, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.WaitDelay = 2 * time.Second
+	events := &eventOutput{logf: logf, job: job}
+	if len(onLog) > 0 {
+		events.onLog = onLog[0]
+	}
+	stderr := &boundedOutput{}
+	cmd.Stdout = events
+	cmd.Stderr = stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return report, err
+	}
+	defer stdin.Close()
+	if err = cmd.Start(); err != nil {
+		return report, err
+	}
+	// The child cannot create descendants until it receives the gate.
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(cmd.Process.Pid))
+	if err == nil {
+		err = windows.AssignProcessToJobObject(job, proc)
+		windows.CloseHandle(proc)
+	}
+	if err != nil {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return report, fmt.Errorf("导出工人无法归组，已禁止无保护运行: %w", err)
+	}
+	if _, err = io.WriteString(stdin, workerGate+"\n"); err != nil {
+		_ = windows.TerminateJobObject(job, 1)
+		_ = cmd.Wait()
+		if e := waitEmptyJob(job, 3*time.Second); e != nil {
+			cleanupBlocked.Store(true)
+			return report, errors.Join(err, ErrCleanup, e)
+		}
+		return report, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	start := time.Now()
+	var cause, waitErr error
+	rootExited := false
+	waiting := true
+	for waiting {
+		select {
+		case waitErr = <-done:
+			waiting = false
+			rootExited = true
+		case <-ctx.Done():
+			cause = ctx.Err()
+			waiting = false
+		case <-ticker.C:
+			events.mu.Lock()
+			protocolErr := events.protocolErr
+			events.mu.Unlock()
+			if stopErr := selectSupervisorTickCause(
+				ctx.Err(),
+				checkExportMemoryFn(),
+				protocolErr,
+				browserStartup,
+				events.ready.Load(),
+				time.Since(start),
+				browserStartupTimeout,
+			); stopErr != nil {
+				cause = stopErr
+				waiting = false
+			}
+		}
+	}
+	if cause != nil {
+		_, _ = io.WriteString(stdin, "CANCEL\n")
+		// Low memory must not wait for slow COM shutdown.
+		grace := time.Second
+		if strings.Contains(cause.Error(), "资源保护") {
+			grace = 0
+		}
+		select {
+		case waitErr = <-done:
+			rootExited = true
+		case <-time.After(grace):
+		}
+		if err := windows.TerminateJobObject(job, 1); err != nil {
+			cause = errors.Join(cause, fmt.Errorf("终止导出进程组: %w", err))
+		}
+		if !rootExited {
+			select {
+			case waitErr = <-done:
+				rootExited = true
+			case <-time.After(3 * time.Second):
+			}
+		}
+	}
+	// Successful root exit is NOT proof that browser/GPU descendants exited.
+	grace := 2 * time.Second
+	if cause != nil || waitErr != nil {
+		grace = 0
+	}
+	if err := waitEmptyJob(job, grace); err != nil {
+		if logf != nil {
+			if grace > 0 {
+				logf("正常退出宽限结束，回收本次任务所属进程组")
+			} else {
+				logf("任务已中止或异常退出，回收本次任务所属进程组")
+			}
+		}
+		killErr := windows.TerminateJobObject(job, 1)
+		if err = waitEmptyJob(job, 3*time.Second); err != nil {
+			cleanupBlocked.Store(true)
+			return report, errors.Join(cause, ErrCleanup, killErr, err)
+		}
+	}
+	if logf != nil {
+		logf("所属进程已全部退出（0残留）")
+	}
+	if !rootExited {
+		cleanupBlocked.Store(true)
+		return report, errors.Join(cause, ErrCleanup, errors.New("工人Wait未完成"))
+	}
+	if cause != nil {
+		return report, cause
+	}
+	events.mu.Lock()
+	defer events.mu.Unlock()
+	if events.protocolErr != nil {
+		return report, events.protocolErr
+	}
+	if len(bytes.TrimSpace(events.pending)) > 0 {
+		return report, errors.New("工人协议尾行不完整")
+	}
+	if events.final == nil {
+		return report, fmt.Errorf("导出工人未返回结果: %v；%s", waitErr, tailText(stderr.String(), 1000))
+	}
+	if events.final.Report != nil {
+		report = *events.final.Report
+	}
+	if events.final.Error != "" {
+		switch events.final.ErrorKind {
+		case "startup":
+			return report, &browserStartupError{errors.New(events.final.Error)}
+		case "cleanup":
+			return report, fmt.Errorf("%w: %s", ErrCleanup, events.final.Error)
+		}
+		return report, errors.New(events.final.Error)
+	}
+	if waitErr != nil {
+		return report, fmt.Errorf("导出工人异常退出: %w；%s", waitErr, tailText(stderr.String(), 1000))
+	}
+	return report, nil
+}
+
+func verifyBrowserJob(job windows.Handle, pid uint32) error {
+	if job == 0 || pid == 0 {
+		return errors.New("浏览器进程归属信息缺失")
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return fmt.Errorf("无法验证浏览器归属: %w", err)
+	}
+	defer windows.CloseHandle(h)
+	var inside int32
+	proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+	ok, _, err := proc.Call(uintptr(h), uintptr(job), uintptr(unsafe.Pointer(&inside)))
+	if ok == 0 {
+		return fmt.Errorf("浏览器归组验证失败: %w", err)
+	}
+	if inside == 0 {
+		return errors.New("浏览器不属于本次导出进程组，拒绝继续打印")
+	}
+	return nil
+}
+
+func tailText(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		r = r[len(r)-n:]
+	}
+	return strings.TrimSpace(string(r))
+}
+
+type jobMarker struct {
+	Version int    `json:"version"`
+	Nonce   string `json:"nonce"`
+	PID     uint32 `json:"pid"`
+	Created uint64 `json:"created"`
+}
+
+func jobBase() string { return filepath.Join(os.TempDir(), "literature-export-jobs-v1") }
+func processCreated(pid uint32) (uint64, error) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(h)
+	var c, e, k, u windows.Filetime
+	err = windows.GetProcessTimes(h, &c, &e, &k, &u)
+	return uint64(c.HighDateTime)<<32 | uint64(c.LowDateTime), err
+}
+
+func makeJobDir() (string, jobMarker, error) {
+	base := jobBase()
+	if err := os.MkdirAll(base, 0700); err != nil {
+		return "", jobMarker{}, err
+	}
+	root, err := os.MkdirTemp(base, "job-")
+	if err != nil {
+		return "", jobMarker{}, err
+	}
+	var nonce [16]byte
+	if _, err = rand.Read(nonce[:]); err != nil {
+		_ = os.Remove(root)
+		return "", jobMarker{}, err
+	}
+	created, err := processCreated(uint32(os.Getpid()))
+	if err != nil {
+		_ = os.Remove(root)
+		return "", jobMarker{}, err
+	}
+	m := jobMarker{Version: 1, Nonce: hex.EncodeToString(nonce[:]), PID: uint32(os.Getpid()), Created: created}
+	data, _ := json.Marshal(m)
+	err = os.WriteFile(filepath.Join(root, "owner.json"), data, 0600)
+	if err != nil {
+		_ = os.Remove(filepath.Join(root, "owner.json"))
+		_ = os.Remove(root)
+	}
+	return root, m, err
+}
+
+func removeOwnedJob(root string, owner jobMarker) error {
+	base, err := filepath.Abs(jobBase())
+	if err != nil {
+		return err
+	}
+	path, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	if filepath.Dir(path) != base || !strings.HasPrefix(filepath.Base(path), "job-") {
+		return errors.New("拒绝清理不属于导出根目录的路径")
+	}
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("拒绝清理链接目录")
+	}
+	var actual jobMarker
+	data, err := os.ReadFile(filepath.Join(path, "owner.json"))
+	if err != nil {
+		return err
+	}
+	if json.Unmarshal(data, &actual) != nil || actual != owner || owner.Version != 1 || len(owner.Nonce) != 32 {
+		return errors.New("目录归属标记不匹配")
+	}
+	// Root.RemoveAll never follows links outside its root.
+	r, err := os.OpenRoot(base)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	var last error
+	for _, delay := range []time.Duration{0, 100 * time.Millisecond, 300 * time.Millisecond, time.Second} {
+		time.Sleep(delay)
+		last = r.RemoveAll(filepath.Base(path))
+		if last == nil {
+			return nil
+		}
+	}
+	return last
+}
+
+// Only marked directories whose exact owner process has exited are eligible.
+// Unknown/denied process identity and unmarked legacy folders are left alone.
+func CleanupStaleJobs(logf func(string)) {
+	entries, err := os.ReadDir(jobBase())
+	if err != nil {
+		return
+	}
+	for i, e := range entries {
+		if i >= 128 {
+			break
+		}
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "job-") {
+			continue
+		}
+		root := filepath.Join(jobBase(), e.Name())
+		data, err := os.ReadFile(filepath.Join(root, "owner.json"))
+		if err != nil {
+			continue
+		}
+		var m jobMarker
+		if json.Unmarshal(data, &m) != nil || m.Version != 1 || len(m.Nonce) != 32 || m.PID == 0 {
+			continue
+		}
+		created, err := processCreated(m.PID)
+		if err == nil && created == m.Created {
+			continue
+		}
+		if err != nil && !errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || time.Since(info.ModTime()) < 30*time.Second {
+			continue
+		}
+		if err = removeOwnedJob(root, m); err != nil && logf != nil {
+			logf(fmt.Sprintf("旧导出临时文件暂未清理：%s（%v）", root, err))
+		}
+	}
+}
+
+func runOwnedWorker(ctx context.Context, req workerRequest, logf func(string)) (ExportReport, error) {
+	return runHTMLWorker(ctx, "", req, logf)
+}
+
+const (
+	htmlWorkerBudget     = 180 * time.Second
+	markdownWorkerBudget = 1800 * time.Second
+)
+
+// exportWorkerBudget 返回独立导出工人链的总超时预算。
+// Markdown 全文导出统一使用 1800 秒预算，以兼容正文较短但包含大量插图或公式的文档。
+func exportWorkerBudget(kind string) time.Duration {
+	if kind == "markdown" {
+		return markdownWorkerBudget
+	}
+	return htmlWorkerBudget
+}
+
+func runHTMLWorker(ctx context.Context, html string, req workerRequest, logf func(string)) (report ExportReport, retErr error) {
+	ctx, cancel := context.WithTimeout(ctx, exportWorkerBudget(req.Kind))
+	defer cancel()
+	if req.Kind != "html" {
+		return runWorkerAttempt(ctx, html, req, logf)
+	}
+	return retryBrowserStartup(ctx, 5*time.Second, func(ctx context.Context) (ExportReport, error) {
+		return runWorkerAttempt(ctx, html, req, logf)
+	}, logf)
+}
+
+var runOwnedCommandFn = runOwnedCommand
+
+func runWorkerAttempt(ctx context.Context, html string, req workerRequest, logf func(string)) (report ExportReport, retErr error) {
+	var err error
+	req.WorkDir, err = filepath.Abs(req.WorkDir)
+	if err != nil {
+		return report, err
+	}
+	req.OutPDF, err = filepath.Abs(req.OutPDF)
+	if err != nil {
+		return report, err
+	}
+	if req.Kind == "markdown" {
+		req.Input, err = filepath.Abs(req.Input)
+		if err != nil {
+			return report, err
+		}
+	}
+	if cleanupBlocked.Load() {
+		return report, ErrCleanup
+	}
+	select {
+	case exportSlot <- struct{}{}:
+		defer func() { <-exportSlot }()
+	case <-ctx.Done():
+		return report, ctx.Err()
+	}
+	if cleanupBlocked.Load() {
+		return report, ErrCleanup
+	}
+	ctx, cancel := context.WithTimeout(ctx, exportWorkerBudget(req.Kind))
+	defer cancel()
+	if _, err := os.Lstat(req.OutPDF); !os.IsNotExist(err) {
+		if err == nil {
+			err = os.ErrExist
+		}
+		return report, fmt.Errorf("暂存输出必须是新文件: %w", err)
+	}
+	CleanupStaleJobs(logf)
+	root, owner, err := makeJobDir()
+	if err != nil {
+		return report, err
+	}
+	defer func() {
+		if !cleanupBlocked.Load() {
+			if err := removeOwnedJob(root, owner); err != nil {
+				warning := fmt.Sprintf("PDF状态不变，但临时文件清理异常：%s（%v）", root, err)
+				report.Warnings = append(report.Warnings, warning)
+				report.CleanupIncomplete = true
+				if req.Options.OnLog != nil {
+					req.Options.OnLog("warn", warning)
+				} else if logf != nil {
+					logf(warning)
+				}
+			}
+		}
+	}()
+	req.Root = root
+	if req.Kind == "html" {
+		req.Input = filepath.Join(root, "input.html")
+		if err = os.WriteFile(req.Input, []byte(html), 0600); err != nil {
+			return report, err
+		}
+	}
+	data, err := json.Marshal(req)
+	if err != nil {
+		return report, err
+	}
+	path := filepath.Join(root, "request.json")
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		return report, err
+	}
+	report, err = runOwnedCommandFn(ctx, []string{workerFlag, path}, req.Kind == "html" && req.Options.Engine == EngineWebView2, logf, req.Options.OnLog)
+	if err != nil {
+		_ = os.Remove(req.OutPDF)
+		return report, err
+	}
+	err = validateFinishedPDF(req.OutPDF)
+	if err != nil {
+		_ = os.Remove(req.OutPDF)
+	}
+	return report, err
+}
+
+func validateFinishedPDF(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var header [5]byte
+	if _, err = io.ReadFull(f, header[:]); err != nil || string(header[:]) != "%PDF-" {
+		return errors.New("工人未生成有效PDF头")
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.Size() < 16 {
+		return errors.New("PDF文件异常短")
+	}
+	_, err = f.Seek(max(0, st.Size()-1024), io.SeekStart)
+	if err != nil {
+		return err
+	}
+	end, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(end, []byte("%%EOF")) {
+		return errors.New("PDF未完成写入，拒绝发布")
+	}
+	return nil
+}

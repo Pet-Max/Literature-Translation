@@ -4,8 +4,8 @@ rem ============================================================
 rem depscheck.bat —— Literature Translation 依赖检测脚本
 rem
 rem 检测本机是否具备运行主程序的两个系统依赖：
-rem   1) WebView2 运行时 —— 主程序界面（GUI）必需，缺失则窗口无法创建
-rem   2) 导出浏览器 —— 仅 PDF 导出必需（无头打印）：Edge 优先，Chrome 自动兜底；缺失不影响其他功能
+rem   1) WebView2 运行时 —— 主程序界面（GUI）与默认导出方式必需，缺失则无法正常运行
+rem   2) 导出浏览器（Edge / Chrome）—— 仅切换到「Edge / Chrome 兼容」导出方式时需要；不影响默认导出
 rem
 rem 用法：双击运行（结束后等待回车）；或在控制台/脚本中调用（看退出码）。
 rem 退出码：0 = 依赖齐全；1 = 存在缺失。
@@ -46,11 +46,11 @@ if defined WV2 (
         set "MISS=1"
     )
 ) else (
-    echo [×] WebView2 运行时   未安装 —— 主程序界面无法启动
+    echo [×] WebView2 运行时   未安装 —— 主程序界面与默认导出无法运行
     set "MISS=1"
 )
 
-rem ---- 导出浏览器：Edge 优先，Chrome 兜底（精简系统常见"无 Edge 有 Chrome"） ----
+rem ---- 导出浏览器：仅兼容模式需要（Edge 优先，Chrome 兜底） ----
 set "EDGE="
 if exist "!PF86!\Microsoft\Edge\Application\msedge.exe" set "EDGE=!PF86!\Microsoft\Edge\Application\msedge.exe"
 if not defined EDGE if exist "!PF!\Microsoft\Edge\Application\msedge.exe" set "EDGE=!PF!\Microsoft\Edge\Application\msedge.exe"
@@ -76,15 +76,13 @@ if defined BROWSER (
 )
 
 if defined EDGE (
-    if defined EVER (echo [√] Microsoft Edge    !EVER!) else echo [√] Microsoft Edge    已安装（版本未知）
+    if defined EVER (echo [√] Microsoft Edge    !EVER!（兼容导出可用）) else echo [√] Microsoft Edge    已安装（兼容导出可用，版本未知）
     echo     !EDGE!
 ) else if defined CHROME (
-    if defined EVER (echo [注意] Edge 未找到，已检测到 Chrome !EVER!) else echo [注意] Edge 未找到，已检测到 Chrome
-    echo     PDF 导出自动改用 Chrome，无需安装：
+    if defined EVER (echo [√] Google Chrome     !EVER!（兼容导出可用，未装 Edge）) else echo [√] Google Chrome     已安装（兼容导出可用，未装 Edge）
     echo     !CHROME!
 ) else (
-    echo [×] Microsoft Edge     未找到（也未检测到 Chrome）—— 仅影响 PDF 导出
-    set "MISS=1"
+    echo [提示] Edge / Chrome  未检测到 —— 仅影响「Edge / Chrome 兼容」导出，默认 WebView2 导出不受影响
 )
 
 echo.
@@ -92,12 +90,14 @@ rem 修复步骤与官方下载链接的唯一维护处是 README「常见问题」；Y 键直达该页
 set "OPEN_URL=https://github.com/Pet-Max/Literature-Translation#%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98"
 
 if "!MISS!"=="1" (
-    echo 结论：存在缺失依赖。修复步骤与官方下载链接见 README「常见问题」：
+    echo 结论：WebView2 运行时缺失。修复步骤与官方下载链接见 README「常见问题」：
     echo     github.com/Pet-Max/Literature-Translation#常见问题
+) else if defined EDGE (
+    echo 结论：依赖齐全，主程序、默认 WebView2 与兼容导出均可正常使用。
 ) else if defined CHROME (
-    echo 结论：依赖齐全（Edge 缺失，PDF 导出将使用 Chrome）。
+    echo 结论：依赖齐全，主程序、默认 WebView2 与兼容导出（将使用 Chrome）均可正常使用。
 ) else (
-    echo 结论：依赖齐全，主程序可正常启动与导出 PDF。
+    echo 结论：核心依赖齐全，主程序及默认 WebView2 导出可正常使用（未装 Edge/Chrome，兼容模式不可用）。
 )
 
 if not "!MISS!"=="1" goto :wait_quit

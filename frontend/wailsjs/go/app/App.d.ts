@@ -33,6 +33,10 @@ export function IronRules():Promise<string>;
 
 export function InspectMDFiles(arg1:Array<string>):Promise<Array<app.MDFileInfo>>;
 
+export function LocatePath(arg1:string,arg2:string,arg3:string):Promise<app.OpenPathResult>;
+
+export function OpenFallbackDir(arg1:string,arg2:string):Promise<app.OpenPathResult>;
+
 export function OpenPath(arg1:string):Promise<void>;
 
 export function PickDirectory():Promise<string>;

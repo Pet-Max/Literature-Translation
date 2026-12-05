@@ -101,6 +101,37 @@ const stageIdxOf = (t) => STAGE_IDX_BY_KIND[t.kind] || STAGE_IDX_BY_KIND.md;
 const lastStageCount = {};
 // 只在任务首次出现时播放入场动画（进度刷新不重播）
 const cardSeen = {};
+// 记录定位降级提示（按任务轮次、角色与目标路径绑定，避免误作精准定位成功或跨操作误清）
+const openNotices = {};
+// 最近一次队列快照、任务变更序号与清理中集合：用于拦截延迟返回的定位结果污染重跑/移除/清理中的卡片
+const latestTasks = new Map();
+const taskMutationSeq = {};
+const clearingTaskIds = new Set();
+let clearFinishedInFlight = false;
+// 模块级定位/打开在途锁（覆盖队列卡片与设置页，避免队列刷新重建按钮后防连点失效）
+let openPathInFlight = false;
+
+function bumpTaskMutation(taskId) {
+  if (!taskId) return;
+  taskMutationSeq[taskId] = (taskMutationSeq[taskId] || 0) + 1;
+}
+
+function expectedPathForRole(t, role) {
+  if (!t) return "";
+  if (role === "out_pdf") return t.out_pdf || "";
+  if (role === "archive") return t.work_dir || "";
+  if (role === "source") return t.source_path || "";
+  return "";
+}
+
+function noticeMatchesTask(notice, t) {
+  if (!notice || !t) return false;
+  return (
+    notice.attempt === (t.attempt || 0) &&
+    notice.status === t.status &&
+    notice.targetPath === expectedPathForRole(t, notice.role)
+  );
+}
 
 function visibleStages(t) {
   // 渐进显示：未到的阶段不存在。
@@ -239,16 +270,19 @@ function taskCard(t) {
   if (t.status === "完成") {
     sideActions = `
       <div class="btn-rows">
-        <button class="btn sm primary" data-open="${escAttr(t.out_pdf)}" title="在资源管理器中定位中文 PDF">中文 PDF</button>
-        <button class="btn sm" data-open="${escAttr(t.work_dir)}">打开文件夹</button>
+        <button class="btn sm primary" data-open="${escAttr(t.out_pdf)}" data-open-kind="file" data-open-role="out_pdf" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}" data-fallback-dir="${escAttr(t.work_dir)}" title="在资源管理器中定位中文 PDF">中文 PDF</button>
+        <button class="btn sm" data-open="${escAttr(t.work_dir)}" data-open-kind="dir" data-open-role="archive" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}">打开文件夹</button>
         <button class="btn sm" data-retry="${t.id}">重跑</button>
         <button class="btn sm" data-remove="${t.id}" title="从队列移除这张卡片">移除</button>
       </div>`;
   } else if (t.status === "失败") {
+    const failOpenBtn = t.work_dir
+      ? `<button class="btn sm" data-open="${escAttr(t.work_dir)}" data-open-kind="dir" data-open-role="archive" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}" title="打开本次任务的归档目录">打开文件夹</button>`
+      : `<button class="btn sm" data-open="${escAttr(t.source_path)}" data-open-kind="file" data-open-role="source" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}" title="在资源管理器中定位原始文献位置">打开源文件位置</button>`;
     sideActions = `
       <div class="btn-rows">
         <button class="btn sm primary" data-retry="${t.id}">重试</button>
-        <button class="btn sm" data-open="${escAttr(t.work_dir || t.source_path)}">打开文件夹</button>
+        ${failOpenBtn}
         <button class="btn sm" data-remove="${t.id}" title="从队列移除这张卡片">移除</button>
       </div>`;
   } else if (t.status === "等待") {
@@ -273,6 +307,9 @@ function taskCard(t) {
     ? `<div class="warn-note">有 ${t.failed} 段经多轮重试仍未通过校验，成品对应位置保留英文原文。点「重跑」补翻：${retryNote}</div>` : "";
   const checkpointNote = t.checkpoint_uncertain && t.status !== "完成"
     ? `<div class="warn-note">本轮部分断点未能保存；暂停或退出后，接续时可能需要补翻。</div>` : "";
+  const openNotice = openNotices[t.id];
+  const openNote = noticeMatchesTask(openNotice, t)
+    ? `<div class="warn-note">${esc(openNotice.text)}</div>` : "";
   const enterCls = cardSeen[t.id] ? "" : " enter";
   cardSeen[t.id] = true;
   return `
@@ -292,7 +329,7 @@ function taskCard(t) {
       ${progressHtml}
       ${failNote}
       ${resumeNote}
-      ${sweepNote}${checkpointNote}
+      ${sweepNote}${checkpointNote}${openNote}
       <div class="task-bottom">
         <div class="stepper">${stages}</div>
         ${sideActions}
@@ -311,6 +348,13 @@ function renderQueue() {
   Promise.all([App.QueueList(), App.QueueState()]).then(([tasks, st]) => {
     if (my !== queueReqSeq) return; // 已有更新的刷新，本次结果作废
     QUEUE_STATE = st;
+    latestTasks.clear();
+    for (const t of tasks) latestTasks.set(t.id, t);
+    for (const id of Object.keys(openNotices)) {
+      if (!noticeMatchesTask(openNotices[id], latestTasks.get(id))) {
+        delete openNotices[id];
+      }
+    }
     const list = $("queue-list");
     list.innerHTML = tasks.map(taskCard).join("");
     $("queue-count").textContent = tasks.length + " 个任务";
@@ -344,20 +388,280 @@ function scheduleQueueRefresh() {
   rqTimer = setTimeout(() => { rqTimer = null; renderQueue(); }, 250);
 }
 
+const OPEN_ROLE_COPY = {
+  out_pdf: {
+    missingTitle: "找不到成品 PDF",
+    inaccessibleTitle: "无法访问成品 PDF",
+    selectFailedTitle: "无法选中 PDF",
+    failedTitle: "无法定位成品 PDF",
+    fallbackSelectNote: "已打开所在文件夹，但未能选中 PDF（请从文件夹中手动查找）。",
+    fallbackMissingNote: "原成品 PDF 不存在或无法访问，已改为打开所在文件夹。",
+  },
+  source: {
+    missingTitle: "找不到源文件",
+    inaccessibleTitle: "无法访问源文件",
+    selectFailedTitle: "无法选中源文件",
+    failedTitle: "无法定位源文件",
+    fallbackSelectNote: "已打开源文件所在文件夹，但未能选中源文件。",
+    fallbackMissingNote: "原源文件不存在或无法访问，已改为打开所在文件夹。",
+  },
+  archive: {
+    missingTitle: "找不到归档文件夹",
+    inaccessibleTitle: "无法访问归档文件夹",
+    selectFailedTitle: "无法定位归档文件夹",
+    failedTitle: "无法打开归档文件夹",
+    fallbackSelectNote: "",
+    fallbackMissingNote: "",
+  },
+};
+
+function openCopyForRole(role, expectKind) {
+  if (OPEN_ROLE_COPY[role]) return OPEN_ROLE_COPY[role];
+  return expectKind === "dir" ? OPEN_ROLE_COPY.archive : OPEN_ROLE_COPY.out_pdf;
+}
+
+// captureOpenRequestContext 在发起路径定位前捕获任务快照，配合 isOpenRequestValid 隔离迟到回调。
+function captureOpenRequestContext(btn, role, targetPath) {
+  const taskId = btn.dataset.taskId || "";
+  if (!taskId) return null;
+  const cur = latestTasks.get(taskId);
+  return {
+    taskId,
+    role,
+    targetPath,
+    attempt: cur ? (cur.attempt || 0) : Number(btn.dataset.taskAttempt || 0),
+    status: cur ? cur.status : (btn.dataset.taskStatus || ""),
+    mutationSeq: taskMutationSeq[taskId] || 0,
+  };
+}
+
+// isOpenRequestValid 校验五项条件：任务未处于“清理已完成”在途集合、变更序号未递增、
+// 任务仍存在于队列且轮次/状态/对应角色目标路径均未改变，防止旧操作弹窗或写入错误提示。
+function isOpenRequestValid(ctx) {
+  if (!ctx || !ctx.taskId) return false;
+  if (clearingTaskIds.has(ctx.taskId)) return false;
+  if ((taskMutationSeq[ctx.taskId] || 0) !== ctx.mutationSeq) return false;
+  const cur = latestTasks.get(ctx.taskId);
+  if (!cur) return false;
+  return (
+    (cur.attempt || 0) === ctx.attempt &&
+    cur.status === ctx.status &&
+    expectedPathForRole(cur, ctx.role) === ctx.targetPath
+  );
+}
+
+async function openFallbackDir(fallbackDir, targetFile, reqCtx, fromSelectFailed) {
+  const copy = openCopyForRole(reqCtx?.role, "file");
+  try {
+    let fb;
+    if (typeof App.OpenFallbackDir === "function") {
+      fb = await App.OpenFallbackDir(fallbackDir, targetFile);
+    } else {
+      await App.OpenPath(fallbackDir);
+      fb = { status: "opened_folder_only", kind: "dir", path: fallbackDir, message: "已打开所在文件夹，但未能选中目标文件" };
+    }
+    if (fb && fb.status === "opened_folder_only") {
+      localLog("warn", `已打开所在文件夹（${fb.path || fallbackDir}），但未能选中文件：${targetFile}`);
+      const noteText = fromSelectFailed ? copy.fallbackSelectNote : copy.fallbackMissingNote;
+      if (noteText && reqCtx && isOpenRequestValid(reqCtx)) {
+        openNotices[reqCtx.taskId] = {
+          text: noteText,
+          role: reqCtx.role,
+          targetPath: reqCtx.targetPath,
+          attempt: reqCtx.attempt,
+          status: reqCtx.status,
+        };
+        renderQueue();
+      }
+      return;
+    }
+    if (fb && (fb.status === "busy" || fb.status === "timeout")) {
+      const title = fb.status === "busy" ? "上一次定位仍在进行中" : "资源管理器仍在处理中";
+      const detail = fb.message || "系统资源管理器仍在处理上一次操作，请稍候后再试。";
+      localLog("warn", `${title}（${fb.path || fallbackDir}）：${detail}`);
+      if (reqCtx && !isOpenRequestValid(reqCtx)) return;
+      await showModal({
+        icon: "warn",
+        title,
+        body: `${fallbackDir ? `路径：<code>${esc(fb.path || fallbackDir)}</code><br>` : ""}${esc(detail)}`,
+      });
+      return;
+    }
+    const detail = fb?.message || "无法打开所在文件夹";
+    localLog("error", `打开所在文件夹失败（${fallbackDir}）：${detail}`);
+    if (reqCtx && !isOpenRequestValid(reqCtx)) return;
+    await showModal({
+      icon: "bad",
+      title: "无法打开所在文件夹",
+      body: `路径：<code>${esc(fb?.path || fallbackDir)}</code><br>${esc(detail)}`,
+    });
+  } catch (e) {
+    const msg = String(e || "未知错误");
+    localLog("error", `打开所在文件夹失败（${fallbackDir}）：${msg}`);
+    if (reqCtx && !isOpenRequestValid(reqCtx)) return;
+    await showModal({
+      icon: "bad",
+      title: "无法打开所在文件夹",
+      body: `路径：<code>${esc(fallbackDir)}</code><br>${esc(msg)}`,
+    });
+  }
+}
+
+async function handleOpenPathIssue(res, rawTarget, expectKind, role, reqCtx) {
+  const displayPath = res?.path || rawTarget || "";
+  const copy = openCopyForRole(role, expectKind);
+  const fallbackDir = res?.fallback_dir || "";
+
+  if (res?.status === "busy" || res?.status === "timeout") {
+    const isBusy = res.status === "busy";
+    const title = isBusy ? "上一次定位仍在进行中" : "资源管理器仍在处理中";
+    const detail = res.message || (isBusy
+      ? "上一次资源管理器定位仍在进行中，请稍候后再试。"
+      : "系统资源管理器响应较慢，操作仍在后台进行中且结果暂未确认，请稍候查看窗口或稍后再试。");
+    localLog("warn", `${title}（${displayPath || "空路径"}）：${detail}`);
+    await showModal({
+      icon: "warn",
+      title,
+      body: `${!isBusy && displayPath ? `路径：<code>${esc(displayPath)}</code><br>` : ""}${esc(detail)}`,
+    });
+    return;
+  }
+
+  if (res?.status === "invalid_path") {
+    const detail = res.message || "路径格式不正确，请使用完整绝对路径。";
+    localLog("warn", `路径格式不正确（${displayPath || "空路径"}）：${detail}`);
+    await showModal({
+      icon: "warn",
+      title: "路径格式不正确",
+      body: `${displayPath ? `路径：<code>${esc(displayPath)}</code><br>` : ""}${esc(detail)}`,
+    });
+    return;
+  }
+
+  if (res?.status === "select_failed") {
+    localLog("warn", `${copy.selectFailedTitle}（${displayPath}）：${res.message || "定位失败"}`);
+    const buttons = fallbackDir
+      ? [{ label: "打开所在文件夹" }, { label: "取消", kind: "ghost" }]
+      : [{ label: "知道了" }];
+    const body = `文件存在，但系统资源管理器未能直接定位并选中：` +
+      `<br><code>${esc(displayPath)}</code>` +
+      (res.message ? `<br>${esc(res.message)}` : "") +
+      `<br><br>${fallbackDir ? `是否打开它所在的文件夹？<br><code>${esc(fallbackDir)}</code>` : "请根据上述路径在资源管理器中手动查看。"}`;
+    const choice = await showModal({ icon: "warn", title: copy.selectFailedTitle, body, buttons });
+    if (fallbackDir && choice === 0) {
+      if (reqCtx && !isOpenRequestValid(reqCtx)) {
+        localLog("info", `任务状态已变更，跳过打开旧所在文件夹（${fallbackDir}）`);
+        return;
+      }
+      await openFallbackDir(fallbackDir, displayPath, reqCtx, true);
+    }
+    return;
+  }
+
+  if (res?.status === "missing" || res?.status === "inaccessible") {
+    const isMissing = res.status === "missing";
+    const title = isMissing ? copy.missingTitle : copy.inaccessibleTitle;
+    localLog("warn", `${title}（${displayPath || "空路径"}）：${res.message || ""}`);
+    const buttons = fallbackDir
+      ? [{ label: "打开所在文件夹" }, { label: "取消", kind: "ghost" }]
+      : [{ label: "知道了" }];
+    const pathBlock = displayPath ? `路径：<code>${esc(displayPath)}</code><br>` : "";
+    const fbBlock = fallbackDir ? `<br><br>所在文件夹仍可访问，是否打开？<br><code>${esc(fallbackDir)}</code>` : "";
+    const choice = await showModal({
+      icon: "warn",
+      title,
+      body: `${pathBlock}${esc(res.message || (isMissing ? "文件或目录不存在，可能已被移动或删除。" : "路径无法访问，请检查权限或磁盘状态。"))}${fbBlock}`,
+      buttons,
+    });
+    if (fallbackDir && choice === 0) {
+      if (reqCtx && !isOpenRequestValid(reqCtx)) {
+        localLog("info", `任务状态已变更，跳过打开旧所在文件夹（${fallbackDir}）`);
+        return;
+      }
+      await openFallbackDir(fallbackDir, displayPath, reqCtx, false);
+    }
+    return;
+  }
+
+  const title = copy.failedTitle;
+  const detail = res?.message || "操作未能完成";
+  localLog("error", `${title}（${displayPath}）：${detail}`);
+  await showModal({
+    icon: "bad",
+    title,
+    body: `${displayPath ? `路径：<code>${esc(displayPath)}</code><br>` : ""}${esc(detail)}`,
+  });
+}
+
+async function openCardPath(btn) {
+  if (openPathInFlight) return;
+  const taskId = btn.dataset.taskId || "";
+  if (taskId && (clearingTaskIds.has(taskId) || !latestTasks.has(taskId))) return;
+  openPathInFlight = true;
+  const target = btn.dataset.open || "";
+  const kind = btn.dataset.openKind || "";
+  const role = btn.dataset.openRole || (kind === "dir" ? "archive" : "out_pdf");
+  const fallbackDir = btn.dataset.fallbackDir || "";
+  const reqCtx = captureOpenRequestContext(btn, role, target);
+  try {
+    let res;
+    if (typeof App.LocatePath === "function") {
+      res = await App.LocatePath(target, kind, fallbackDir);
+    } else {
+      await App.OpenPath(target);
+      res = { status: "ok", kind, path: target };
+    }
+    if (!res || res.status === "ok") {
+      // 仅当同一任务同轮次的同一目标精准定位成功时，才清除对应降级提示；打开普通文件夹不得误清 PDF 警告。
+      const existing = reqCtx?.taskId ? openNotices[reqCtx.taskId] : null;
+      if (
+        existing &&
+        existing.role === role &&
+        existing.targetPath === target &&
+        isOpenRequestValid(reqCtx)
+      ) {
+        delete openNotices[reqCtx.taskId];
+        renderQueue();
+      }
+      return;
+    }
+    if (reqCtx && !isOpenRequestValid(reqCtx)) {
+      localLog("info", `忽略已失效任务的迟到定位结果 [${res.status}]（${res.path || target || "空路径"}）`);
+      return;
+    }
+    await handleOpenPathIssue(res, target, kind, role, reqCtx);
+  } catch (e) {
+    const copy = openCopyForRole(role, kind);
+    const msg = String(e || "未知错误");
+    localLog("error", `打开路径失败（${target || "空路径"}）：${msg}`);
+    if (reqCtx && !isOpenRequestValid(reqCtx)) return;
+    await showModal({
+      icon: "bad",
+      title: copy.failedTitle,
+      body: `${target ? `路径：<code>${esc(target)}</code><br>` : ""}${esc(msg)}`,
+    });
+  } finally {
+    openPathInFlight = false;
+  }
+}
+
 function bindCardButtons() {
   document.querySelectorAll("[data-open]").forEach((b) => {
     if (b.dataset.bound) return;
     b.dataset.bound = "1";
-    b.addEventListener("click", () => App.OpenPath(b.dataset.open));
+    b.addEventListener("click", () => openCardPath(b));
   });
   document.querySelectorAll("[data-retry]").forEach((b) => {
     if (b.dataset.bound) return;
     b.dataset.bound = "1";
     b.addEventListener("click", async () => {
+      const id = b.dataset.retry;
+      bumpTaskMutation(id);
       try {
-        await App.QueueRetry(b.dataset.retry);
+        await App.QueueRetry(id);
         // 重排后清除上一次的阶段动画状态；任务可能复用已保存的进度。
-        delete lastStageCount[b.dataset.retry];
+        delete lastStageCount[id];
+        delete openNotices[id];
         renderQueue();
       } catch (e) {
         // 运行中的任务后端会拒绝重排队——弹窗说明，不再静默无反应
@@ -373,12 +677,17 @@ function bindCardButtons() {
   document.querySelectorAll("[data-remove]").forEach((b) => {
     if (b.dataset.bound) return;
     b.dataset.bound = "1";
-    b.addEventListener("click", () => App.QueueRemove(b.dataset.remove).then(() => {
-      // 卡片已移除：两条渲染缓存同步清，防缓慢泄漏
-      delete lastStageCount[b.dataset.remove];
-      delete cardSeen[b.dataset.remove];
-      renderQueue();
-    }).catch((e) => showModal({ icon: "warn", title: "无法移除", body: esc(String(e)) })));
+    b.addEventListener("click", () => {
+      const id = b.dataset.remove;
+      bumpTaskMutation(id);
+      App.QueueRemove(id).then(() => {
+        // 卡片已移除：渲染缓存与提示同步清，防缓慢泄漏
+        delete lastStageCount[id];
+        delete cardSeen[id];
+        delete openNotices[id];
+        renderQueue();
+      }).catch((e) => showModal({ icon: "warn", title: "无法移除", body: esc(String(e)) }));
+    });
   });
   document.querySelectorAll("[data-startone]").forEach((b) => {
     if (b.dataset.bound) return;
@@ -508,9 +817,20 @@ function bindQueueButtons() {
   if (!clear.dataset.bound) {
     clear.dataset.bound = "1";
     clear.addEventListener("click", async () => {
+      if (clearFinishedInFlight) return;
+      clearFinishedInFlight = true;
+      const targetIds = [];
+      for (const [id, t] of latestTasks.entries()) {
+        if (t.status === "完成" || t.status === "失败") {
+          targetIds.push(id);
+          clearingTaskIds.add(id);
+          bumpTaskMutation(id);
+        }
+      }
       try {
         const kept = await App.QueueClearFinished();
-        // 只清掉被移除任务的渲染缓存，留下的卡片不重播入场动画
+        // 只清掉被移除任务的渲染缓存与前端任务快照，留下的卡片不重播入场动画；
+        // 先使确实被删除的任务在前端失效，再解除清理保护，防止异步刷新落地前旧卡片被再次点击。
         const ids = new Set((kept || []).map((t) => t.id));
         for (const id of Object.keys(lastStageCount)) {
           if (!ids.has(id)) delete lastStageCount[id];
@@ -518,9 +838,25 @@ function bindQueueButtons() {
         for (const id of Object.keys(cardSeen)) {
           if (!ids.has(id)) delete cardSeen[id];
         }
+        for (const id of Object.keys(openNotices)) {
+          if (!ids.has(id)) {
+            bumpTaskMutation(id);
+            delete openNotices[id];
+          }
+        }
+        for (const id of Array.from(latestTasks.keys())) {
+          if (!ids.has(id)) {
+            bumpTaskMutation(id);
+            latestTasks.delete(id);
+          }
+        }
         renderQueue();
+      } catch (e) {
+        localLog("error", "清理失败：" + e);
+      } finally {
+        for (const id of targetIds) clearingTaskIds.delete(id);
+        clearFinishedInFlight = false;
       }
-      catch (e) { localLog("error", "清理失败：" + e); }
     });
   }
 }
@@ -564,6 +900,7 @@ async function loadSettings(config = null) {
     concSel.value = o.value;
   }
   $("cfg-bilingual").checked = !!CFG.export?.bilingual;
+  $("cfg-export-engine").value = CFG.export?.engine || "webview2";
   $("cfg-toc").checked = !!CFG.export?.toc;
   $("cfg-twocolumn").checked = !!CFG.export?.two_column;
   $("cfg-skiprefs").checked = CFG.translate?.skip_references !== false;
@@ -640,7 +977,7 @@ const FONT_PRESETS = {
 // ------------------------------------------------ 中英底色配色（色板 + 实时预览）
 
 // 英文引用块配色预设：键与后端 render.enQuoteCSS 对应，色值两侧保持一致。
-// paper 为现状默认（后端 const css 即此值，无需覆盖注入）。
+// paper 为默认样式（后端 const css 即此值，无需覆盖注入）。
 const ENBG_PRESETS = {
   paper: { label: "米白（默认）", bg: "#fafaf7", ink: "#555b55" },
   cool:  { label: "冷灰蓝（推荐）", bg: "#f0f4f7", ink: "#3e4c54" },
@@ -649,7 +986,7 @@ const ENBG_PRESETS = {
   none:  { label: "无底色", bg: "transparent", ink: "#555b55" },
 };
 
-// 中文正文纸色/墨色预设：键与后端 render.zhBodyCSS 对应。paper=白纸黑墨现状
+// 中文正文纸色/墨色预设：键与后端 render.zhBodyCSS 对应。paper 为默认白纸黑墨
 // （后端不注入覆盖）；四档彩色纸各配一组深墨，保证对比度且墨色彼此可辨。
 const ZHBG_PRESETS = {
   paper: { label: "白色（默认）", bg: "#fff", ink: "#1e2320" },
@@ -1856,22 +2193,67 @@ function bindOutputDirActions() {
   const open = $("btn-outdir-open");
   if (open) {
     open.addEventListener("click", async () => {
-      let dir = ($("cfg-outdir").value || CFG.export?.output_dir || "").trim();
-      if (!dir) {
-        try { dir = ((await App.GetConfig())?.export?.output_dir || "").trim(); } catch {}
-      }
-      if (!dir) {
-        await showModal({ icon: "warn", title: "暂无可打开的目录", body: "请先通过「选择目录」指定归档位置。" });
-        return;
-      }
+      if (openPathInFlight) return;
+      openPathInFlight = true;
       try {
-        await App.OpenPath(dir);
+        let dir = ($("cfg-outdir").value || CFG.export?.output_dir || "").trim();
+        if (!dir) {
+          try { dir = ((await App.GetConfig())?.export?.output_dir || "").trim(); } catch {}
+        }
+        if (!dir) {
+          await showModal({ icon: "warn", title: "暂无可打开的目录", body: "请先通过「选择目录」指定归档位置。" });
+          return;
+        }
+        if (typeof App.LocatePath === "function") {
+          const res = await App.LocatePath(dir, "dir", "");
+          if (res && res.status !== "ok") {
+            const shown = res.path || dir;
+            if (res.status === "invalid_path") {
+              localLog("warn", `归档路径格式不正确（${shown}）：${res.message || ""}`);
+              await showModal({
+                icon: "warn",
+                title: "归档路径格式不正确",
+                body: `路径 <code>${esc(shown)}</code> 不是完整的绝对路径。请填写完整路径（例如 <code>D:\\Literature Library</code>）或通过「选择目录」选取。`,
+              });
+            } else if (res.status === "missing") {
+              localLog("warn", `归档目录尚未创建（${shown}）：${res.message || ""}`);
+              await showModal({
+                icon: "warn",
+                title: "目录尚未创建",
+                body: `路径 <code>${esc(shown)}</code> 当前不存在（默认归档目录会在首次处理文献时自动建立）。`,
+              });
+            } else if (res.status === "busy" || res.status === "timeout") {
+              const title = res.status === "busy" ? "上一次定位仍在进行中" : "资源管理器仍在处理中";
+              const detail = res.message || "系统资源管理器仍在处理上一次操作，请稍候后再试。";
+              localLog("warn", `${title}（${shown}）：${detail}`);
+              await showModal({
+                icon: "warn",
+                title,
+                body: `${res.status === "timeout" ? `路径：<code>${esc(shown)}</code><br>` : ""}${esc(detail)}`,
+              });
+            } else {
+              const detail = res.message || "目录不可访问或打开失败";
+              localLog("warn", `无法打开归档目录（${shown}）：${detail}`);
+              await showModal({
+                icon: "warn",
+                title: "无法打开归档目录",
+                body: `路径 <code>${esc(shown)}</code> 无法访问或打开失败。<br>${esc(detail)}`,
+              });
+            }
+          }
+        } else {
+          await App.OpenPath(dir);
+        }
       } catch (e) {
+        const msg = String(e || "未知错误");
+        localLog("error", `打开归档目录失败：${msg}`);
         await showModal({
-          icon: "warn",
-          title: "目录尚未创建或无法打开",
-          body: `路径 <code>${esc(dir)}</code> 当前不存在或不可访问（默认归档目录会在首次处理文献时自动建立）。`,
+          icon: "bad",
+          title: "无法打开归档目录",
+          body: `${esc(msg)}`,
         });
+      } finally {
+        openPathInFlight = false;
       }
     });
   }
