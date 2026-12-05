@@ -4,7 +4,7 @@
 
 #define AppName "Literature Translation"
 #ifndef AppVersion
-#define AppVersion "1.5.0"
+#define AppVersion "1.5.1"
 #endif
 #ifndef PayloadDir
 #define PayloadDir "..\package\Literature-Translation"
@@ -39,11 +39,14 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+[InstallDelete]
+; 第三方声明现统一写入 THIRD_PARTY_NOTICES.txt，覆盖升级时在安装开始阶段删除 {app}\licenses 下全部内容（仅限该目录，不影响文献库、配置与新版声明文件）。
+Type: filesandordirs; Name: "{app}\licenses"
+
 [Files]
 Source: "{#PayloadDir}\Literature-Translation.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PayloadDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\Literature-Translation.exe"

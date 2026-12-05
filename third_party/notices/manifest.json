@@ -1,0 +1,482 @@
+{
+  "schema_version": 1,
+  "description": "Curated bundled-asset notices and explicitly audited Go-module notice exclusions for Literature Translation.",
+  "bundled_notices": [
+    {
+      "id": "katex-code",
+      "name": "KaTeX (JavaScript & CSS)",
+      "version": "bundled in internal/render/assets/katex",
+      "scope": "exe",
+      "embedded_in": "internal/render/assets/katex/{katex.min.js,katex.min.css,render.js}",
+      "license_summary": "MIT",
+      "copyright": "Copyright (c) 2013-2020 Khan Academy and other contributors",
+      "source_file": "internal/render/assets/katex/LICENSE",
+      "guard_files": [
+        { "path": "internal/render/assets/katex/katex.min.js", "sha256": "e8d885505949f3a5f4abdd5dd0d53696bd1371ad26ffbf4f310dcd77c8cdae89" },
+        { "path": "internal/render/assets/katex/katex.min.css", "sha256": "19095127357ed6d29fe0a63a6b000c913a89f7f1963b765dd3715e97c9852e75" },
+        { "path": "internal/render/assets/katex/render.js", "sha256": "22020e81aeab1eef87beb2212562f324260b5d8f846f80cc438b22d7121a7119" },
+        { "path": "internal/render/assets/katex/LICENSE", "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3" }
+      ]
+    },
+    {
+      "id": "katex-math-fonts",
+      "name": "KaTeX Math Fonts (20 WOFF2 files, 12 Reserved Font Names)",
+      "version": "bundled in internal/render/assets/katex/fonts",
+      "scope": "exe",
+      "embedded_in": "internal/render/assets/katex/fonts/*.woff2",
+      "license_summary": "SIL Open Font License 1.1",
+      "copyright": "Copyright (c) 2009-2010 Design Science, Inc.; Copyright (c) 2014-2018 Khan Academy",
+      "source_file": "third_party/notices/katex-fonts-ofl.txt",
+      "guard_dir": {
+        "path": "internal/render/assets/katex/fonts",
+        "filter": "*.woff2",
+        "expected_count": 20,
+        "expected_tree_sha256": "1f00e7ec7ec70f450f7910e7e1f7bc92424fdc024fefef429da2e4ea8fe204dd",
+        "expected_files": [
+          { "name": "KaTeX_AMS-Regular.woff2", "sha256": "0cdd387c9590a1a9f9794560022dbb59654a7d86f187aa0c81495ad42d3a7308" },
+          { "name": "KaTeX_Caligraphic-Bold.woff2", "sha256": "de7701e42cf1f4cf0b766c03fb27977207eee2f4fd5d76fa82188406da43ea4c" },
+          { "name": "KaTeX_Caligraphic-Regular.woff2", "sha256": "5d53e70ad607c2352162dec9e0923fb54ecdafaccbf604cd8dcf7d00facb989b" },
+          { "name": "KaTeX_Fraktur-Bold.woff2", "sha256": "74444efd593c005e3f4573b44524704c0af0a937fe911cca9e94068d0d140d3f" },
+          { "name": "KaTeX_Fraktur-Regular.woff2", "sha256": "51814d270d06ff0255dba0799994fa4d8c84d11f09951d47595f4abb1f3602dc" },
+          { "name": "KaTeX_Main-Bold.woff2", "sha256": "0f60d1b897938ec918c8ce073092411baf9438f6739465693ff18b0f9d20b021" },
+          { "name": "KaTeX_Main-BoldItalic.woff2", "sha256": "99cd42a3c072d918f2f44984a807cf7aa16e13545fd0875fc07c6c65f99e715b" },
+          { "name": "KaTeX_Main-Italic.woff2", "sha256": "97479ca6cce906abc961ecac96faa5f9ca2e61b8e7670d475826bcdee9a7c267" },
+          { "name": "KaTeX_Main-Regular.woff2", "sha256": "c2342cd8b869e01752a9321dc17213fc40d4d04c79688c1d43f2cf316abd7866" },
+          { "name": "KaTeX_Math-BoldItalic.woff2", "sha256": "dc47344dbb6cb5b655c8460d561f4df5f501b90c804ad3c6cec65fe322351ab1" },
+          { "name": "KaTeX_Math-Italic.woff2", "sha256": "7af58c5ec8f132a2ddde9027c6d7814decce4d3b822a11192a42a20e2e973264" },
+          { "name": "KaTeX_SansSerif-Bold.woff2", "sha256": "e99ae51144bf1232efcc1bfe5add36262c6866b0faab24fa75740e1b98577a62" },
+          { "name": "KaTeX_SansSerif-Italic.woff2", "sha256": "00b26ac825e2095056396e0553b8ac26d3f8ad158c3826e28b4c45b385c4714a" },
+          { "name": "KaTeX_SansSerif-Regular.woff2", "sha256": "68e8c73ef42afd3ccec58bf0fba302cce448938e7fc020a5e31f8a952eee1342" },
+          { "name": "KaTeX_Script-Regular.woff2", "sha256": "036d4e95149b69ff9bcc0cd55771efeb25ffa3947293e69acd78d5ac328c684b" },
+          { "name": "KaTeX_Size1-Regular.woff2", "sha256": "6b47c40166b6dbe21a5dfca7718413f2147fd2399be1ba605d8ad39cedf25dfe" },
+          { "name": "KaTeX_Size2-Regular.woff2", "sha256": "d04c54219f9eaec6d4d4fd42dfb28785975a4794d6b2fc71e566b9cd6db842dd" },
+          { "name": "KaTeX_Size3-Regular.woff2", "sha256": "73d591271b1604960cb10bb90fee021670af7297017e0e98480b332d11f51995" },
+          { "name": "KaTeX_Size4-Regular.woff2", "sha256": "a4af7d414440a1c1790825cfb700cf9cf43b0f2c4b04f0ebc523011ad9853ec0" },
+          { "name": "KaTeX_Typewriter-Regular.woff2", "sha256": "71d517d67827787cfabdf186914cc3358eda539e37931941f2b2fd4a21f68c0b" }
+        ]
+      }
+    },
+    {
+      "id": "lxgw-wenkai-font",
+      "name": "LXGW WenKai (霞鹜文楷) Font Software",
+      "version": "bundled in internal/render/assets/lxgw",
+      "scope": "exe",
+      "embedded_in": "internal/render/assets/lxgw/files/*.woff2",
+      "license_summary": "SIL Open Font License 1.1",
+      "copyright": "Copyright 2021-2023 LXGW; Copyright 2020 The Klee Project Authors",
+      "source_file": "internal/render/assets/lxgw/OFL.txt",
+      "guard_files": [
+        { "path": "internal/render/assets/lxgw/OFL.txt", "sha256": "932999b6451e2c5b61f93c9d9a34d22742f81e41a192d2ad65acc300ba942298" },
+        { "path": "internal/render/assets/lxgw/lxgwwenkai-regular.css", "sha256": "05878e854d5bfee18bc92ff6c5b85b3fd8ea10e3960a839423ff905d7df2b56f" },
+        { "path": "internal/render/assets/lxgw/lxgwwenkai-bold.css", "sha256": "c106df711132207863f25e23e9732316f2807b0501c58786ea99a4ea072de8fd" }
+      ],
+      "guard_dir": {
+        "path": "internal/render/assets/lxgw/files",
+        "filter": "*.woff2",
+        "expected_count": 194,
+        "expected_tree_sha256": "bda316330dfe6151d6e93b29d0e3eb2b99a12192c27d45923f51451cbeb18bd9"
+      }
+    },
+    {
+      "id": "lxgw-wenkai-webfont",
+      "name": "lxgw-wenkai-webfont Packaging",
+      "version": "bundled in internal/render/assets/lxgw",
+      "scope": "exe",
+      "embedded_in": "internal/render/assets/lxgw/{lxgwwenkai-regular.css,lxgwwenkai-bold.css,files/*.woff2}",
+      "license_summary": "MIT",
+      "copyright": "Copyright (c) 2021 Chawye Hsu",
+      "source_file": "internal/render/assets/lxgw/LICENSE",
+      "guard_files": [
+        { "path": "internal/render/assets/lxgw/LICENSE", "sha256": "93f6a553f49fa44ce45308a386c320a665b36ca10b4e96ae5f110827d9c2dd3c" }
+      ]
+    },
+    {
+      "id": "pdfcpu-roboto-regular",
+      "name": "Roboto Regular Font (embedded by pdfcpu)",
+      "version": "via github.com/pdfcpu/pdfcpu v0.16.4",
+      "scope": "exe",
+      "embedded_in": "github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model/resources/Roboto-Regular.ttf",
+      "license_summary": "Apache License 2.0",
+      "copyright": "Copyright 2011 Google Inc. All Rights Reserved.",
+      "source_file": "third_party/notices/roboto-apache2.txt",
+      "guard_module_file": {
+        "module": "github.com/pdfcpu/pdfcpu",
+        "version": "v0.16.4",
+        "relative_path": "pkg/pdfcpu/model/resources/Roboto-Regular.ttf",
+        "sha256": "017c0be9aaa6d0359737e1fa762ad304c0e0107927faff5a6c1f415c7f5244ed"
+      }
+    },
+    {
+      "id": "pdfium-wasm-provenance",
+      "name": "PDFium WebAssembly Binary — Provenance & Build Summary",
+      "version": "Chromium/PDFium 158.0.8111.0 (via go-pdfium v1.21.4)",
+      "scope": "exe",
+      "embedded_in": "github.com/klippa-app/go-pdfium/internal/pdfium_wasm/pdfium.wasm",
+      "license_summary": "BSD-3-Clause / Apache-2.0 + bundled third-party licenses",
+      "copyright": "The PDFium Authors and bundled component authors (see individual notices below)",
+      "source_file": "third_party/notices/pdfium-wasm/PROVENANCE.txt",
+      "guard_module_file": {
+        "module": "github.com/klippa-app/go-pdfium",
+        "version": "v1.21.4",
+        "relative_path": "internal/pdfium_wasm/pdfium.wasm",
+        "sha256": "e6f77e01dce34de05ad62515114152da580b64c23871e3e3e2afef3f7bb88ade"
+      }
+    },
+    {
+      "id": "pdfium-core",
+      "name": "PDFium (embedded in pdfium.wasm)",
+      "version": "158.0.8111.0",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "BSD-3-Clause and Apache License 2.0",
+      "copyright": "Copyright 2014 The PDFium Authors",
+      "source_file": "third_party/notices/pdfium-wasm/pdfium.txt"
+    },
+    {
+      "id": "pdfium-binaries-pipeline",
+      "name": "pdfium-binaries (WebAssembly build scripts & patches)",
+      "version": "chromium/8111 / wasm-standalone",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "MIT",
+      "copyright": "Copyright 2014-2025 Benoit Blanchon",
+      "source_file": "third_party/notices/pdfium-wasm/pdfium-binaries-mit.txt"
+    },
+    {
+      "id": "pdfium-abseil",
+      "name": "Abseil C++ (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS a00d74bb",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Apache License 2.0",
+      "copyright": "The Abseil Authors",
+      "source_file": "third_party/notices/pdfium-wasm/abseil.txt"
+    },
+    {
+      "id": "pdfium-agg23",
+      "name": "Anti-Grain Geometry 2.3 (bundled in pdfium.wasm)",
+      "version": "2.3 (PDFium 8111)",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Permissive (AGG 2.3)",
+      "copyright": "Copyright (C) 2002-2005 Maxim Shemanarev",
+      "source_file": "third_party/notices/pdfium-wasm/agg23.txt"
+    },
+    {
+      "id": "pdfium-dragonbox-apache",
+      "name": "Dragonbox — Apache-2.0 with LLVM Exception (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS beeeef91",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Apache-2.0 WITH LLVM-exception",
+      "copyright": "Junekey Jeon",
+      "source_file": "third_party/notices/pdfium-wasm/dragonbox-Apache2-LLVM.txt"
+    },
+    {
+      "id": "pdfium-dragonbox-boost",
+      "name": "Dragonbox — Boost Software License 1.0 (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS beeeef91",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "BSL-1.0",
+      "copyright": "Junekey Jeon",
+      "source_file": "third_party/notices/pdfium-wasm/dragonbox-Boost.txt"
+    },
+    {
+      "id": "pdfium-fast-float",
+      "name": "fast_float (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS b0ab987b",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "MIT",
+      "copyright": "Copyright (c) 2021 The fast_float authors",
+      "source_file": "third_party/notices/pdfium-wasm/fast_float.txt"
+    },
+    {
+      "id": "pdfium-freetype",
+      "name": "FreeType (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS 891f904e",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "FreeType Project License (FTL)",
+      "copyright": "Copyright 1996-2002, 2006 David Turner, Robert Wilhelm, and Werner Lemberg (The FreeType Project)",
+      "source_file": "third_party/notices/pdfium-wasm/freetype.txt"
+    },
+    {
+      "id": "pdfium-harfbuzz",
+      "name": "HarfBuzz (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS ff36703b",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Old MIT",
+      "copyright": "Copyright (c) 2010-2022 Google, Inc. and HarfBuzz contributors",
+      "source_file": "third_party/notices/pdfium-wasm/harfbuzz.txt"
+    },
+    {
+      "id": "pdfium-highway",
+      "name": "Google Highway (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS 2607d3b5",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Apache License 2.0",
+      "copyright": "The Highway Authors",
+      "source_file": "third_party/notices/pdfium-wasm/highway.txt"
+    },
+    {
+      "id": "pdfium-icu",
+      "name": "ICU (bundled in pdfium.wasm)",
+      "version": "ICU 78 (PDFium 8111 DEPS 5aa52620)",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Unicode License v3",
+      "copyright": "Copyright (c) 2016-2025 Unicode, Inc. and contributors",
+      "source_file": "third_party/notices/pdfium-wasm/icu.txt"
+    },
+    {
+      "id": "pdfium-lcms",
+      "name": "Little CMS / lcms2 (bundled in pdfium.wasm)",
+      "version": "PDFium 8111",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "MIT",
+      "copyright": "Copyright (c) 1998-2026 Marti Maria Saguer",
+      "source_file": "third_party/notices/pdfium-wasm/lcms.txt"
+    },
+    {
+      "id": "pdfium-libjpeg-turbo-md",
+      "name": "libjpeg-turbo — License Summary (bundled in pdfium.wasm)",
+      "version": "3.1.0 (PDFium 8111 DEPS 640f254a)",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "IJG / Modified BSD-3-Clause / zlib",
+      "copyright": "Copyright (C) 1991-2024 The libjpeg-turbo Project and many others",
+      "source_file": "third_party/notices/pdfium-wasm/libjpeg_turbo.md"
+    },
+    {
+      "id": "pdfium-libjpeg-turbo-ijg",
+      "name": "libjpeg-turbo — IJG README (bundled in pdfium.wasm)",
+      "version": "3.1.0 (PDFium 8111 DEPS 640f254a)",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "IJG",
+      "copyright": "Copyright (C) 1991-2016, Thomas G. Lane, Guido Vollbeding",
+      "source_file": "third_party/notices/pdfium-wasm/libjpeg_turbo.ijg"
+    },
+    {
+      "id": "pdfium-libopenjpeg",
+      "name": "OpenJPEG (bundled in pdfium.wasm)",
+      "version": "PDFium 8111",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "BSD-2-Clause",
+      "copyright": "Communications and Remote Sensing Laboratory, Universite catholique de Louvain (UCL), and contributors",
+      "source_file": "third_party/notices/pdfium-wasm/libopenjpeg.txt"
+    },
+    {
+      "id": "pdfium-libpng",
+      "name": "libpng (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS 0179a807",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "PNG Reference Library License v2",
+      "copyright": "libpng Contributing Authors",
+      "source_file": "third_party/notices/pdfium-wasm/libpng.txt"
+    },
+    {
+      "id": "pdfium-libyuv",
+      "name": "libyuv (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS eb8eda9c",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "BSD-3-Clause",
+      "copyright": "Copyright 2011 The LibYuv Project Authors",
+      "source_file": "third_party/notices/pdfium-wasm/libyuv.txt"
+    },
+    {
+      "id": "pdfium-simdutf",
+      "name": "simdutf (bundled in pdfium.wasm)",
+      "version": "PDFium 8111 DEPS f7356eed",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "MIT / Apache-2.0",
+      "copyright": "Copyright 2021 The simdutf authors",
+      "source_file": "third_party/notices/pdfium-wasm/simdutf.txt"
+    },
+    {
+      "id": "pdfium-zlib",
+      "name": "zlib (bundled in pdfium.wasm)",
+      "version": "1.3.2.1 (PDFium 8111 DEPS 456ae730)",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Zlib",
+      "copyright": "Copyright (C) 1995-2026 Jean-loup Gailly and Mark Adler",
+      "source_file": "third_party/notices/pdfium-wasm/zlib.txt"
+    },
+    {
+      "id": "pdfium-emscripten",
+      "name": "Emscripten Runtime (linked into pdfium.wasm)",
+      "version": "Emscripten standalone WASM sysroot",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "MIT / UIUC-NCSA",
+      "copyright": "Copyright (c) 2010-2014 Emscripten authors",
+      "source_file": "third_party/notices/pdfium-wasm/emscripten.txt"
+    },
+    {
+      "id": "pdfium-musl",
+      "name": "musl libc (linked via Emscripten sysroot into pdfium.wasm)",
+      "version": "Emscripten bundled musl",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "MIT",
+      "copyright": "Copyright (c) 2005-2020 Rich Felker, et al.",
+      "source_file": "third_party/notices/pdfium-wasm/musl.txt"
+    },
+    {
+      "id": "pdfium-llvm-libcxx",
+      "name": "LLVM libc++ (linked via Emscripten sysroot into pdfium.wasm)",
+      "version": "Emscripten bundled libc++",
+      "scope": "exe",
+      "embedded_in": "pdfium.wasm",
+      "license_summary": "Apache-2.0 WITH LLVM-exception",
+      "copyright": "The LLVM Project",
+      "source_file": "third_party/notices/pdfium-wasm/llvm-libcxx.txt"
+    },
+    {
+      "id": "inno-chinese-simplified-isl",
+      "name": "Inno Setup Chinese Simplified Translation (Setup installer only)",
+      "version": "Inno Setup 6.5.0+ translation",
+      "scope": "installer",
+      "embedded_in": "build/installer/ChineseSimplified.isl (Windows Setup installer only; not embedded in Literature-Translation.exe)",
+      "license_summary": "MIT",
+      "copyright": "Copyright (c) 2019 - 2020 kirakira",
+      "maintainer": "Zhenghan Yang (Kira)",
+      "source_file": "third_party/notices/inno-chinese-simplified-mit.txt",
+      "guard_files": [
+        { "path": "build/installer/ChineseSimplified.isl", "sha256": "e0b0b350e2245f3c5e65586dfe43d574f6e7f06f2261149aba284954b3fc9a8d" }
+      ]
+    }
+  ],
+  "go_module_exclusions": [
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "cmd/wails/internal/template/base/frontend/dist/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/generate/assets/common/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/generate/assets/lit/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/generate/assets/preact/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/generate/assets/react/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/generate/assets/vue/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/generate/plain/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/lit/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/lit-ts/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/plain/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/preact/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/preact-ts/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/react/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/react-ts/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/svelte/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/svelte-ts/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/vanilla/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/vanilla-ts/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/vue/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    },
+    {
+      "module": "github.com/wailsapp/wails/v2",
+      "relative_path": "pkg/templates/templates/vue-ts/frontend/src/assets/fonts/OFL.txt",
+      "sha256": "8656c2a27357b3140047a39b27e3cd928256544ad8a004ef77087f761358208c",
+      "reason": "Wails CLI project scaffold Nunito font OFL; package is not compiled into Literature-Translation.exe and Nunito font bytes are not embedded."
+    }
+  ]
+}

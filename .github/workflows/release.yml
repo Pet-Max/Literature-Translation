@@ -1,4 +1,4 @@
-# release.yml — 发布工作流：push v* tag 或手动触发 → 核对版本 → 编译校验 → 打包双包 → 发布 Release。
+# release.yml — 发布工作流：push v* tag 或手动触发 → 核对版本 → 编译校验 → 收集并核验第三方声明 → 打包双包 → 发布 Release。
 # 仅负责构建与发布，不重复执行测试（测试由 Check.yml 负责）。
 name: Release
 
@@ -104,14 +104,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = 'build/package/Literature-Translation'
-          $licenses = Join-Path $stage 'licenses'
-          New-Item -ItemType Directory -Force $licenses, 'dist' | Out-Null
+          $audit = 'build/package/audit'
+          if (Test-Path 'build/package') { Remove-Item -Recurse -Force 'build/package' }
+          New-Item -ItemType Directory -Force $stage, 'dist' | Out-Null
           Copy-Item 'build/bin/Literature-Translation.exe' $stage/
           Copy-Item 'LICENSE' $stage/
-          Copy-Item 'internal/render/assets/katex/LICENSE' (Join-Path $licenses 'KaTeX-MIT.txt')
-          Copy-Item 'internal/render/assets/lxgw/LICENSE' (Join-Path $licenses 'LXGW-WenKai-Webfont-MIT.txt')
-          Copy-Item 'internal/render/assets/lxgw/OFL.txt' (Join-Path $licenses 'LXGW-WenKai-OFL.txt')
-          & ./scripts/collect-notices.ps1 -Binary (Join-Path $stage 'Literature-Translation.exe') -OutputDirectory $stage
+          & ./scripts/collect-notices.ps1 -Binary (Join-Path $stage 'Literature-Translation.exe') -OutputDirectory $stage -AuditDirectory $audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./scripts/verify-notices.ps1 -StageDirectory $stage -AuditDirectory $audit -ExpectedStagedFiles 'LICENSE,Literature-Translation.exe,THIRD_PARTY_NOTICES.txt'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $zip = "Literature-Translation-$env:RELEASE_TAG-windows-amd64-portable.zip"
           $setup = "Literature-Translation-Setup-$env:RELEASE_TAG-windows-amd64.exe"
@@ -119,7 +120,8 @@ jobs:
 
           $isccPaths = @(
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-            'C:\Program Files\Inno Setup 6\ISCC.exe'
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
           )
           $iscc = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) {
@@ -141,6 +143,14 @@ jobs:
           }
           [IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/checksums.txt'), ($lines -join [char]10) + [char]10, [Text.Encoding]::ASCII)
           Get-Content dist/checksums.txt
+
+      - name: Upload third-party notice audit artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notice-audit-${{ env.RELEASE_TAG }}-${{ github.run_attempt }}
+          path: build/package/audit
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Upload build artifacts (no publish)
         if: steps.ver.outputs.publish != 'true'

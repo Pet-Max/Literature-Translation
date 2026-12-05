@@ -36,6 +36,13 @@ jobs:
           CGO_ENABLED: "1"
         run: go test -race -count=1 -timeout=10m ./...
 
+      - name: third-party notice audit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/verify-notices.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

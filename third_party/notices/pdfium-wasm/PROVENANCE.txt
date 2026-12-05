@@ -1,0 +1,29 @@
+PDFium WebAssembly Binary Provenance & Audited Notice Set
+=========================================================
+
+Embedded artifact:
+  - Go module: github.com/klippa-app/go-pdfium v1.21.4
+  - Embedded path: internal/pdfium_wasm/pdfium.wasm
+  - Byte size: 5,828,543 bytes
+  - SHA-256: e6f77e01dce34de05ad62515114152da580b64c23871e3e3e2afef3f7bb88ade
+
+Upstream source & build lineage:
+  - go-pdfium commit: 11bf9b41
+  - Chromium / PDFium revision: 158.0.8111.0 (refs/heads/chromium/8111)
+  - Build pipeline: jerbob92/pdfium-binaries (wasm-standalone branch, forked from
+    bblanchon/pdfium-binaries) compiling PDFium with Emscripten STANDALONE_WASM=1
+    (pdf_enable_v8=false, pdf_enable_xfa=false, pdf_use_agg=true, pdf_use_libyuv=true,
+    pdf_bundle_freetype=true, pdf_enable_brotli=false, pdf_use_skia=false).
+  - License texts for PDFium 158.0.8111.0 and its linked third-party libraries were
+    collected verbatim from the bblanchon/pdfium-binaries chromium/8111 pdfium-wasm.tgz
+    release, supplemented with verbatim upstream licenses for libyuv (PDFium 8111 DEPS
+    eb8eda9c), pdfium-binaries (MIT), and Emscripten standalone WASM sysroot components
+    (Emscripten MIT/NCSA, musl MIT, LLVM libc++ Apache-2.0 with LLVM Exception).
+
+Required FreeType credit (FreeType Project License):
+  Portions of this software are copyright (C) 1996-2002, 2006 The FreeType Project
+  (www.freetype.org). All rights reserved.
+
+Scope note:
+  This provenance summary records the upstream build lineage of the embedded
+  pdfium.wasm binary above and is not a formal legal compliance certification.

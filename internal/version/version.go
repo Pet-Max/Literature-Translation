@@ -2,9 +2,10 @@
 // 版本号来源。
 // 改版本需同步本文件 + wails.json + build/windows/winres.json +
 // build/windows/wails.exe.manifest + build/installer/installer.iss +
-// frontend/dist/index.html，并按 scripts/build.bat 中的说明重新生成 .syso。
+// frontend/dist/index.html + .github/ISSUE_TEMPLATE/bug_report.yml，
+// 并按 scripts/build.bat 中的说明重新生成 .syso。
 package version
 
-const Version = "v1.5.0"
+const Version = "v1.5.1"
 
 func Display() string { return Version }
