@@ -4,7 +4,7 @@
 
 #define AppName "Literature Translation"
 #ifndef AppVersion
-#define AppVersion "1.5.1"
+#define AppVersion "1.6.0"
 #endif
 #ifndef PayloadDir
 #define PayloadDir "..\package\Literature-Translation"
@@ -40,13 +40,18 @@ Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
-; 第三方声明现统一写入 THIRD_PARTY_NOTICES.txt，覆盖升级时在安装开始阶段删除 {app}\licenses 下全部内容（仅限该目录，不影响文献库、配置与新版声明文件）。
+; 许可与第三方声明统一置于 {app}\licenses，Typst 独立置于 {app}\typst。
+; 覆盖升级时先清理旧版残留（v1.5.0 {app}\licenses 旧拆分文件、v1.5.1 根目录 LICENSE / THIRD_PARTY_NOTICES.txt，以及早期开发构建根目录 typst.exe），绝不影响文献库与配置。
 Type: filesandordirs; Name: "{app}\licenses"
+Type: files; Name: "{app}\LICENSE"
+Type: files; Name: "{app}\THIRD_PARTY_NOTICES.txt"
+Type: files; Name: "{app}\typst.exe"
 
 [Files]
 Source: "{#PayloadDir}\Literature-Translation.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PayloadDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#PayloadDir}\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\typst\typst.exe"; DestDir: "{app}\typst"; Flags: ignoreversion
+Source: "{#PayloadDir}\licenses\LICENSE"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "{#PayloadDir}\licenses\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\Literature-Translation.exe"

@@ -165,7 +165,7 @@ func (h *wv2Host) navigateSTA(ctx context.Context, url string) error {
 		if err == nil {
 			hr, _, _ := h.rawWV2.vtbl.Navigate.Call(uintptr(unsafe.Pointer(h.rawWV2)), uintptr(unsafe.Pointer(u)))
 			if int32(hr) < 0 {
-				err = fmt.Errorf("Navigate 0x%x", hr)
+				err = fmt.Errorf("navigate 0x%x", hr)
 			}
 		}
 		if err != nil {
@@ -283,11 +283,11 @@ func injectPrintPageCSS(htmlDoc string, footer bool) (string, error) {
 	return htmlDoc[:idx] + pageCSS + htmlDoc[idx:], nil
 }
 
-func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf func(string)) (int, error) {
+func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf func(string)) (htmlPrintStats, error) {
 	ctx, cancelFailure := context.WithCancelCause(ctx)
 	defer cancelFailure(nil)
 	if _, err := WebView2Version(); err != nil {
-		return 0, fmt.Errorf("缺少可用WebView2 Runtime（不会自动下载安装）: %w", err)
+		return htmlPrintStats{}, fmt.Errorf("缺少可用WebView2 Runtime（不会自动下载安装）: %w", err)
 	}
 	// 浏览器附加参数通过 webviewloader.WithAdditionalBrowserArguments 显式传入，
 	// 同时清理进程环境变量以避免外部环境干扰当前隔离工人。
@@ -297,17 +297,17 @@ func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf 
 	var err error
 	htmlDoc, err = injectPrintPageCSS(htmlDoc, req.Footer)
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 	token := hex.EncodeToString(nonce[:])
 	pagePath, handler := printHandler(req.WorkDir, htmlDoc, req.Options.UserFontsDir, token)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
@@ -317,7 +317,7 @@ func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf 
 	defer runtime.UnlockOSThread()
 	needUninit, err := ensureSTA()
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 	if needUninit {
 		defer windows.CoUninitialize()
@@ -326,20 +326,20 @@ func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			if cause := context.Cause(ctx); cause != nil {
-				return 0, cause
+				return htmlPrintStats{}, cause
 			}
 		}
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 	emitWorkerEvent(workerEvent{Type: "browser-ready", PID: host.browserID})
 	type result struct {
-		errors int
-		err    error
+		stats htmlPrintStats
+		err   error
 	}
 	done := make(chan result, 1)
 	go func() {
-		n, err := host.renderHTML(ctx, origin+pagePath, req.OutPDF, logf)
-		done <- result{n, err}
+		st, err := host.renderHTML(ctx, origin+pagePath, req.OutPDF, logf)
+		done <- result{st, err}
 		host.closeSTA()
 	}()
 	var msg msgW
@@ -354,75 +354,141 @@ func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf 
 	select {
 	case r := <-done:
 		if context.Cause(ctx) != nil {
-			return r.errors, context.Cause(ctx)
+			return r.stats, context.Cause(ctx)
 		}
-		return r.errors, r.err
+		return r.stats, r.err
 	case <-ctx.Done():
-		return 0, context.Cause(ctx)
+		return htmlPrintStats{}, context.Cause(ctx)
 	}
 }
 
-func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(string)) (int, error) {
+func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(string)) (htmlPrintStats, error) {
 	navCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err := h.navigateSTA(navCtx, url)
 	cancel()
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
+	}
+	var vp struct {
+		InnerWidth float64 `json:"w"`
+		DPR        float64 `json:"dpr"`
+	}
+	if err = h.evalValue(ctx, `({w:window.innerWidth,dpr:window.devicePixelRatio||1})`, &vp); err != nil {
+		return htmlPrintStats{}, fmt.Errorf("读取打印视口失败: %w", err)
+	}
+	if vp.InnerWidth < 800 || math.Abs(vp.DPR-1.0) > 0.05 {
+		return htmlPrintStats{}, fmt.Errorf("打印视口缩放异常: innerWidth=%.1f devicePixelRatio=%.3f（期望 >=800 且 DPR=1.0）", vp.InnerWidth, vp.DPR)
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	for {
 		var ready bool
 		if err = h.evalValue(waitCtx, `window.__ktxDone===true && (!document.fonts || document.fonts.status==='loaded') && Array.from(document.images).every(i=>i.complete)`, &ready); err != nil {
-			return 0, err
+			return htmlPrintStats{}, err
 		}
 		if ready {
 			break
 		}
 		select {
 		case <-waitCtx.Done():
-			return 0, fmt.Errorf("公式／字体／图片就绪超时: %w", waitCtx.Err())
+			return htmlPrintStats{}, fmt.Errorf("公式／字体／图片就绪超时: %w", waitCtx.Err())
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
 	for i := 0; i < 2; i++ {
 		var ok bool
-		if err = h.evalValue(ctx, `(()=>{fitWideFormulas();fitWideOverflow();fitPrintFormulas();return true})()`, &ok); err != nil || !ok {
-			return 0, fmt.Errorf("打印适配失败: %v", err)
+		if err = h.evalValue(ctx, `(()=>{if(typeof prepareForPrint==='function'){return prepareForPrint();}window.__printFrozen=true;fitWideFormulas();fitWideOverflow();fitPrintFormulas();return true})()`, &ok); err != nil || !ok {
+			return htmlPrintStats{}, fmt.Errorf("打印适配失败: %v", err)
 		}
 		select {
 		case <-ctx.Done():
-			return 0, ctx.Err()
+			return htmlPrintStats{}, ctx.Err()
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
 	var stats struct {
-		Rendered   *int      `json:"rendered"`
-		Errors     *[]string `json:"errors"`
-		Total      int       `json:"total"`
-		Missing    []string  `json:"missing"`
-		FontErrors []string  `json:"fontErrors"`
-		Overflow   []string  `json:"overflow"`
+		Rendered                *int      `json:"rendered"`
+		Errors                  *[]string `json:"errors"`
+		CopyErrors              int       `json:"copyErrors"`
+		StrictWarnings          []string  `json:"strictWarnings"`
+		Total                   int       `json:"total"`
+		Missing                 []string  `json:"missing"`
+		FontErrors              []string  `json:"fontErrors"`
+		HTMLEqnCount            int       `json:"htmlEqnCount"`
+		MMLEqnCount             int       `json:"mmlEqnCount"`
+		OverflowCount           int       `json:"overflowCount"`
+		Overflow                []string  `json:"overflow"`
+		InlineOverflowCount     int       `json:"inlineOverflowCount"`
+		InlineOverflow          []string  `json:"inlineOverflow"`
+		InlinePageOverflowCount int       `json:"inlinePageOverflowCount"`
+		InlinePageOverflow      []string  `json:"inlinePageOverflow"`
 	}
-	err = h.evalValue(ctx, `(()=>{if(!window.__renderStats)throw Error('缺少公式渲染统计');return {rendered:__renderStats.rendered,errors:__renderStats.errors,total:document.querySelectorAll('.ktx,.ktx-disp').length,missing:Array.from(document.images).filter(i=>!i.complete||i.naturalWidth===0).map(i=>i.getAttribute('src')).slice(0,10),fontErrors:document.fonts?Array.from(document.fonts).filter(f=>f.status==='error').map(f=>f.family).slice(0,10):[],overflow:Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map(e=>(e.getAttribute('data-tex')||'').slice(0,100)).slice(0,5)}})()`, &stats)
+	const reportJS = `(()=>{if(typeof collectRenderReport==='function'){return collectRenderReport();}if(!window.__renderStats)throw Error('缺少公式渲染统计');var ov=Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map((e,idx)=>'#'+(idx+1)+' cw='+Math.round(e.clientWidth)+'px over='+formulaOverflowPx(e).toFixed(1)+'px '+(e.getAttribute('data-tex')||'').slice(0,80));return {rendered:__renderStats.rendered,errors:__renderStats.errors,copyErrors:__renderStats.copyErrors||0,strictWarnings:__renderStats.strictWarnings||[],total:document.querySelectorAll('.ktx,.ktx-disp').length,missing:Array.from(document.images).filter(i=>!i.complete||i.naturalWidth===0).map(i=>i.getAttribute('src')).slice(0,10),fontErrors:document.fonts?Array.from(document.fonts).filter(f=>f.status==='error').map(f=>f.family).slice(0,10):[],htmlEqnCount:document.querySelectorAll('.doc-title .eqn-num,.content .eqn-num').length,mmlEqnCount:document.querySelectorAll('.doc-title .mml-eqn-num,.content .mml-eqn-num').length,overflowCount:ov.length,overflow:ov.slice(0,8),inlineOverflowCount:0,inlineOverflow:[],inlinePageOverflowCount:0,inlinePageOverflow:[]}})()`
+	err = h.evalValue(ctx, reportJS, &stats)
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
-	if stats.Rendered == nil || stats.Errors == nil || *stats.Rendered+len(*stats.Errors) != stats.Total {
-		return 0, fmt.Errorf("公式渲染统计缺失或数量不符")
+	if stats.Rendered == nil || stats.Errors == nil {
+		return htmlPrintStats{}, fmt.Errorf("公式渲染统计缺失或数量不符（total=%d）", stats.Total)
+	}
+	if *stats.Rendered+len(*stats.Errors)+stats.CopyErrors != stats.Total {
+		return htmlPrintStats{}, fmt.Errorf("公式渲染统计缺失或数量不符（rendered=%d, errors=%d, copyErrors=%d, total=%d）",
+			*stats.Rendered, len(*stats.Errors), stats.CopyErrors, stats.Total)
 	}
 	if len(stats.Missing) > 0 {
-		return 0, fmt.Errorf("图片缺失，拒绝交付残缺PDF: %v", stats.Missing)
+		return htmlPrintStats{}, fmt.Errorf("图片缺失，拒绝交付残缺PDF: %v", stats.Missing)
 	}
 	if len(stats.FontErrors) > 0 {
-		return 0, fmt.Errorf("本地字体加载失败: %v", stats.FontErrors)
+		return htmlPrintStats{}, fmt.Errorf("本地字体加载失败: %v", stats.FontErrors)
 	}
-	if len(stats.Overflow) > 0 {
-		return 0, fmt.Errorf("公式适配后仍存在溢出或编号重叠，拒绝交付裁剪成品: %v", stats.Overflow)
+	if len(stats.Overflow) > 0 || len(stats.InlinePageOverflow) > 0 {
+		ovTotal := stats.OverflowCount
+		if ovTotal < len(stats.Overflow) {
+			ovTotal = len(stats.Overflow)
+		}
+		inlTotal := stats.InlinePageOverflowCount
+		if inlTotal < len(stats.InlinePageOverflow) {
+			inlTotal = len(stats.InlinePageOverflow)
+		}
+		samples := append(append([]string{}, stats.Overflow...), stats.InlinePageOverflow...)
+		if len(samples) > 8 {
+			samples = samples[:8]
+		}
+		return htmlPrintStats{}, fmt.Errorf("公式适配后仍存在溢出或编号重叠，拒绝交付裁剪成品（共%d处）: %v", ovTotal+inlTotal, samples)
+	}
+	if stats.InlineOverflowCount > 0 && logf != nil {
+		logf(fmt.Sprintf("警告：%d处行内公式缩至最小字号后仍越出所在栏/单元格边界，样本: %v", stats.InlineOverflowCount, stats.InlineOverflow))
 	}
 	n := len(*stats.Errors)
-	if n > 0 {
-		logf(fmt.Sprintf("警告：%d条源公式无法渲染，PDF保留明确错误提示；不计为内容验收通过", n))
+	if n > 0 && logf != nil {
+		seen := map[string]bool{}
+		uniq := 0
+		for _, m := range *stats.Errors {
+			if !seen[m] {
+				seen[m] = true
+				uniq++
+				if uniq <= 8 {
+					logf(fmt.Sprintf("公式失败样例 %d: %s", uniq, m))
+				}
+			}
+		}
+		if stats.CopyErrors > 0 {
+			logf(fmt.Sprintf("警告：%d条源公式无法渲染（去重 %d 条，另含目录副本 %d 处），PDF保留明确错误提示；不计为内容验收通过", n, uniq, stats.CopyErrors))
+		} else {
+			logf(fmt.Sprintf("警告：%d条源公式无法渲染（去重 %d 条），PDF保留明确错误提示；不计为内容验收通过", n, uniq))
+		}
 	}
-	return n, h.printToPDFSTA(ctx, out)
+	if len(stats.StrictWarnings) > 0 && logf != nil {
+		sample := stats.StrictWarnings
+		if len(sample) > 3 {
+			sample = sample[:3]
+		}
+		logf(fmt.Sprintf("提示：KaTeX 收集到 %d 条去重非致命严格模式告警，样本: %v", len(stats.StrictWarnings), sample))
+	}
+	ps := htmlPrintStats{
+		FormulaErrors: n,
+		HTMLEqnCount:  stats.HTMLEqnCount,
+		MMLEqnCount:   stats.MMLEqnCount,
+	}
+	return ps, h.printToPDFSTA(ctx, out)
 }

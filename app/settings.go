@@ -297,6 +297,15 @@ func validateTaskSettings(kind string, c *config.Config) error {
 }
 
 func validateQueuedTask(t Task, c *config.Config) error {
+	if t.RetryOnlyExport {
+		if t.RetryOverride == nil {
+			return fmt.Errorf("专用重导任务缺少原有效导出选项快照，无法重新导出，不会重新触发解析和翻译")
+		}
+		if t.RetrySnapshot == nil {
+			return fmt.Errorf("专用重导任务缺少输入快照，无法重新导出，不会重新触发解析和翻译")
+		}
+		return nil
+	}
 	err := validateTaskSettings(t.Kind, c)
 	if err == nil || (t.resumeExportRequested() && pipeline.CanResumeArchivedExport(c, t.SourcePath)) {
 		return nil

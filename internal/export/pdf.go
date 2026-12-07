@@ -140,22 +140,22 @@ func PrintPDF(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir st
 	return outPDF, nil
 }
 
-func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir string, footer bool, jobRoot string, logf func(string)) (int, error) {
+func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFontsDir string, footer bool, jobRoot string, logf func(string)) (htmlPrintStats, error) {
 	browser, err := FindBrowser()
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 
 	// 临时服务只接受携带当前打印任务令牌的请求。
 	var raw [16]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return 0, fmt.Errorf("生成访问令牌失败: %w", err)
+		return htmlPrintStats{}, fmt.Errorf("生成访问令牌失败: %w", err)
 	}
 	token := hex.EncodeToString(raw[:])
 	pagePath, handler := printHandler(workDir, htmlContent, userFontsDir, token)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	go srv.Serve(ln)
@@ -165,7 +165,7 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 	profileDir := filepath.Join(jobRoot, "legacy-profile")
 	err = os.Mkdir(profileDir, 0700)
 	if err != nil {
-		return 0, err
+		return htmlPrintStats{}, err
 	}
 	// The supervisor removes the profile only after the complete Job is empty.
 
@@ -201,9 +201,11 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 		ktxPollTimeout = 90 * time.Second
 	}
 
-	formulaErrors := 0
+	var printStats htmlPrintStats
 	var ktxStatsJSON string
 	var missingImages []string
+	const legacyPrepareJS = `typeof prepareForPrint==='function'?prepareForPrint():(window.__printFrozen=true,fitWideFormulas(),fitWideOverflow(),fitPrintFormulas(),true)`
+	const legacyReportJS = `(()=>{if(typeof collectRenderReport==='function'){return JSON.stringify(collectRenderReport());}if(!window.__renderStats||!Array.isArray(window.__renderStats.errors))return '';var ov=typeof formulaOverflowPx==='function'?Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map((e,i)=>'#'+(i+1)+' over='+formulaOverflowPx(e).toFixed(1)+'px '+(e.getAttribute('data-tex')||'').slice(0,80)):[];return JSON.stringify({rendered:window.__renderStats.rendered||0,errors:window.__renderStats.errors,copyErrors:window.__renderStats.copyErrors||0,total:document.querySelectorAll('.ktx,.ktx-disp').length,htmlEqnCount:document.querySelectorAll('.doc-title .eqn-num,.content .eqn-num').length,mmlEqnCount:document.querySelectorAll('.doc-title .mml-eqn-num,.content .mml-eqn-num').length,overflowCount:ov.length,overflow:ov.slice(0,8),inlineOverflowCount:0,inlineOverflow:[]})})()`
 	err = chromedp.Run(runCtx,
 		// 本会话所有请求带上访问令牌（对应上方 HTTP 服务的校验）
 		network.Enable(),
@@ -211,13 +213,11 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 		chromedp.Navigate(url),
 		chromedp.Poll(`window.__ktxDone === true`, nil,
 			chromedp.WithPollingTimeout(ktxPollTimeout)),
-		// 打印前由 Go 侧再驱动两轮适配（字体晚到时布局会变，页面自身
-		// 的定时器可能已经停了）：宽公式 → 宽表格/代码块 → 打印期公式
-		// 第二阶段（最小6px，见 render.js fitPrintFormulas 注释）
+		// 打印前由 Go 侧再驱动两轮冻结适配（保留全局 fitPrintFormulas 调用链）
 		chromedp.Sleep(300*time.Millisecond),
-		chromedp.Evaluate(`fitWideFormulas();fitWideOverflow();fitPrintFormulas()`, nil),
+		chromedp.Evaluate(legacyPrepareJS, nil),
 		chromedp.Sleep(400*time.Millisecond),
-		chromedp.Evaluate(`fitWideFormulas();fitWideOverflow();fitPrintFormulas()`, nil),
+		chromedp.Evaluate(legacyPrepareJS, nil),
 		chromedp.Sleep(300*time.Millisecond),
 		// 只检查文档本地图；不改变远程资源的安全策略。
 		chromedp.Evaluate(fmt.Sprintf(`Array.from(document.images).filter(img => {
@@ -230,39 +230,58 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 			}
 			return nil
 		}),
-		// 公式渲染结果整体取回（数量+样例消息）；空串说明页面异常
-		chromedp.Evaluate(`window.__renderStats && Array.isArray(window.__renderStats.errors)
-			? JSON.stringify({ n: window.__renderStats.errors.length,
-				msgs: window.__renderStats.errors.slice(0, 8) })
-			: '' `, &ktxStatsJSON),
+		// 公式渲染与溢出报告整体取回（兼容路线保留产物，但明确告警溢出与不完整验收，不再静默放行）
+		chromedp.Evaluate(legacyReportJS, &ktxStatsJSON),
 		chromedp.ActionFunc(func(ctx context.Context) error {
 			if ktxStatsJSON == "" {
 				return fmt.Errorf("缺少公式渲染结果")
 			}
 			var ktxStats struct {
-				N    int      `json:"n"`
-				Msgs []string `json:"msgs"`
+				Rendered            int      `json:"rendered"`
+				Errors              []string `json:"errors"`
+				CopyErrors          int      `json:"copyErrors"`
+				Total               int      `json:"total"`
+				HTMLEqnCount        int      `json:"htmlEqnCount"`
+				MMLEqnCount         int      `json:"mmlEqnCount"`
+				OverflowCount       int      `json:"overflowCount"`
+				Overflow            []string `json:"overflow"`
+				InlineOverflowCount int      `json:"inlineOverflowCount"`
+				InlineOverflow      []string `json:"inlineOverflow"`
 			}
 			if err := json.Unmarshal([]byte(ktxStatsJSON), &ktxStats); err != nil {
 				return fmt.Errorf("解析公式渲染结果失败: %w", err)
 			}
-			// 降级放行：个别公式解析失败不再否决整个任务——失败公式已在
-			// 页面上以红字源码呈现（render.js 的 catch 路径），PDF 照常
-			// 产出，避免长文档因局部受损公式而整任务失败无产物。
-			formulaErrors = ktxStats.N
-			if ktxStats.N > 0 && logf != nil {
-				// 双语对照下同一坏公式在英文引用行与中文行各渲染一次、
-				// 错误串相同——去重条数才对应「独立坏公式」数
+			// 降级放行：兼容路线照常产出 PDF，但记录完整错误/溢出/计数差异告警（不计为完整验收通过）
+			printStats = htmlPrintStats{
+				FormulaErrors: len(ktxStats.Errors),
+				HTMLEqnCount:  ktxStats.HTMLEqnCount,
+				MMLEqnCount:   ktxStats.MMLEqnCount,
+			}
+			if ktxStats.Rendered+len(ktxStats.Errors)+ktxStats.CopyErrors != ktxStats.Total && logf != nil {
+				logf(fmt.Sprintf("警告：legacy 路线公式渲染统计数量不符（rendered=%d, errors=%d, copyErrors=%d, total=%d）；不计为完整验收通过",
+					ktxStats.Rendered, len(ktxStats.Errors), ktxStats.CopyErrors, ktxStats.Total))
+			}
+			if ktxStats.OverflowCount > 0 && logf != nil {
+				logf(fmt.Sprintf("警告：legacy 路线有 %d 处行间公式适配后仍溢出，PDF 可能存在裁切，不计为完整验收通过，样本: %v",
+					ktxStats.OverflowCount, ktxStats.Overflow))
+			}
+			if ktxStats.InlineOverflowCount > 0 && logf != nil {
+				logf(fmt.Sprintf("警告：legacy 路线有 %d 处行内公式越出所在栏/单元格边界，样本: %v",
+					ktxStats.InlineOverflowCount, ktxStats.InlineOverflow))
+			}
+			if len(ktxStats.Errors) > 0 && logf != nil {
 				seen := map[string]bool{}
 				uniq := 0
-				for _, m := range ktxStats.Msgs {
+				for _, m := range ktxStats.Errors {
 					if !seen[m] {
 						seen[m] = true
 						uniq++
-						logf(fmt.Sprintf("降级样例 %d/%d: %s", uniq, len(ktxStats.Msgs), m))
+						if uniq <= 8 {
+							logf(fmt.Sprintf("降级样例 %d: %s", uniq, m))
+						}
 					}
 				}
-				logf(fmt.Sprintf("公式渲染降级 %d 处（样例去重 %d 条），坏公式以红字源码保留在 PDF 中", ktxStats.N, uniq))
+				logf(fmt.Sprintf("公式渲染降级 %d 处（样例去重 %d 条），坏公式以红字源码保留在 PDF 中", len(ktxStats.Errors), uniq))
 			}
 			params := page.PrintToPDFParams{
 				PaperWidth:          8.27, // A4 竖版
@@ -289,7 +308,7 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 		// 打印超时单独说明（避免漏出英文的 context deadline exceeded）；
 		// 保留取消原因；超时不作为启动类瞬时错误重试。
 		if errors.Is(err, context.DeadlineExceeded) {
-			return 0, fmt.Errorf("PDF 打印超时：文档较大或公式较多（%w）", err)
+			return htmlPrintStats{}, fmt.Errorf("PDF 打印超时：文档较大或公式较多（%w）", err)
 		}
 		// 启动类错误（chrome failed to start）已由 chromedp 自带浏览器输出；
 		// 其余错误（轮询超时、打印失败等）的浏览器输出本会被丢弃，这里补上，
@@ -300,11 +319,11 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 	}
 	if err != nil {
 		if strings.Contains(err.Error(), "chrome failed to start") || strings.Contains(err.Error(), "websocket url timeout reached") {
-			return 0, &browserStartupError{err}
+			return htmlPrintStats{}, &browserStartupError{err}
 		}
-		return 0, err
+		return htmlPrintStats{}, err
 	}
-	return formulaErrors, nil
+	return printStats, nil
 }
 
 func writeStagedPDF(path string, data io.Reader) (err error) {

@@ -51,12 +51,42 @@ func (p *Pipeline) stage(name string) {
 	}
 }
 
+// EffectiveExportOptions 记录某次导出实际生效的引擎、完整字体选择、目录、配色、单双栏与输入输出路径。
+// 不包含任何 API Key 或 Token，可安全持久化在队列任务记录中供失败后「用 WebView2 重新导出」复用。
+type EffectiveExportOptions struct {
+	Engine          string `json:"engine"`
+	FontPreset      string `json:"font_preset"`
+	FontCSS         string `json:"font_css"`                 // WebView2 基础字体栈（Typst custom 时为 Times New Roman, SimSun, serif）
+	UserFont        string `json:"user_font,omitempty"`      // 导入字体内部名
+	UserFontFile    string `json:"user_font_file,omitempty"` // 导入字体物理文件名（身份核对依据）
+	UserFontDisplay string `json:"user_font_display,omitempty"`
+	TOC             bool   `json:"toc"`
+	TwoColumn       bool   `json:"two_column"` // 实际生效的单双栏状态（Typst 恒为 false）
+	EnBg            string `json:"enbg"`
+	ZhBg            string `json:"zhbg"`
+	SourceMD        string `json:"source_md,omitempty"`
+	SourceMDHash    string `json:"source_md_hash,omitempty"`
+	RenderDir       string `json:"render_dir,omitempty"`
+	OutPDF          string `json:"out_pdf,omitempty"`
+	OutputDir       string `json:"output_dir,omitempty"`
+	Title           string `json:"title,omitempty"`
+}
+
 // Pipeline 核心编排器。Cfg 为当前任务的独立快照，执行期间保持不变。
 type Pipeline struct {
 	Cfg       *config.Config
 	CB        Callbacks
 	fontsDir  string
 	ownsFonts bool
+	// OverrideExport 非空时强制沿用其记录的实际导出选项（仅用于「用 WebView2 重新导出」新任务），
+	// 不再读取当前配置字体槽位或双栏设置。
+	OverrideExport *EffectiveExportOptions
+	// LastExportReport 与 LastExportOptions 在每次 export 尝试后回填（无论成功或失败），
+	// 供上层任务卡片展示报告摘要及判定人工重导资格。
+	LastExportReport  *export.ExportReport
+	LastExportOptions *EffectiveExportOptions
+	// CleanupIncomplete 标记本次导出的暂存目录清理是否出现异常（清理异常优先阻断重导）。
+	CleanupIncomplete bool
 	// 单文件解析与批量解析（探针窗口/片）的测试注入钩子：nil 走真实
 	// MinerU 客户端；测试注入假实现（直接产出结果目录，不打网络）。
 	// parseBatch 为宽容模式（条目级失败不中止批次，逐条目回报），探针
@@ -112,14 +142,16 @@ type SegmentFailure = engine.SegmentFailure
 
 // Result 一次翻译/导出的产物信息。
 type Result struct {
-	OutPDF         string           `json:"out_pdf"`
-	ZHMD           string           `json:"zh_md"`
-	WorkDir        string           `json:"work_dir"`
-	Total          int              `json:"total"`
-	Done           int              `json:"done"`
-	KeptReferences int              `json:"kept_references"`
-	Failed         []SegmentFailure `json:"failed"`
-	Warnings       []string         `json:"warnings"`
+	OutPDF         string                  `json:"out_pdf"`
+	ZHMD           string                  `json:"zh_md"`
+	WorkDir        string                  `json:"work_dir"`
+	Total          int                     `json:"total"`
+	Done           int                     `json:"done"`
+	KeptReferences int                     `json:"kept_references"`
+	Failed         []SegmentFailure        `json:"failed"`
+	Warnings       []string                `json:"warnings"`
+	ExportReport   *export.ExportReport    `json:"export_report,omitempty"`
+	ExportOptions  *EffectiveExportOptions `json:"export_options,omitempty"`
 }
 
 // Check 预检：配置完整性、内置 Go 引擎及所选导出方式的运行依赖。
@@ -135,7 +167,20 @@ func (p *Pipeline) Check() error {
 	if err != nil {
 		return err
 	}
-	if engineName == export.EngineWebView2 {
+	switch engineName {
+	case export.EngineTypst:
+		topts := typstOptionsFromSelection(p.Cfg.FontFor(export.EngineTypst))
+		uDir := p.fontsDir
+		if uDir == "" {
+			uDir, _ = fonts.Dir()
+		}
+		if err := export.CheckTypstAvailable(context.Background(), topts.FontPreset, topts.CustomFontFile, uDir); err != nil {
+			return fmt.Errorf("自研引擎预检失败: %w", err)
+		}
+		p.logf("Typst 引擎: OK（预设 %s）", topts.FontPreset)
+		p.logf("✓ 预检完成")
+		return nil
+	case export.EngineWebView2:
 		v, err := export.WebView2Version()
 		if err != nil {
 			return fmt.Errorf("WebView2 Runtime不可用（不会自动下载）: %w", err)
@@ -143,14 +188,15 @@ func (p *Pipeline) Check() error {
 		p.logf("WebView2 Runtime: %s（打印接口将在导出工人中实测）", v)
 		p.logf("✓ 预检完成")
 		return nil
+	default:
+		browser, err := export.FindBrowser()
+		if err != nil {
+			return err
+		}
+		p.logf("Edge/Chrome: %s", browser)
+		p.logf("✓ 预检完成")
+		return nil
 	}
-	browser, err := export.FindBrowser()
-	if err != nil {
-		return err
-	}
-	p.logf("Edge/Chrome: %s", browser)
-	p.logf("✓ 预检完成")
-	return nil
 }
 
 // RunPDF 全流程：MinerU 解析 → 拼写校准 → 翻译 → 导出。
@@ -350,7 +396,8 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 	if err := p.finishRun(ctx, pdfPath, translateSrc, zhMD, plan, tr); err != nil {
 		return nil, err
 	}
-	finalPath, err := p.export(ctx, zhTarget{MDPath: zhMD, Dir: renderDir, Title: stem}, outPDF, cfg.Export.TOC, cfg.Export.TwoColumn, input.check)
+	useTwo, _ := p.resolveEffectiveTwoColumn(cfg, nil)
+	finalPath, err := p.export(ctx, zhTarget{MDPath: zhMD, Dir: renderDir, Title: stem}, outPDF, cfg.Export.TOC, useTwo, input.check)
 	if err != nil {
 		return nil, err
 	}
@@ -366,6 +413,7 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 		OutPDF: finalPath, ZHMD: zhMD, WorkDir: archiveDir,
 		Total: tr.Total, Done: tr.Done, KeptReferences: tr.KeptReferences,
 		Failed: tr.Failed, Warnings: tr.Warnings,
+		ExportReport: p.LastExportReport, ExportOptions: p.LastExportOptions,
 	}, nil
 }
 
@@ -500,8 +548,9 @@ func (p *Pipeline) TranslateMD(ctx context.Context, mdPath, outPDFOverride strin
 			return nil, err
 		}
 	}
+	useTwo, _ := p.resolveEffectiveTwoColumn(cfg, nil)
 	finalPath, err := p.export(ctx, zhTarget{MDPath: renderMD, Dir: renderRoot, Title: stem}, outPDF,
-		cfg.Export.TOC, cfg.Export.TwoColumn, input.check)
+		cfg.Export.TOC, useTwo, input.check)
 	if err != nil {
 		return nil, err
 	}
@@ -513,22 +562,25 @@ func (p *Pipeline) TranslateMD(ctx context.Context, mdPath, outPDFOverride strin
 		OutPDF: finalPath, ZHMD: zhMD, WorkDir: archiveDir,
 		Total: tr.Total, Done: tr.Done, KeptReferences: tr.KeptReferences,
 		Failed: tr.Failed, Warnings: tr.Warnings,
+		ExportReport: p.LastExportReport, ExportOptions: p.LastExportOptions,
 	}, nil
 }
 
-// ExportMD 纯排版导出（不翻译）。toc/twoCol 传 nil 表示跟随配置。
+// ExportMD 纯排版导出（不翻译）。toc/twoCol 传 nil 表示跟随配置；
+// twoCol 非 nil 表示显式命令行覆盖（自研下显式 true 拒绝、显式 false 不报错）。
 func (p *Pipeline) ExportMD(ctx context.Context, mdPath, outPDF string, toc, twoCol *bool) (string, error) {
 	input, err := snapshotInput(ctx, mdPath, true)
 	if err != nil {
 		return "", err
 	}
 	defer input.Close()
-	useTOC, useTwo := p.Cfg.Export.TOC, p.Cfg.Export.TwoColumn
+	useTOC := p.Cfg.Export.TOC
 	if toc != nil {
 		useTOC = *toc
 	}
-	if twoCol != nil {
-		useTwo = *twoCol
+	useTwo, err := p.resolveEffectiveTwoColumn(p.Cfg, twoCol)
+	if err != nil {
+		return "", err
 	}
 	result, err := p.export(ctx, zhTarget{MDPath: input.Path, Dir: input.dir,
 		Title: strings.TrimSuffix(filepath.Base(mdPath), filepath.Ext(mdPath))}, outPDF, useTOC, useTwo, input.check)
@@ -578,12 +630,20 @@ func (p *Pipeline) ExportMDPlan(ctx context.Context, mdPath string, plan *Archiv
 		return nil, err
 	}
 	outPDF := filepath.Join(plan.ZhPDFDir, stem+".pdf")
+	useTOC := p.Cfg.Export.TOC
+	if p.OverrideExport != nil {
+		useTOC = p.OverrideExport.TOC
+	}
+	useTwo, _ := p.resolveEffectiveTwoColumn(p.Cfg, nil)
 	finalPath, err := p.export(ctx, zhTarget{MDPath: archivedMD, Dir: plan.ZhMDDir, Title: stem},
-		outPDF, p.Cfg.Export.TOC, p.Cfg.Export.TwoColumn, input.check)
+		outPDF, useTOC, useTwo, input.check)
 	if err != nil {
 		return nil, err
 	}
-	return &Result{OutPDF: finalPath, ZHMD: archivedMD, WorkDir: plan.Dir}, nil
+	return &Result{
+		OutPDF: finalPath, ZHMD: archivedMD, WorkDir: plan.Dir,
+		ExportReport: p.LastExportReport, ExportOptions: p.LastExportOptions,
+	}, nil
 }
 
 // ResumeExport 「翻译已完成、仅重试导出」的短路路径：上次失败于排版阶段
@@ -607,8 +667,13 @@ func (p *Pipeline) ResumeExport(ctx context.Context, plan *ArchivePlan) (*Result
 	doneCount := m.Done
 	p.logf("检测到上次翻译已完成（%d 段），跳过解析与翻译，直接排版导出", doneCount)
 	title := strings.TrimSuffix(filepath.Base(plan.SourcePath), filepath.Ext(plan.SourcePath))
+	useTOC := p.Cfg.Export.TOC
+	if p.OverrideExport != nil {
+		useTOC = p.OverrideExport.TOC
+	}
+	useTwo, _ := p.resolveEffectiveTwoColumn(p.Cfg, nil)
 	finalPath, err := p.export(ctx, zhTarget{MDPath: plan.ZhMDPath, Dir: plan.ZhMDDir, Title: title},
-		plan.ZhPDFPath, p.Cfg.Export.TOC, p.Cfg.Export.TwoColumn, func(ctx context.Context) error {
+		plan.ZhPDFPath, useTOC, useTwo, func(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -624,7 +689,40 @@ func (p *Pipeline) ResumeExport(ctx context.Context, plan *ArchivePlan) (*Result
 	return &Result{
 		OutPDF: finalPath, ZHMD: plan.ZhMDPath, WorkDir: plan.Dir,
 		Total: m.Total, Done: doneCount, KeptReferences: m.References,
+		ExportReport: p.LastExportReport, ExportOptions: p.LastExportOptions,
 	}, true, "", nil
+}
+
+// resolveEffectiveTwoColumn 统一按实际导出引擎计算双栏开关：
+//   - 若设置 OverrideExport，直接沿用原失败任务实际生效的单双栏状态（Typst 恒 false）；
+//   - 若传入显式覆盖（CLI 旗标），在 Typst 下显式 true 拒绝、显式 false 允许且不告警；
+//   - 否则统一调用 cfg.TwoColumnFor(engine)，Typst 下按单栏导出并在原配置为 true 时记提示日志。
+func (p *Pipeline) resolveEffectiveTwoColumn(cfg *config.Config, explicit *bool) (bool, error) {
+	if p.OverrideExport != nil {
+		if p.OverrideExport.Engine == export.EngineTypst {
+			return false, nil
+		}
+		return p.OverrideExport.TwoColumn, nil
+	}
+	eng := ""
+	if cfg != nil {
+		eng = cfg.Export.Engine
+	}
+	resolved, err := export.ResolveEngine(eng)
+	if err != nil {
+		return false, err
+	}
+	if explicit != nil {
+		if resolved == export.EngineTypst && *explicit {
+			return false, fmt.Errorf("自研（Typst）暂不支持双栏排版，请关闭 -twocolumn 或改用 webview2 引擎")
+		}
+		return *explicit, nil
+	}
+	useTwo, warnMsg := cfg.TwoColumnFor(resolved)
+	if warnMsg != "" {
+		p.warnf("%s", warnMsg)
+	}
+	return useTwo, nil
 }
 
 type translateOutcome struct {
@@ -680,8 +778,9 @@ type zhTarget struct {
 	Title  string // 文档标题（无一级标题时的回退）
 }
 
-// export 在独立工人中完成结构修复、分段打印与合并。工人链受统一预算（HTML 180秒、Markdown 1800秒）
-// 及任务取消约束，HTML写入归属可验证的临时目录；发布前复检输入。
+// export 在独立导出工人进程中完成排版导出（WebView2/兼容路线走 HTML 分段打印与合并，
+// 自研路线走 Go AST → Typst 编译）；工人链受统一预算（HTML 180 秒、Markdown 1800 秒）
+// 及任务取消约束，发布前复检输入。
 func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC, useTwo bool, validate func(context.Context) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -691,7 +790,11 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 	}
 	p.stage("排版中")
 	cfg := p.Cfg
-	engineName, err := export.ResolveEngine(cfg.Export.Engine)
+	reqEngine := cfg.Export.Engine
+	if p.OverrideExport != nil && p.OverrideExport.Engine != "" {
+		reqEngine = p.OverrideExport.Engine
+	}
+	engineName, err := export.ResolveEngine(reqEngine)
 	if err != nil {
 		return "", err
 	}
@@ -707,8 +810,9 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 		return "", err
 	}
 	defer func() {
-		if err := os.RemoveAll(stagingDir); err != nil {
-			p.warnf("本次PDF暂存目录未清理：%s（%v）", stagingDir, err)
+		if rmErr := os.RemoveAll(stagingDir); rmErr != nil {
+			p.CleanupIncomplete = true
+			p.warnf("本次PDF暂存目录未清理：%s（%v）", stagingDir, rmErr)
 		}
 	}()
 	staged := filepath.Join(stagingDir, "result.pdf")
@@ -732,10 +836,91 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 	if printer == nil {
 		printer = export.PrintMarkdown
 	}
+
+	var (
+		fullCSS string
+		ufCSS   string
+		enBg    string
+		zhBg    string
+		typOpts *export.TypstOptions
+		effOpts EffectiveExportOptions
+	)
+	if p.OverrideExport != nil {
+		ov := *p.OverrideExport
+		enBg, zhBg = ov.EnBg, ov.ZhBg
+		useTOC = ov.TOC
+		useTwo = ov.TwoColumn
+		if engineName == export.EngineTypst {
+			useTwo = false
+			topts := export.TypstOptions{
+				FontPreset:     ov.FontPreset,
+				CustomFontName: ov.UserFont,
+				CustomFontFile: ov.UserFontFile,
+			}
+			typOpts = &topts
+		}
+		baseCSS := strings.TrimSpace(ov.FontCSS)
+		if ov.UserFont != "" {
+			if baseCSS != "" {
+				fullCSS = fmt.Sprintf(`"%s", %s`, ov.UserFont, baseCSS)
+			} else {
+				fullCSS = fmt.Sprintf(`"%s", %s`, ov.UserFont, `"Times New Roman", "SimSun", serif`)
+			}
+			ufCSS = buildUserFontCSS(ov.UserFont, ov.UserFontFile)
+		} else {
+			fullCSS = baseCSS
+		}
+		effOpts = ov
+		effOpts.Engine = engineName
+		effOpts.TwoColumn = useTwo
+		effOpts.SourceMD = t.MDPath
+		effOpts.RenderDir = t.Dir
+		effOpts.OutPDF = outPDF
+		effOpts.Title = t.Title
+	} else {
+		// 统一从同一次 FontFor(engineName) 生成 WebView2 样式、@font-face 与 TypstOptions。
+		sel := cfg.FontFor(engineName)
+		enBg, zhBg = cfg.Export.EnBg, cfg.Export.ZhBg
+		fullCSS = sel.FullCSSStack
+		ufCSS = userFontCSSFor(sel)
+		if engineName == export.EngineTypst {
+			useTwo = false
+			topts := typstOptionsFromSelection(sel)
+			typOpts = &topts
+		}
+		effOpts = EffectiveExportOptions{
+			Engine:     engineName,
+			FontPreset: sel.Preset,
+			FontCSS:    sel.CSSStack,
+			UserFont:   sel.UserFont,
+			TOC:        useTOC,
+			TwoColumn:  useTwo,
+			EnBg:       enBg,
+			ZhBg:       zhBg,
+			SourceMD:   t.MDPath,
+			RenderDir:  t.Dir,
+			OutPDF:     outPDF,
+			OutputDir:  cfg.Export.OutputDir,
+			Title:      t.Title,
+		}
+		if sel.UserFontInfo != nil {
+			effOpts.UserFontFile = sel.UserFontInfo.FileName
+			effOpts.UserFontDisplay = sel.UserFontInfo.DisplayName
+		}
+	}
+	if h, herr := fileHash(t.MDPath); herr == nil {
+		effOpts.SourceMDHash = h
+	}
+	effCopy := effOpts
+	p.LastExportOptions = &effCopy
+
 	report, err := printer(ctx, t.MDPath, t.Dir, staged, export.MarkdownOptions{
-		Engine: engineName, UserFontsDir: fontsDir, OnLog: forward,
-		Render: render.Options{Title: t.Title, FontCSS: fontStack(cfg), UserFontCSS: userFontCSS(cfg), EnBg: cfg.Export.EnBg, ZhBg: cfg.Export.ZhBg, TOC: useTOC, TwoColumn: useTwo},
+		Engine: engineName, UserFontsDir: fontsDir, Typst: typOpts, OnLog: forward,
+		Render: render.Options{Title: t.Title, FontCSS: fullCSS, UserFontCSS: ufCSS, EnBg: enBg, ZhBg: zhBg, TOC: useTOC, TwoColumn: useTwo},
 	}, func(s string) { p.logf("%s", s) })
+	repCopy := report
+	p.LastExportReport = &repCopy
+	p.CleanupIncomplete = p.CleanupIncomplete || report.CleanupIncomplete
 	for _, message := range report.Warnings {
 		forward("warn", message)
 	}
@@ -766,26 +951,15 @@ func glossaryPairs(cfg *config.Config) [][]string {
 	return pairs
 }
 
-func fontStack(cfg *config.Config) string {
-	base := cfg.Export.Font
-	if strings.TrimSpace(base) == "" {
-		base = config.Default().Export.Font
-	}
-	if cfg.Export.UserFont == "" {
-		return base
-	}
-	if uf := cfg.FindUserFont(cfg.Export.UserFont); uf != nil {
-		return fmt.Sprintf(`"%s", %s`, uf.InternalName, base)
-	}
-	return base
-}
-
-func userFontCSS(cfg *config.Config) string {
-	if cfg.Export.UserFont == "" {
+func userFontCSSFor(sel config.FontSelection) string {
+	if sel.UserFont == "" || sel.UserFontInfo == nil || sel.UserFontInfo.FileName == "" {
 		return ""
 	}
-	uf := cfg.FindUserFont(cfg.Export.UserFont)
-	if uf == nil || uf.FileName == "" {
+	return buildUserFontCSS(sel.UserFont, sel.UserFontInfo.FileName)
+}
+
+func buildUserFontCSS(internalName, fileName string) string {
+	if internalName == "" || fileName == "" {
 		return ""
 	}
 	safe := strings.Map(func(r rune) rune {
@@ -795,13 +969,27 @@ func userFontCSS(cfg *config.Config) string {
 			return r
 		}
 		return -1
-	}, uf.FileName)
+	}, fileName)
 	if safe == "" || (!strings.HasSuffix(strings.ToLower(safe), ".ttf") &&
 		!strings.HasSuffix(strings.ToLower(safe), ".otf")) {
 		return ""
 	}
 	return fmt.Sprintf(`@font-face{font-family:"%s";src:url("/userfonts/%s");}`,
-		uf.InternalName, safe)
+		internalName, safe)
+}
+
+func typstOptionsFromSelection(sel config.FontSelection) export.TypstOptions {
+	if sel.Preset == "heiti" {
+		return export.TypstOptions{FontPreset: "heiti"}
+	}
+	if sel.Preset == "custom" && sel.UserFontInfo != nil {
+		return export.TypstOptions{
+			FontPreset:     "custom",
+			CustomFontName: sel.UserFont,
+			CustomFontFile: sel.UserFontInfo.FileName,
+		}
+	}
+	return export.TypstOptions{FontPreset: "songti"}
 }
 
 func sanitize(name string) string {

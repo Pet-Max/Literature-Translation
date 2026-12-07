@@ -654,7 +654,6 @@ func TestCleanupSplitArtifacts(t *testing.T) {
 // 并改写该片 md 引用，前片引用与内容不变。
 func TestMergeImageCollisionRename(t *testing.T) {
 	parseDir := t.TempDir()
-	var parts []partFile
 	var ress []partInput
 	for i, content := range []string{"img-one", "img-two"} {
 		dir := filepath.Join(parseDir, fmt.Sprintf("part-%03d", i+1), "result-1")
@@ -672,7 +671,6 @@ func TestMergeImageCollisionRename(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "full.md"), []byte(md), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		parts = append(parts, partFile{path: fmt.Sprintf("part-%d.pdf", i+1), start: i*2 + 1, end: i*2 + 2})
 		ress = append(ress, partInput{dir: dir, md: md})
 	}
 	merged, err := mergePartResults(parseDir, ress)

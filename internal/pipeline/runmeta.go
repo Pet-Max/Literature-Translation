@@ -206,7 +206,29 @@ func CanResumeArchivedExport(cfg *config.Config, source string) bool {
 	return err == nil
 }
 
+// CanResumeArchivedExportForRetry 为专用 WebView2 重新导出核对本地归档完整性与译文哈希。
+// 与普通翻译重试不同，此处不因用户后续切换模型、规则、术语或双语开关而误挡仅排版重导；
+// 若提供 expectedZhHash，则要求归档译文与原失败任务时的译文内容逐字节一致。
+func CanResumeArchivedExportForRetry(cfg *config.Config, source, expectedZhHash string) error {
+	plan, err := archivePlan(cfg.Export.OutputDir, source, false)
+	if err != nil {
+		return fmt.Errorf("无法定位原任务归档目录：%v", err)
+	}
+	m, err := (&Pipeline{Cfg: cfg}).resumableRunWithOptions(plan, false)
+	if err != nil {
+		return err
+	}
+	if expectedZhHash != "" && m.TranslationHash != expectedZhHash {
+		return fmt.Errorf("归档译文已不是原失败任务时的版本，无法直接重导")
+	}
+	return nil
+}
+
 func (p *Pipeline) resumableRun(plan *ArchivePlan) (runMeta, error) {
+	return p.resumableRunWithOptions(plan, true)
+}
+
+func (p *Pipeline) resumableRunWithOptions(plan *ArchivePlan, checkConfigFingerprint bool) (runMeta, error) {
 	m, e := readRunMeta(metadataPath(plan.ZhMDPath, plan))
 	if e != nil {
 		return m, fmt.Errorf("缺少完整运行元数据")
@@ -214,7 +236,7 @@ func (p *Pipeline) resumableRun(plan *ArchivePlan) (runMeta, error) {
 	if m.Schema != 2 || !m.Complete || m.Total < 1 || m.Done != m.Total || m.References < 0 || m.References > m.Done {
 		return m, fmt.Errorf("运行元数据未确认全部完成")
 	}
-	if !p.matchesConfigFingerprint(m.ConfigFingerprint) {
+	if checkConfigFingerprint && !p.matchesConfigFingerprint(m.ConfigFingerprint) {
 		return m, fmt.Errorf("解析、翻译配置已变化")
 	}
 	// SourceHash 核对原始文件；InputHash 核对实际用于翻译的输入，优先使用归档 Markdown。

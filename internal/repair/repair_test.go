@@ -485,3 +485,142 @@ func TestPromoteAfterSymbolRepair(t *testing.T) {
 		t.Errorf("Syms = %d, want 1", got.Stats.Syms)
 	}
 }
+
+func TestTableAndEqFormulaProtection(t *testing.T) {
+	// 表格单元格内公式的 | 与 \| 不得被转义，仅普通文本中的 | 转义；
+	// HTML 实体仅解码一次（含数字实体 &#124; / &#x3C;），换行压平时剥离 TeX 注释不吞后续表达式；
+	// 空 <eq></eq> 丢弃，不得产出字面 $$ 吞掉正文
+	md := strings.Join([]string{
+		"<table>",
+		`<tr><th>Col</th><th>Math</th><th>Note</th></tr>`,
+		`<tr><td>a | b</td><td>$\begin{array}{c|c}x &amp; y\end{array}$ and $|u|$ and $\|v\|$</td><td><eq>x&#124;y</eq> / $p&#x3C;q$</td></tr>`,
+		"<tr><td><eq></eq></td><td><eq>a % drop me\n+b + 100\\% + \\alpha%c\nbeta</eq></td><td><eq>x &amp;lt; y</eq></td></tr>",
+		"</table>",
+		"",
+		"<eq></eq> before $x$ after <eq>   </eq>",
+		"",
+		"inline <eq>x&lt;y</eq> and <eq>u % note\n+v</eq> and <eq>\\verb|a%b|</eq>.",
+	}, "\n")
+	out, _ := NormalizeStructure(md)
+	mustHave := []string{
+		`| a \| b |`,
+		`$\begin{array}{c|c}x & y\end{array}$`,
+		`$|u|$`,
+		`$\|v\|$`,
+		`$x|y$`,
+		`$p<q$`,
+		`$a +b + 100\% + \alpha beta$`,
+		`$x &lt; y$`,
+		`before $x$ after`,
+		`inline $x<y$`,
+		`$u +v$`,
+		`$\verb|a%b|$`,
+	}
+	for _, want := range mustHave {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	mustNotHave := []string{
+		`c\|c`,
+		`\|u\|`,
+		`\\|v\\|`,
+		`$$`,
+		`drop me`,
+		`&lt;y`,
+		`x < y`, // &amp;lt; 不得二次解码成 <
+	}
+	for _, bad := range mustNotHave {
+		if strings.Contains(out, bad) {
+			t.Errorf("unexpected %q in:\n%s", bad, out)
+		}
+	}
+	// 严格幂等
+	out2, _ := NormalizeStructure(out)
+	if out2 != out {
+		t.Errorf("NormalizeStructure not idempotent:\nonce:\n%s\ntwice:\n%s", out, out2)
+	}
+
+	// 嵌套文本参数竖线、URL 字面 %、普通文本防二次实体解码、剥注释不误插空格
+	adv := strings.Join([]string{
+		"<table>",
+		`<tr><th>Case</th><th>Val</th></tr>`,
+		`<tr><td>colorbox</td><td>$\colorbox{red}{$a|b$}$ $\fcolorbox{red}{blue}{$c|d$}$ $\raisebox{1pt}{$e|f$}$ $\angl{$g|h$}$</td></tr>`,
+		`<tr><td>branch_url</td><td>$\TextOrMath{$u|v$}{w}$ $\url{a%b}$ $\href{a%b}{x|y}$ $\href{a%b}{\text{$p|q$}}$</td></tr>`,
+		`<tr><td>entities</td><td>&amp;lt; and &#x3C;b&#x3E;X&#x3C;/b&#x3E;</td></tr>`,
+		"</table>",
+		"",
+		"<eq>\\text{a% comment\nb}</eq> <eq>\\url{https://example.invalid/a%20b}</eq>",
+	}, "\n")
+	advOut, _ := NormalizeStructure(adv)
+	for _, want := range []string{
+		`$\colorbox{red}{$a|b$}$`,
+		`$\fcolorbox{red}{blue}{$c|d$}$`,
+		`$\raisebox{1pt}{$e|f$}$`,
+		`$\angl{$g|h$}$`,
+		`$\TextOrMath{$u|v$}{w}$`,
+		`$\url{a%b}$`,
+		`$\href{a%b}{x|y}$`,
+		`$\href{a%b}{\text{$p|q$}}$`,
+		`\&lt;`,
+		`\<b`,
+		`$\text{ab}$`,
+		`$\url{https://example.invalid/a%20b}$`,
+	} {
+		if !strings.Contains(advOut, want) {
+			t.Errorf("adv missing %q in:\n%s", want, advOut)
+		}
+	}
+	for _, bad := range []string{`a\|b`, `c\|d`, `e\|f`, `g\|h`, `u\|v`, `x\|y`, `p\|q`, `\text{a b}`} {
+		if strings.Contains(advOut, bad) {
+			t.Errorf("adv unexpected %q in:\n%s", bad, advOut)
+		}
+	}
+	if adv2, _ := NormalizeStructure(advOut); adv2 != advOut {
+		t.Errorf("adv NormalizeStructure not idempotent:\n%s\nvs\n%s", advOut, adv2)
+	}
+}
+
+func TestCellCurrencyAndTeXScannerEdges(t *testing.T) {
+	// 比较实体、竖线数学不被误当货币；真货币与竖线/代码跨度/反斜杠混合时正确保护
+	md := strings.Join([]string{
+		"<table>",
+		"<tr><th>A</th><th>B</th></tr>",
+		`<tr><td>$0 &lt; p &lt; 0.05$</td><td>$1 | 2$ and $0 &lt; 1 $ and $50 | $100</td></tr>`,
+		"<tr><td>`a|b` `a\\|b` `&amp;lt;`</td><td>a\\|b and a\\&lt;b and `$50 | $100`</td></tr>",
+		"<tr><td><eq>\\includegraphics[width=1em % note\n]{a%20b.png}</eq></td><td>$\\verb@a|b@$ and $\\verb*]x|y]$</td></tr>",
+		"</table>",
+	}, "\n")
+	out, _ := NormalizeStructure(md)
+	for _, want := range []string{
+		`$0 < p < 0.05$`,
+		`$1 | 2$`,
+		`$0 < 1 $`,
+		`\$50 \| \$100`,
+		"`a\\|b`",
+		"`a\\\\|b`",
+		"`&lt;`",
+		`a\\\|b`,
+		`a\\\<b`,
+		"`$50 \\| $100`",
+		`\includegraphics[width=1em ]{a%20b.png}`,
+		`$\verb@a|b@$`,
+		`$\verb*]x|y]$`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+
+	// 未闭合原样前置参数不得误落入文本分支，嵌套 \url 不截断外层括号匹配
+	if end, _, hasTail := SkipTeXPrefixRawArgs(`{unclosed$$`, "colorbox", 0); hasTail || end != 0 {
+		t.Errorf("unclosed colorbox must not enter text tail: end=%d hasTail=%v", end, hasTail)
+	}
+	src := `{\url{a%b} + z}`
+	if end := MatchTeXBrace(src, 0, false); end != len(src) {
+		t.Errorf("MatchTeXBrace failed with nested url %%: got %d, want %d", end, len(src))
+	}
+	if _, ok := SkipTeXVerb(`\verb😀foo😀`, 0); ok {
+		t.Errorf("SkipTeXVerb must reject astral delimiter")
+	}
+}

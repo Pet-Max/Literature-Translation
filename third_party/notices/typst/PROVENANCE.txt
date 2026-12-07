@@ -1,0 +1,26 @@
+Typst Compiler Sidecar Binary Provenance & Audited Notice Set
+=============================================================
+
+Sidecar artifact (staged alongside Literature-Translation.exe; not embedded in Go binary):
+  - Project: Typst (https://github.com/typst/typst)
+  - Release tag: v0.15.1 (commit 9dfd3a08)
+  - Output of `typst --version`: typst 0.15.1 (9dfd3a08)
+  - Upstream archive: typst-x86_64-pc-windows-msvc.zip
+  - Staged filename: typst.exe
+  - Byte size: 52,487,680 bytes
+  - SHA-256 (extracted typst.exe): 081217a463adb006f8894b44227fe4b9c9e91fc85f5463d5948e8370db9bb31e
+
+Verbatim notice files included in third_party/notices/typst/:
+  1. typst-LICENSE.txt — Apache License 2.0 (from official typst v0.15.1 Windows release)
+  2. typst-NOTICE.txt — Typst compiler third-party notices (MIT / LPPL translations, from official typst v0.15.1 Windows release)
+  3. typst-assets-NOTICE.txt — Official verbatim NOTICE from https://github.com/typst/typst-assets tag v0.15.1 (commit ab9eed7b046c6a29f6cdb8566f4b44fb46a2f57f), covering all assets & fonts embedded in typst.exe:
+     - DejaVu Sans Mono (4 variants: Regular, Bold, Oblique, BoldOblique) — Bitstream Vera / Arev / Public Domain
+     - Libertinus Serif (6 variants: Regular, Semibold, Bold, Italic, SemiboldItalic, BoldItalic) — SIL Open Font License 1.1
+     - New Computer Modern (Bold, Italic, BoldItalic) & New Computer Modern Math (Regular, Book, Bold) — GUST Font License 1.0
+     - New Computer Modern Regular (NewCM10-Regular.otf) — GNU GPL v3+ with Font Exception (FE) and Distribution Exception (DE); upstream source: https://ctan.org/pkg/newcomputermodern and https://github.com/typst/typst-assets/tree/v0.15.1
+     - Foxit PDF standard fallback fonts (14 files, files/fonts/Foxit*.pfb) — BSD-3-Clause (PDFium Authors)
+     - ICC profiles (CC0 1.0) and HTML data tables (CC0 / BSD-3-Clause / W3C Document License)
+
+Notes:
+  - `typst.exe` is executed out-of-process as a standalone command-line compiler subprocess.
+  - This provenance summary records the upstream build lineage and exact SHA-256 of the bundled `typst.exe` sidecar and is not a formal legal compliance certification.

@@ -26,15 +26,17 @@ const (
 	workerGate     = "LIT-EXPORT-GO-1"
 )
 
-// 未指定时默认使用 WebView2；兼容路线必须明确选择，不静默回退。
+// 未指定时默认使用 WebView2；其他路线必须明确选择，不静默回退。
 func ResolveEngine(engine string) (string, error) {
 	switch engine {
+	case EngineTypst:
+		return EngineTypst, nil
 	case EngineLegacy:
 		return EngineLegacy, nil
 	case "", EngineWebView2:
 		return EngineWebView2, nil
 	default:
-		return "", fmt.Errorf("未知PDF导出器 %q（支持 webview2、legacy）", engine)
+		return "", fmt.Errorf("未知PDF导出器 %q（支持 webview2、typst、legacy）", engine)
 	}
 }
 
@@ -42,6 +44,7 @@ type MarkdownOptions struct {
 	Engine       string         `json:"engine"`
 	Render       render.Options `json:"render"`
 	UserFontsDir string         `json:"user_fonts_dir"`
+	Typst        *TypstOptions  `json:"typst,omitempty"`
 	// OnLog 仅在当前进程使用；级别通过工人事件传递，不序列化函数。
 	OnLog func(level, message string) `json:"-"`
 }
@@ -63,9 +66,18 @@ type ExportReport struct {
 	Chunks             []ChunkReport `json:"chunks,omitempty"`
 	FormulaErrors      int           `json:"formula_errors"`
 	FormulaErrorsKnown bool          `json:"formula_errors_known"`
+	HTMLEqnCount       int           `json:"html_eqn_count,omitempty"`
+	MMLEqnCount        int           `json:"mml_eqn_count,omitempty"`
 	CleanupIncomplete  bool          `json:"cleanup_incomplete,omitempty"`
 	Warnings           []string      `json:"warnings,omitempty"`
 	ElapsedMS          int64         `json:"elapsed_ms"`
+	Typst              *TypstReport  `json:"typst,omitempty"`
+}
+
+type htmlPrintStats struct {
+	FormulaErrors int
+	HTMLEqnCount  int
+	MMLEqnCount   int
 }
 
 type workerRequest struct {
@@ -129,7 +141,13 @@ func HandleWorker(args []string) (bool, int) {
 	req.Options.OnLog = func(level, message string) {
 		emitWorkerEvent(workerEvent{Type: "log", Level: level, Message: message})
 	}
-	logf := func(s string) { req.Options.OnLog("info", s) }
+	logf := func(s string) {
+		level := "info"
+		if strings.HasPrefix(s, "警告：") {
+			level = "warn"
+		}
+		req.Options.OnLog(level, s)
+	}
 	report, err := executeWorker(ctx, req, logf)
 	event := workerEvent{Type: "result", Report: &report}
 	if err != nil {
@@ -157,6 +175,16 @@ func PrintMarkdown(ctx context.Context, mdPath, workDir, outPDF string, opts Mar
 		return ExportReport{}, err
 	}
 	opts.Engine = engine
+	if engine == EngineTypst && opts.Render.TwoColumn {
+		return ExportReport{
+				Engine: engine,
+				Typst:  &TypstReport{ErrorCategory: "entry_rejected", AllowManualRetry: false},
+			}, &TypstError{
+				Category:         "entry_rejected",
+				Message:          "自研排版引擎暂不支持双栏排版（已拒绝 two_column=true）",
+				AllowManualRetry: false,
+			}
+	}
 	return runOwnedWorker(ctx, workerRequest{Kind: "markdown", Input: mdPath, WorkDir: workDir, OutPDF: outPDF, Options: opts}, logf)
 }
 
@@ -164,6 +192,16 @@ func PrintHTML(ctx context.Context, workDir, html, outPDF, fontsDir, engine stri
 	engine, err := ResolveEngine(engine)
 	if err != nil {
 		return ExportReport{}, err
+	}
+	if engine == EngineTypst {
+		return ExportReport{
+				Engine: engine,
+				Typst:  &TypstReport{ErrorCategory: "entry_rejected", AllowManualRetry: false},
+			}, &TypstError{
+				Category:         "entry_rejected",
+				Message:          "自研导出器仅支持 Markdown 导出，已拒绝 HTML 入口",
+				AllowManualRetry: false,
+			}
 	}
 	return runHTMLWorker(ctx, html, workerRequest{Kind: "html", WorkDir: workDir, OutPDF: outPDF, Footer: footer, Options: MarkdownOptions{Engine: engine, UserFontsDir: fontsDir}}, logf)
 }
@@ -185,32 +223,57 @@ func executeWorker(ctx context.Context, req workerRequest, logf func(string)) (E
 	if _, err := ResolveEngine(req.Options.Engine); err != nil {
 		return report, err
 	}
+	rejectInput := func(category string, err error) (ExportReport, error) {
+		if req.Options.Engine == EngineTypst {
+			report.Typst = &TypstReport{ErrorCategory: category, AllowManualRetry: false}
+			return report, &TypstError{Category: category, Message: err.Error(), AllowManualRetry: false, Cause: err}
+		}
+		return report, err
+	}
+	if req.Kind == "html" && req.Options.Engine == EngineTypst {
+		report.Typst = &TypstReport{ErrorCategory: "entry_rejected", AllowManualRetry: false}
+		return report, &TypstError{
+			Category:         "entry_rejected",
+			Message:          "自研导出器仅支持 Markdown 导出，已拒绝 HTML 入口",
+			AllowManualRetry: false,
+		}
+	}
 	if !filepath.IsAbs(req.Root) || !filepath.IsAbs(req.Input) || !filepath.IsAbs(req.OutPDF) || !filepath.IsAbs(req.WorkDir) {
-		return report, errors.New("导出工人只接受绝对路径")
+		return rejectInput("entry_rejected", errors.New("导出工人只接受绝对路径"))
 	}
 	st, err := os.Stat(req.Input)
 	if err != nil {
-		return report, err
+		return rejectInput("missing_input", err)
 	}
-	if !st.Mode().IsRegular() || st.Size() > 32<<20 {
-		return report, errors.New("导出输入不是普通文件或超过32 MiB安全上限")
+	if !st.Mode().IsRegular() {
+		return rejectInput("missing_input", errors.New("导出输入不是普通文件或超过32 MiB安全上限"))
+	}
+	if st.Size() > 32<<20 {
+		return rejectInput("entry_rejected", errors.New("导出输入不是普通文件或超过32 MiB安全上限"))
 	}
 	if req.Kind == "html" {
 		data, err := os.ReadFile(req.Input)
 		if err != nil {
 			return report, err
 		}
+		var ps htmlPrintStats
 		if req.Options.Engine == EngineWebView2 {
-			report.FormulaErrors, err = printWebView2(ctx, req, string(data), warn)
+			ps, err = printWebView2(ctx, req, string(data), warn)
 		} else {
-			report.FormulaErrors, err = printPDFLegacy(ctx, req.WorkDir, string(data), req.OutPDF, req.Options.UserFontsDir, req.Footer, req.Root, warn)
+			ps, err = printPDFLegacy(ctx, req.WorkDir, string(data), req.OutPDF, req.Options.UserFontsDir, req.Footer, req.Root, warn)
 		}
+		report.FormulaErrors = ps.FormulaErrors
+		report.HTMLEqnCount = ps.HTMLEqnCount
+		report.MMLEqnCount = ps.MMLEqnCount
 		report.FormulaErrorsKnown = err == nil
 		report.ElapsedMS = time.Since(start).Milliseconds()
 		return report, err
 	}
 	if req.Kind != "markdown" {
-		return report, fmt.Errorf("无效导出工人类型 %q", req.Kind)
+		return rejectInput("entry_rejected", fmt.Errorf("无效导出工人类型 %q", req.Kind))
+	}
+	if req.Options.Engine == EngineTypst {
+		return runTypstMarkdownWorker(ctx, req, &report, warn, logf)
 	}
 	data, err := os.ReadFile(req.Input)
 	if err != nil {
@@ -249,16 +312,21 @@ func executeWorker(ctx context.Context, req workerRequest, logf func(string)) (E
 	report.FormulaErrorsKnown = true
 	parts := make([]string, 0, len(plan.Parts))
 	totalPages := 0
+	htmlEqnOffset, mmlEqnOffset := 0, 0
 	for i, part := range plan.Parts {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
 		logf(fmt.Sprintf("打印第 %d/%d 段：%d B，公式 %d，图片 %d", i+1, len(plan.Parts), part.BodyBytes, part.Formulas, part.Images))
 		partPDF := filepath.Join(req.Root, fmt.Sprintf("part-%03d.pdf", i+1))
+		partHTML := part.HTML
+		if i > 0 && (htmlEqnOffset > 0 || mmlEqnOffset > 0) {
+			partHTML = render.InjectEqnCounterReset(partHTML, htmlEqnOffset, mmlEqnOffset)
+		}
 		t0 := time.Now()
 		// 整本链上限为 1800 秒，但单段打印仍受 180 秒（htmlWorkerBudget）与内部 90 秒就绪等待约束，取较早到期者。
 		partCtx, cancel := context.WithTimeout(ctx, htmlWorkerBudget)
-		child, err := runHTMLWorker(partCtx, part.HTML, workerRequest{
+		child, err := runHTMLWorker(partCtx, partHTML, workerRequest{
 			Kind: "html", WorkDir: req.WorkDir, OutPDF: partPDF, Footer: len(plan.Parts) == 1,
 			Options: MarkdownOptions{Engine: req.Options.Engine, UserFontsDir: req.Options.UserFontsDir, OnLog: req.Options.OnLog},
 		}, logf)
@@ -266,6 +334,8 @@ func executeWorker(ctx context.Context, req workerRequest, logf func(string)) (E
 		if err != nil {
 			return report, fmt.Errorf("第 %d/%d 段失败: %w", i+1, len(plan.Parts), err)
 		}
+		htmlEqnOffset += child.HTMLEqnCount
+		mmlEqnOffset += child.MMLEqnCount
 		pages, err := api.PageCountFile(ctx, partPDF)
 		if err != nil || pages < 1 {
 			return report, fmt.Errorf("第%d段页数核验失败：%v", i+1, err)
@@ -350,6 +420,8 @@ func mergeFormulaStats(dst *ExportReport, child ExportReport) {
 	} else {
 		dst.FormulaErrorsKnown = false
 	}
+	dst.HTMLEqnCount += child.HTMLEqnCount
+	dst.MMLEqnCount += child.MMLEqnCount
 }
 
 // 只有已明确分类的浏览器启动故障可重试；清理、内容和取消错误不重试。

@@ -67,57 +67,19 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
 
-      - name: Build and verify EXE
+      - name: Fetch and verify pinned Typst 0.15.1 sidecar
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          go build -trimpath -tags desktop,production -ldflags "-H windowsgui" -o build/bin/Literature-Translation.exe .
+          & ./scripts/fetch-typst.ps1 -WriteGitHubEnv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $exe = (Resolve-Path 'build/bin/Literature-Translation.exe').Path
-          $expected = $env:RELEASE_VERSION
-          $fixed = "$(($expected -split '[-+]', 2)[0]).0"
-          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
-          if ($info.ProductVersion -cne $expected -or $info.FileVersion -cne $fixed) {
-            throw "EXE 版本与发布版本不一致：$($info.ProductVersion) / $($info.FileVersion)（期望 $expected / $fixed）"
-          }
-          if ((@($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart) -join '.') -ne $fixed -or
-              (@($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart) -join '.') -ne $fixed) {
-            throw 'EXE 数值版本与发布版本不一致'
-          }
-
-          $manifestText = Get-Content -LiteralPath 'build/windows/wails.exe.manifest' -Raw -Encoding UTF8
-          if ($manifestText.Contains('{{') -or $manifestText.Contains('}}')) {
-            throw '应用清单含未展开的模板变量'
-          }
-          [xml]$manifest = $manifestText
-          if ($manifest.assembly.assemblyIdentity.name -cne 'PetMax.LiteratureTranslation' -or
-              $manifest.assembly.assemblyIdentity.version -cne $fixed) {
-            throw '应用清单标识或版本与发布版本不一致'
-          }
-          Write-Output "EXE 与清单版本校验通过：$expected ($fixed)"
-
-      - name: Package portable, installer, and checksums
+      - name: Ensure Inno Setup 6
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $stage = 'build/package/Literature-Translation'
-          $audit = 'build/package/audit'
-          if (Test-Path 'build/package') { Remove-Item -Recurse -Force 'build/package' }
-          New-Item -ItemType Directory -Force $stage, 'dist' | Out-Null
-          Copy-Item 'build/bin/Literature-Translation.exe' $stage/
-          Copy-Item 'LICENSE' $stage/
-          & ./scripts/collect-notices.ps1 -Binary (Join-Path $stage 'Literature-Translation.exe') -OutputDirectory $stage -AuditDirectory $audit
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & ./scripts/verify-notices.ps1 -StageDirectory $stage -AuditDirectory $audit -ExpectedStagedFiles 'LICENSE,Literature-Translation.exe,THIRD_PARTY_NOTICES.txt'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $zip = "Literature-Translation-$env:RELEASE_TAG-windows-amd64-portable.zip"
-          $setup = "Literature-Translation-Setup-$env:RELEASE_TAG-windows-amd64.exe"
-          Compress-Archive -Force -Path $stage -DestinationPath "dist/$zip"
-
           $isccPaths = @(
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
             'C:\Program Files\Inno Setup 6\ISCC.exe',
@@ -130,18 +92,14 @@ jobs:
             $iscc = $isccPaths | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw '未找到 Inno Setup (ISCC.exe)' }
-          & $iscc "/DAppVersion=$env:RELEASE_VERSION" build/installer/installer.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Move-Item -Force "build/bin/$setup" "dist/$setup"
+          Write-Output "Inno Setup ready: $iscc"
 
-          $files = @($zip, $setup) | Sort-Object | ForEach-Object { Get-Item -LiteralPath "dist/$_" }
-          if ($files.Count -ne 2 -or @($files | Where-Object { $_.Length -eq 0 }).Count -ne 0) {
-            throw '打包产物缺失或为空'
-          }
-          $lines = $files | ForEach-Object {
-            '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
-          }
-          [IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/checksums.txt'), ($lines -join [char]10) + [char]10, [Text.Encoding]::ASCII)
+      - name: Build, verify, package, and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/package.ps1 -OutputDirectory 'dist' -ExpectedTag $env:RELEASE_TAG -TypstBinary $env:TYPST_BIN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Content dist/checksums.txt
 
       - name: Upload third-party notice audit artifacts

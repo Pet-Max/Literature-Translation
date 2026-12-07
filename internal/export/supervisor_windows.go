@@ -376,6 +376,13 @@ func runOwnedCommand(ctx context.Context, args []string, browserStartup bool, lo
 		case "cleanup":
 			return report, fmt.Errorf("%w: %s", ErrCleanup, events.final.Error)
 		}
+		if report.Typst != nil && report.Typst.ErrorCategory != "" {
+			return report, &TypstError{
+				Category:         report.Typst.ErrorCategory,
+				Message:          events.final.Error,
+				AllowManualRetry: report.Typst.AllowManualRetry,
+			}
+		}
 		return report, errors.New(events.final.Error)
 	}
 	if waitErr != nil {
@@ -652,11 +659,37 @@ func runWorkerAttempt(ctx context.Context, html string, req workerRequest, logf 
 	report, err = runOwnedCommandFn(ctx, []string{workerFlag, path}, req.Kind == "html" && req.Options.Engine == EngineWebView2, logf, req.Options.OnLog)
 	if err != nil {
 		_ = os.Remove(req.OutPDF)
+		if req.Options.Engine == EngineTypst {
+			var te *TypstError
+			if !errors.As(err, &te) {
+				allowRetry := !errors.Is(err, context.Canceled) && !errors.Is(err, ErrCleanup) && !strings.Contains(err.Error(), "资源保护")
+				cat := "compile_crash_or_bad_pdf"
+				if errors.Is(err, context.DeadlineExceeded) {
+					cat = "compile_timeout"
+				} else if !allowRetry {
+					cat = "canceled_or_guard"
+				}
+				if report.Typst == nil {
+					report.Typst = &TypstReport{}
+				}
+				report.Typst.ErrorCategory = cat
+				report.Typst.AllowManualRetry = allowRetry
+				return report, &TypstError{Category: cat, Message: err.Error(), AllowManualRetry: allowRetry, Cause: err}
+			}
+		}
 		return report, err
 	}
 	err = validateFinishedPDF(req.OutPDF)
 	if err != nil {
 		_ = os.Remove(req.OutPDF)
+		if req.Options.Engine == EngineTypst {
+			if report.Typst == nil {
+				report.Typst = &TypstReport{}
+			}
+			report.Typst.ErrorCategory = "compile_crash_or_bad_pdf"
+			report.Typst.AllowManualRetry = true
+			return report, &TypstError{Category: "compile_crash_or_bad_pdf", Message: err.Error(), AllowManualRetry: true, Cause: err}
+		}
 	}
 	return report, err
 }

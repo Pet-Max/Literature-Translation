@@ -1,14 +1,17 @@
 # Verify THIRD_PARTY_NOTICES.txt structure, per-section normalized body SHA-256, and
 # audit metadata against audit-manifest.json and exclusions.json.
-# Modes:
-#   -Staged (-StageDirectory + -AuditDirectory): verify an already-staged release directory.
-#   -Standalone (default): build a temporary EXE (or reuse -Binary), run collect-notices.ps1,
-#    verify output, and remove the temp workspace. Pass -Offline to disable Go network lookups.
+# Usage examples:
+#   Staged mode (verify an already-staged release directory):
+#     scripts\verify-notices.ps1 -StageDirectory build\package\Literature-Translation -AuditDirectory build\package\audit -ExpectedStagedFiles "licenses/LICENSE,licenses/THIRD_PARTY_NOTICES.txt,Literature-Translation.exe,typst/typst.exe"
+#   Standalone mode (build/reuse binary, run collect-notices.ps1, verify, then clean temp files):
+#     scripts\verify-notices.ps1 -Offline -TypstBinary build\tools\typst.exe
 param(
     [string]$Binary = '',
+    [string]$TypstBinary = '',
     [string]$StageDirectory = '',
     [string]$AuditDirectory = '',
-    [string]$ExpectedStagedFiles = 'THIRD_PARTY_NOTICES.txt',
+    [string]$NoticeRelativePath = 'licenses/THIRD_PARTY_NOTICES.txt',
+    [string]$ExpectedStagedFiles = 'licenses/THIRD_PARTY_NOTICES.txt',
     [switch]$Offline,
     [string]$GoExecutable = 'go'
 )
@@ -34,6 +37,33 @@ function Get-NormalizedTextHash([string]$Text) {
     } finally {
         $sha.Dispose()
     }
+}
+
+function Resolve-SafeRelativePath([string]$RelPath, [string]$ContextLabel) {
+    if ([string]::IsNullOrWhiteSpace($RelPath)) {
+        throw "$ContextLabel path must not be empty."
+    }
+    $norm = ($RelPath -replace '\\', '/').Trim('/')
+    if ([string]::IsNullOrWhiteSpace($norm) -or
+        $RelPath.StartsWith('/') -or $RelPath.StartsWith('\') -or
+        $norm.Contains(':') -or [IO.Path]::IsPathRooted($RelPath)) {
+        throw "Unsafe relative path for $ContextLabel`: '$RelPath'"
+    }
+    $parts = $norm -split '/'
+    foreach ($seg in $parts) {
+        if ([string]::IsNullOrWhiteSpace($seg) -or $seg -eq '.' -or $seg -eq '..') {
+            throw "Invalid relative segment in $ContextLabel`: '$RelPath'"
+        }
+    }
+    return ($parts -join '/')
+}
+
+$noticeRelNorm = Resolve-SafeRelativePath -RelPath $NoticeRelativePath -ContextLabel 'NoticeRelativePath'
+if (([IO.Path]::GetFileName($noticeRelNorm)) -cne 'THIRD_PARTY_NOTICES.txt') {
+    throw "NoticeRelativePath leaf must be 'THIRD_PARTY_NOTICES.txt', got '$noticeRelNorm'"
+}
+if (-not $PSBoundParameters.ContainsKey('ExpectedStagedFiles')) {
+    $ExpectedStagedFiles = $noticeRelNorm
 }
 
 $previousEnv = @{}
@@ -82,13 +112,38 @@ try {
             $targetBinary = (Resolve-Path -LiteralPath $targetBinary).Path
         }
 
-        & $collectScript -Binary $targetBinary -OutputDirectory $stageDir -AuditDirectory $auditDir -GoExecutable $GoExecutable
+        $requireSidecars = $false
+        $srcManifestPath = Join-Path $repoRoot 'third_party\notices\manifest.json'
+        if (![string]::IsNullOrWhiteSpace($TypstBinary)) {
+            $typstSrc = (Resolve-Path -LiteralPath $TypstBinary).Path
+            $srcManifestPreview = [IO.File]::ReadAllText($srcManifestPath, $utf8Strict) | ConvertFrom-Json
+            $typstEntry = @($srcManifestPreview.bundled_notices | Where-Object { $null -ne $_.guard_staged_file -and [string]$_.guard_staged_file.name -ceq 'typst.exe' } | Select-Object -First 1)
+            $typstRelRaw = if ($typstEntry.Count -eq 1 -and $null -ne $typstEntry[0].guard_staged_file.PSObject.Properties['staged_path'] -and ![string]::IsNullOrWhiteSpace([string]$typstEntry[0].guard_staged_file.staged_path)) {
+                [string]$typstEntry[0].guard_staged_file.staged_path
+            } else {
+                'typst/typst.exe'
+            }
+            $typstRel = Resolve-SafeRelativePath -RelPath $typstRelRaw -ContextLabel 'typst.exe staged_path'
+            $typstDst = Join-Path $stageDir ($typstRel.Replace('/', '\'))
+            [void](New-Item -ItemType Directory -Force -Path (Split-Path -Parent $typstDst))
+            Copy-Item -LiteralPath $typstSrc -Destination $typstDst -Force
+            $requireSidecars = $true
+        }
+
+        if ($requireSidecars) {
+            if (-not $PSBoundParameters.ContainsKey('ExpectedStagedFiles')) {
+                $ExpectedStagedFiles = "$noticeRelNorm,$typstRel"
+            }
+            & $collectScript -Binary $targetBinary -OutputDirectory $stageDir -AuditDirectory $auditDir -GoExecutable $GoExecutable -NoticeRelativePath $noticeRelNorm -RequireStagedSidecars
+        } else {
+            & $collectScript -Binary $targetBinary -OutputDirectory $stageDir -AuditDirectory $auditDir -GoExecutable $GoExecutable -NoticeRelativePath $noticeRelNorm
+        }
         if ($LASTEXITCODE -ne 0) { throw "collect-notices.ps1 failed with exit code $LASTEXITCODE" }
     }
 
-    # 1. Verify exact staged layout.
-    $expectedList = @($ExpectedStagedFiles -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Sort-Object)
-    $stagedItems = @(Get-ChildItem -LiteralPath $stageDir -Recurse | ForEach-Object {
+    # 1. Verify exact staged layout (files only including hidden; ignore parent folders such as licenses/ and typst/).
+    $expectedList = @($ExpectedStagedFiles -split ',' | ForEach-Object { ($_.Trim() -replace '\\', '/') } | Where-Object { $_ -ne '' } | Sort-Object)
+    $stagedItems = @(Get-ChildItem -LiteralPath $stageDir -Recurse -Force -File | ForEach-Object {
         $_.FullName.Substring($stageDir.Length).TrimStart('\', '/').Replace('\', '/')
     } | Sort-Object)
     if (($stagedItems -join '|') -cne ($expectedList -join '|')) {
@@ -121,7 +176,16 @@ try {
     }
 
     # 3. Read THIRD_PARTY_NOTICES.txt with strict UTF-8 & basic hygiene checks.
-    $noticePath = Join-Path $stageDir 'THIRD_PARTY_NOTICES.txt'
+    $noticePath = Join-Path $stageDir ($noticeRelNorm.Replace('/', '\'))
+    if (!(Test-Path -LiteralPath $noticePath -PathType Leaf)) {
+        throw "Notice file missing at staged path: $noticePath"
+    }
+    if ($null -ne $auditManifest.PSObject.Properties['third_party_notices_path'] -and ![string]::IsNullOrWhiteSpace([string]$auditManifest.third_party_notices_path)) {
+        $auditNoticeRel = Resolve-SafeRelativePath -RelPath ([string]$auditManifest.third_party_notices_path) -ContextLabel 'audit-manifest third_party_notices_path'
+        if ($auditNoticeRel -cne $noticeRelNorm) {
+            throw "audit-manifest third_party_notices_path ('$auditNoticeRel') does not match expected '$noticeRelNorm'."
+        }
+    }
     $bytes = [IO.File]::ReadAllBytes($noticePath)
     if ($bytes.Length -eq 0) { throw 'THIRD_PARTY_NOTICES.txt is empty' }
     if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
@@ -279,6 +343,96 @@ try {
     $expectedWholeSha = ([string]$auditManifest.third_party_notices_sha256).ToLowerInvariant()
     if ($actualWholeSha -cne $expectedWholeSha) {
         throw "THIRD_PARTY_NOTICES.txt SHA-256 mismatch: expected $expectedWholeSha, got $actualWholeSha."
+    }
+
+    # 7. Verify primary binary filename and SHA-256 against audit-manifest.json.
+    $auditBinaryRaw = [string]$auditManifest.binary
+    if ([string]::IsNullOrWhiteSpace($auditBinaryRaw)) {
+        throw 'audit-manifest.json missing non-empty binary field.'
+    }
+    $safeAuditBinary = Resolve-SafeRelativePath -RelPath $auditBinaryRaw -ContextLabel 'audit-manifest binary'
+    if ($safeAuditBinary -cne $auditBinaryRaw -or $safeAuditBinary.Contains('/')) {
+        throw "audit-manifest binary must be a safe single filename, got '$auditBinaryRaw'."
+    }
+    $expectedBinarySha = ([string]$auditManifest.binary_sha256).ToLowerInvariant()
+    if ($expectedBinarySha -cnotmatch '^[0-9a-f]{64}$') {
+        throw "audit-manifest.json has invalid binary_sha256: '$($auditManifest.binary_sha256)'."
+    }
+    $binaryToVerify = if ($stagedMode) {
+        if ($expectedList -notcontains $safeAuditBinary) {
+            throw "ExpectedStagedFiles does not include audit-manifest binary '$safeAuditBinary'."
+        }
+        Join-Path $stageDir $safeAuditBinary
+    } else {
+        if ([string]::IsNullOrWhiteSpace($targetBinary) -or ([IO.Path]::GetFileName($targetBinary)) -cne $safeAuditBinary) {
+            throw "Target binary '$targetBinary' does not match audit-manifest binary '$safeAuditBinary'."
+        }
+        $targetBinary
+    }
+    if (!(Test-Path -LiteralPath $binaryToVerify -PathType Leaf)) {
+        throw "Expected primary binary missing: $binaryToVerify"
+    }
+    $actualBinarySha = (Get-FileHash -LiteralPath $binaryToVerify -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualBinarySha -cne $expectedBinarySha) {
+        throw "Primary binary '$safeAuditBinary' SHA-256 mismatch vs audit-manifest.json: expected $expectedBinarySha, got $actualBinarySha."
+    }
+
+    # 8. Verify bundled root LICENSE matches repository LICENSE when expected in staged layout.
+    if ($expectedList -contains 'licenses/LICENSE') {
+        $repoLicensePath = Join-Path $repoRoot 'LICENSE'
+        $stagedLicensePath = Join-Path $stageDir 'licenses\LICENSE'
+        if (!(Test-Path -LiteralPath $repoLicensePath -PathType Leaf)) {
+            throw "Repository LICENSE file not found: $repoLicensePath"
+        }
+        if (!(Test-Path -LiteralPath $stagedLicensePath -PathType Leaf)) {
+            throw "Staged LICENSE file missing: $stagedLicensePath"
+        }
+        $repoLicenseSha = (Get-FileHash -LiteralPath $repoLicensePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $stagedLicenseSha = (Get-FileHash -LiteralPath $stagedLicensePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($stagedLicenseSha -cne $repoLicenseSha) {
+            throw "Staged licenses/LICENSE SHA-256 mismatch vs repository LICENSE: expected $repoLicenseSha, got $stagedLicenseSha."
+        }
+    }
+
+    # 9. Verify actual staged sidecar binaries (e.g. typst/typst.exe) directly against source manifest & audit-manifest.
+    $srcManifestPath = Join-Path $repoRoot 'third_party\notices\manifest.json'
+    $srcManifest = [IO.File]::ReadAllText($srcManifestPath, $utf8Strict) | ConvertFrom-Json
+    $auditSidecars = @{}
+    if ($null -ne $auditManifest.PSObject.Properties['staged_sidecars'] -and $null -ne $auditManifest.staged_sidecars) {
+        foreach ($sc in @($auditManifest.staged_sidecars)) {
+            $scKey = if ($null -ne $sc.PSObject.Properties['staged_path'] -and ![string]::IsNullOrWhiteSpace([string]$sc.staged_path)) {
+                Resolve-SafeRelativePath -RelPath ([string]$sc.staged_path) -ContextLabel 'audit staged_sidecar staged_path'
+            } else {
+                [string]$sc.name
+            }
+            $auditSidecars[$scKey] = $sc
+        }
+    }
+    foreach ($bn in @($srcManifest.bundled_notices)) {
+        if ($null -eq $bn.guard_staged_file) { continue }
+        $scName = [string]$bn.guard_staged_file.name
+        $scRelRaw = if ($null -ne $bn.guard_staged_file.PSObject.Properties['staged_path'] -and ![string]::IsNullOrWhiteSpace([string]$bn.guard_staged_file.staged_path)) {
+            [string]$bn.guard_staged_file.staged_path
+        } else {
+            $scName
+        }
+        $scRel = Resolve-SafeRelativePath -RelPath $scRelRaw -ContextLabel "guard_staged_file '$($bn.id)'"
+        $scWantSha = ([string]$bn.guard_staged_file.sha256).ToLowerInvariant()
+        $scPath = Join-Path $stageDir ($scRel.Replace('/', '\'))
+        $expectThis = $expectedList -contains $scRel
+        if ($expectThis -or (Test-Path -LiteralPath $scPath -PathType Leaf)) {
+            if (!(Test-Path -LiteralPath $scPath -PathType Leaf)) {
+                throw "Expected staged sidecar binary missing: $scPath"
+            }
+            $scActualSha = (Get-FileHash -LiteralPath $scPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($scActualSha -cne $scWantSha) {
+                throw "Staged sidecar '$scRel' SHA-256 mismatch vs manifest: expected $scWantSha, got $scActualSha."
+            }
+            $auditKey = if ($auditSidecars.ContainsKey($scRel)) { $scRel } else { $scName }
+            if (!$auditSidecars.ContainsKey($auditKey) -or ([string]$auditSidecars[$auditKey].sha256).ToLowerInvariant() -cne $scActualSha) {
+                throw "Staged sidecar '$scRel' is not verified in audit-manifest.json."
+            }
+        }
     }
 
     Write-Output ("Notice verification OK: {0} index entries, {1} verbatim sections (all hashes matched), {2} audited exclusions." -f $indexRefs.Count, $sectionHeaders.Count, $exclCount)

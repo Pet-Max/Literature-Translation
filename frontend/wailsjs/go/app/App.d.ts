@@ -3,6 +3,8 @@
 import {app} from '../models';
 import {config} from '../models';
 
+export function CheckTypstStatus():Promise<Record<string, any>>;
+
 export function CheckUpdate():Promise<app.UpdateInfo>;
 
 export function ClearLog():Promise<void>;
@@ -18,6 +20,8 @@ export function FontAdd(arg1:string):Promise<config.UserFont>;
 export function FontList():Promise<Array<config.UserFont>>;
 
 export function FontRemove(arg1:string):Promise<config.Config>;
+
+export function FontRemoveChecked(arg1:string,arg2:string):Promise<config.Config>;
 
 export function FrontendReady():Promise<void>;
 
@@ -60,6 +64,8 @@ export function QueueRemove(arg1:string):Promise<void>;
 
 export function QueueRetry(arg1:string):Promise<app.Task>;
 
+export function QueueRetryWithWebView2(arg1:string):Promise<app.Task>;
+
 export function QueueStart():Promise<void>;
 
 export function QueueStartOne(arg1:string):Promise<void>;
@@ -71,6 +77,8 @@ export function RecoverConfig(arg1:string):Promise<config.Config>;
 export function ResetGlossaryToDefault():Promise<config.Config>;
 
 export function SetFontPreset(arg1:string,arg2:string):Promise<void>;
+
+export function SetFontPresetForEngine(arg1:string,arg2:string,arg3:string,arg4:string):Promise<config.Config>;
 
 export function TestLLMWithConfig(arg1:string,arg2:string):Promise<app.ConnectionResult>;
 

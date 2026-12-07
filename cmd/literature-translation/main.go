@@ -1,6 +1,6 @@
 // literature-translation — Literature Translation 命令行版（GUI 与本 CLI 共用 internal/pipeline 核心编排）。
 //
-//	literature-translation check              预检：配置 / 内置 Go 引擎 / Edge
+//	literature-translation check              预检：配置 / 内置 Go 引擎 / 所选导出引擎
 //	literature-translation run paper.pdf      全流程：解析 → 校准 → 翻译 → 导出中文 PDF
 //	literature-translation translate doc.md   翻译已有 MD 并导出（跳过解析）
 //	literature-translation print doc.md       本地排版导出 PDF（不翻译）
@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -52,6 +53,9 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintf(os.Stderr, "\n✗ %v\n", err)
 		os.Exit(1)
 	}
@@ -150,7 +154,7 @@ func cfgLoad() *config.Config {
 // ---------------------------------------------------------------- run
 
 func runCmd(args []string) error {
-	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	out := fs.String("o", "", "成品输出目录（默认 PDF 同目录的 literature_<名称>/）")
 	mode := fs.String("mode", "", "覆盖解析模式：pipeline（文本层优先）或 vlm（视觉重识别）")
 	if err := fs.Parse(args); err != nil {
@@ -206,7 +210,7 @@ func exitOnMissing(missing []string) {
 // ---------------------------------------------------------------- translate
 
 func translateCmd(args []string) error {
-	fs := flag.NewFlagSet("translate", flag.ExitOnError)
+	fs := flag.NewFlagSet("translate", flag.ContinueOnError)
 	out := fs.String("o", "", "输出 PDF 路径（默认 MD 同目录的 <名称>_zh.pdf）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -247,7 +251,7 @@ func translateCmd(args []string) error {
 // calibrateCmd 对已解析英文 MD 离线重跑校准：修复拼写/真词/符号损伤。
 // 不需要 MinerU 与 LLM 配置，只依赖内置 Go 引擎抽文本层。
 func calibrateCmd(args []string) error {
-	fs := flag.NewFlagSet("calibrate", flag.ExitOnError)
+	fs := flag.NewFlagSet("calibrate", flag.ContinueOnError)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -294,17 +298,17 @@ func unique(words []string) []string {
 
 func printCmd(args []string) error {
 	cfg := cfgLoad()
-	fs := flag.NewFlagSet("print", flag.ExitOnError)
-	engine := fs.String("engine", cfg.Export.Engine, "导出方式：webview2 / legacy（仅本次覆盖）")
+	fs := flag.NewFlagSet("print", flag.ContinueOnError)
+	engine := fs.String("engine", cfg.Export.Engine, "导出方式：webview2 / typst / legacy（仅本次覆盖）")
 	out := fs.String("o", "", "输出 PDF 路径")
-	// 开关默认值跟随配置文件（命令行旗标仅作临时覆盖）
+	// 开关默认值跟随配置文件（命令行旗标仅作显式临时覆盖，通过 fs.Visit 区分三态）
 	toc := fs.Bool("toc", cfg.Export.TOC, "生成目录")
 	twoCol := fs.Bool("twocolumn", cfg.Export.TwoColumn, "双栏排版")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("用法: literature-translation print [-o out.pdf] doc.md")
+		return fmt.Errorf("用法: literature-translation print [-engine webview2|typst|legacy] [-toc] [-twocolumn] [-o out.pdf] doc.md")
 	}
 	if strings.ContainsAny(fs.Arg(0), "\n\r") {
 		return fmt.Errorf("路径参数包含换行: %q", fs.Arg(0))
@@ -312,6 +316,25 @@ func printCmd(args []string) error {
 	resolved, err := export.ResolveEngine(*engine)
 	if err != nil {
 		return err
+	}
+	tocSet, twoColSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "toc":
+			tocSet = true
+		case "twocolumn":
+			twoColSet = true
+		}
+	})
+	var tocPtr, twoColPtr *bool
+	if tocSet {
+		tocPtr = toc
+	}
+	if twoColSet {
+		if resolved == export.EngineTypst && *twoCol {
+			return fmt.Errorf("自研（Typst）暂不支持双栏排版，请去掉 -twocolumn 或改用 -engine webview2")
+		}
+		twoColPtr = twoCol
 	}
 	cfg.Export.Engine = resolved
 	p, err := newPipeline(cfg)
@@ -326,7 +349,7 @@ func printCmd(args []string) error {
 		mdPath := fs.Arg(0)
 		outPath = strings.TrimSuffix(mdPath, filepath.Ext(mdPath)) + ".pdf"
 	}
-	_, err = p.ExportMD(ctx, fs.Arg(0), outPath, toc, twoCol)
+	_, err = p.ExportMD(ctx, fs.Arg(0), outPath, tocPtr, twoColPtr)
 	return err
 }
 
@@ -362,33 +385,53 @@ func fontCmd(args []string) error {
 			fmt.Println("（无导入字体）")
 			return nil
 		}
+		webSel := cfg.FontFor(export.EngineWebView2).UserFont
+		typSel := cfg.FontFor(export.EngineTypst).UserFont
 		for _, uf := range cfg.UserFonts {
+			var slots []string
+			if uf.InternalName == webSel {
+				slots = append(slots, "WebView2/浏览器")
+			}
+			if uf.InternalName == typSel {
+				slots = append(slots, "自研（Typst）")
+			}
 			mark := ""
-			if uf.InternalName == cfg.Export.UserFont {
-				mark = "  ← 当前使用"
+			if len(slots) > 0 {
+				mark = "  ← " + strings.Join(slots, "、") + "当前使用"
 			}
 			fmt.Printf("%s  %s（%s）%s\n", uf.InternalName, uf.DisplayName, uf.FileName, mark)
 		}
 	case "use":
-		if len(args) != 2 {
-			return fmt.Errorf("用法: literature-translation font use <内部名|none>")
+		fs := flag.NewFlagSet("font use", flag.ContinueOnError)
+		eng := fs.String("engine", "webview2", "目标字体槽位：webview2（默认）/ typst")
+		expectedFile := fs.String("file", "", "可选：预期物理文件名（用于防编号复用校验）")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
 		}
-		name := args[1]
+		if fs.NArg() != 1 {
+			return fmt.Errorf("用法: literature-translation font use [-engine webview2|typst] [-file 物理文件名] <内部名|none>")
+		}
+		name := fs.Arg(0)
 		if name == "none" {
 			name = ""
 		}
-		if err := fonts.Select(name); err != nil {
+		if err := fonts.SelectSlot(*eng, name, *expectedFile); err != nil {
 			return err
 		}
 		fmt.Println("✓ 字体选择已保存")
 	case "remove":
-		if len(args) != 2 {
-			return fmt.Errorf("用法: literature-translation font remove <内部名>")
-		}
-		if err := fonts.Unregister(args[1]); err != nil {
+		fs := flag.NewFlagSet("font remove", flag.ContinueOnError)
+		expectedFile := fs.String("file", "", "可选：预期物理文件名（用于防编号复用校验）")
+		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		fmt.Printf("✓ 已移除 %s\n", args[1])
+		if fs.NArg() != 1 {
+			return fmt.Errorf("用法: literature-translation font remove [-file 物理文件名] <内部名>")
+		}
+		if err := fonts.UnregisterChecked(fs.Arg(0), *expectedFile); err != nil {
+			return err
+		}
+		fmt.Printf("✓ 已从共用字体库移除 %s\n", fs.Arg(0))
 	default:
 		return fmt.Errorf("未知子命令: literature-translation font %s", args[0])
 	}

@@ -1,9 +1,11 @@
 package render
 
 import (
-	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"literature-translation/internal/repair"
 )
 
 // texfix.go — KaTeX 渲染前的 TeX 窄清洗：损伤公式能机械修复则修复，
@@ -48,16 +50,348 @@ var texNullCmds = map[string]bool{
 	"smallskip":  true,
 }
 
-// texCmdRe 整词匹配控制序列：[A-Za-z]+ 贪婪吞满字母，\hdotsline 不会
-// 被误拆成 \hdots。
-var texCmdRe = regexp.MustCompile(`\\([A-Za-z]+)`)
+type texTokKind uint8
 
-// texTokenRe 公式分词：控制词（\left、\rightarrow）> 控制符号（\&、\{）
-// > 普通单字符。{ 不参与分词——环境的花括号参数由 matchBrace 现场读取。
-var texTokenRe = regexp.MustCompile(`\\[A-Za-z]+|\\.|[^\\\s{]`)
+const (
+	tokOther texTokKind = iota
+	tokSpace
+	tokComment
+	tokVerb
+	tokCmd
+	tokCtrlSym
+	tokLBrace
+	tokRBrace
+	tokAmp
+)
 
-// texDelimRe 定界符捕获：控制词（\langle）> 控制符号（\{）> 单字符（( | .）。
-var texDelimRe = regexp.MustCompile(`\\[A-Za-z]+|\\.|.`)
+type texTok struct {
+	kind texTokKind
+	s, e int
+}
+
+type texEdit struct {
+	s, e int
+	r    string
+}
+
+// multiTagEnvs 是内嵌 KaTeX 0.16.22 实测支持逐行 \tag / \tag* 的全部顶层环境。
+var multiTagEnvs = map[string]bool{
+	"align":    true,
+	"align*":   true,
+	"alignat":  true,
+	"alignat*": true,
+	"gather":   true,
+	"gather*":  true,
+}
+
+// indepSingleTagEnvs 是 KaTeX 0.16.22 实测各自拥有独立单 \tag 作用域的顶层环境
+// （连续两个 equation/equation* 或后接 align/顶层 \tag 均合法；aligned/gathered/split/array/CD/cases 不独立）。
+var indepSingleTagEnvs = map[string]bool{
+	"equation":  true,
+	"equation*": true,
+}
+
+// macroDefCmds 出现时，定界符可能来自宏展开，保守跳过 \left/\right 剥除。
+var macroDefCmds = map[string]bool{
+	"def":                 true,
+	"gdef":                true,
+	"edef":                true,
+	"xdef":                true,
+	"let":                 true,
+	"futurelet":           true,
+	"newcommand":          true,
+	"renewcommand":        true,
+	"providecommand":      true,
+	"DeclareMathOperator": true,
+	"global":              true,
+}
+
+// scanTexTokens 轻量 TeX 词法扫描器：统一区分控制词、控制符号（\\ 整体消费，天然区分
+// 反斜杠奇偶性）、% 注释、\verb[*]<sep>...<sep>、花括号与 &，供命令改写、多 \tag 收敛与结构修补共用。
+func scanTexTokens(tex string) []texTok {
+	toks := make([]texTok, 0, len(tex)/2+4)
+	for i := 0; i < len(tex); {
+		c := tex[i]
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			j := i + 1
+			for j < len(tex) && (tex[j] == ' ' || tex[j] == '\t' || tex[j] == '\r' || tex[j] == '\n') {
+				j++
+			}
+			toks = append(toks, texTok{tokSpace, i, j})
+			i = j
+		case '%':
+			j := i + 1
+			for j < len(tex) && tex[j] != '\n' {
+				j++
+			}
+			toks = append(toks, texTok{tokComment, i, j})
+			i = j
+		case '{':
+			toks = append(toks, texTok{tokLBrace, i, i + 1})
+			i++
+		case '}':
+			toks = append(toks, texTok{tokRBrace, i, i + 1})
+			i++
+		case '&':
+			toks = append(toks, texTok{tokAmp, i, i + 1})
+			i++
+		case '\\':
+			if i+1 >= len(tex) {
+				toks = append(toks, texTok{tokCtrlSym, i, i + 1})
+				i++
+				continue
+			}
+			next := tex[i+1]
+			if isASCIILetterByte(next) || next == '@' {
+				name, j, isVerb := repair.ReadTeXCtrlWord(tex, i)
+				if isVerb {
+					toks = append(toks, texTok{tokVerb, i, j})
+					i = j
+					continue
+				}
+				toks = append(toks, texTok{tokCmd, i, j})
+				if name == "url" || name == "href" || name == "includegraphics" {
+					// URL 主参数内 % 是字面字符，直接整体跳过防误切成 tokComment
+					if end, _, _ := repair.SkipTeXPrefixRawArgs(tex, name, j); end > j {
+						toks = append(toks, texTok{tokOther, j, end})
+						i = end
+						continue
+					}
+				}
+				i = j
+				continue
+			}
+			_, sz := utf8.DecodeRuneInString(tex[i+1:])
+			toks = append(toks, texTok{tokCtrlSym, i, i + 1 + sz})
+			i += 1 + sz
+		default:
+			_, sz := utf8.DecodeRuneInString(tex[i:])
+			toks = append(toks, texTok{tokOther, i, i + sz})
+			i += sz
+		}
+	}
+	return toks
+}
+
+// 以下扫描原语直接委托 repair 包的单一事实来源（TeXCmdSpec / URL % 规则 / 平衡括号）。
+func skipSpaceAndComments(tex string, i int) int {
+	return repair.SkipTeXSpaceAndComments(tex, i)
+}
+
+func skipRawCmdArgs(tex, name string, afterCmd int) int {
+	end, _, _ := repair.SkipTeXPrefixRawArgs(tex, name, afterCmd)
+	return end
+}
+
+// walkActiveTexTokens 按当前数学/文本模式遍历有效记号流，自动跳过原样参数与 \TextOrMath 的未生效分支，
+// 并结合内层 $/$$ 与 \(/\) 恢复状态同步 inText 标记。回调返回的下标若大于 tk.e，则整体跳过至该位置。
+func walkActiveTexTokens(tex string, toks []texTok, fn func(tk texTok) int) {
+	const (
+		pendNone uint8 = iota
+		pendText
+		pendMath
+	)
+	type braceFrame struct {
+		inText   bool
+		delimLen int
+		skipNext bool
+	}
+	type scanDelim struct {
+		kind        byte
+		restoreText bool
+	}
+	type skipSpan struct {
+		s, e int
+	}
+	var braceStack []braceFrame
+	var delimStack []scanDelim
+	var branchSkips []skipSpan
+	inText := false
+	pending := pendNone
+	pendingSkipNext := false
+	consumedUntil := -1
+
+	for _, tk := range toks {
+		for len(branchSkips) > 0 && tk.s >= branchSkips[0].s {
+			if branchSkips[0].e > consumedUntil {
+				consumedUntil = branchSkips[0].e
+			}
+			branchSkips = branchSkips[1:]
+		}
+		if tk.s < consumedUntil {
+			continue
+		}
+		switch tk.kind {
+		case tokComment, tokVerb, tokSpace, tokAmp:
+			if tk.kind == tokAmp {
+				pending = pendNone
+				pendingSkipNext = false
+			}
+			if skip := fn(tk); skip > consumedUntil {
+				consumedUntil = skip
+			}
+		case tokOther:
+			ch := tex[tk.s:tk.e]
+			pending = pendNone
+			pendingSkipNext = false
+			if ch == "$" {
+				if inText {
+					delimStack = append(delimStack, scanDelim{kind: '$', restoreText: true})
+					inText = false
+				} else if len(delimStack) > 0 && delimStack[len(delimStack)-1].kind == '$' {
+					top := delimStack[len(delimStack)-1]
+					delimStack = delimStack[:len(delimStack)-1]
+					if top.restoreText {
+						inText = true
+					}
+				}
+			}
+			if skip := fn(tk); skip > consumedUntil {
+				consumedUntil = skip
+			}
+		case tokCtrlSym:
+			sym := tex[tk.s:tk.e]
+			pending = pendNone
+			pendingSkipNext = false
+			if sym == `\(` {
+				delimStack = append(delimStack, scanDelim{kind: ')', restoreText: inText})
+				inText = false
+			} else if sym == `\)` && !inText && len(delimStack) > 0 && delimStack[len(delimStack)-1].kind == ')' {
+				top := delimStack[len(delimStack)-1]
+				delimStack = delimStack[:len(delimStack)-1]
+				if top.restoreText {
+					inText = true
+				}
+			}
+			if skip := fn(tk); skip > consumedUntil {
+				consumedUntil = skip
+			}
+		case tokLBrace:
+			braceStack = append(braceStack, braceFrame{
+				inText:   inText,
+				delimLen: len(delimStack),
+				skipNext: pendingSkipNext,
+			})
+			pendingSkipNext = false
+			switch pending {
+			case pendText:
+				inText = true
+			case pendMath:
+				inText = false
+			}
+			pending = pendNone
+			if skip := fn(tk); skip > consumedUntil {
+				consumedUntil = skip
+			}
+		case tokRBrace:
+			pending = pendNone
+			pendingSkipNext = false
+			if skip := fn(tk); skip > consumedUntil {
+				consumedUntil = skip
+			}
+			if len(braceStack) > 0 {
+				top := braceStack[len(braceStack)-1]
+				braceStack = braceStack[:len(braceStack)-1]
+				inText = top.inText
+				if len(delimStack) > top.delimLen {
+					delimStack = delimStack[:top.delimLen]
+				}
+				if top.skipNext {
+					if end := repair.SkipTeXSingleArg(tex, tk.e); end > consumedUntil {
+						consumedUntil = end
+					}
+				}
+			}
+		case tokCmd:
+			name := tex[tk.s+1 : tk.e]
+			if name == "TextOrMath" {
+				pending = pendNone
+				pendingSkipNext = false
+				if !inText {
+					if end := repair.SkipTeXSingleArg(tex, tk.e); end > consumedUntil {
+						consumedUntil = end
+					}
+					pending = pendMath
+				} else {
+					k := skipSpaceAndComments(tex, tk.e)
+					if k < len(tex) && tex[k] == '{' {
+						pending = pendText
+						pendingSkipNext = true
+					} else {
+						firstEnd := repair.SkipTeXSingleArg(tex, tk.e)
+						secondEnd := repair.SkipTeXSingleArg(tex, firstEnd)
+						if secondEnd > firstEnd {
+							branchSkips = append(branchSkips, skipSpan{s: firstEnd, e: secondEnd})
+						}
+					}
+				}
+				continue
+			}
+			pending = pendNone
+			pendingSkipNext = false
+			if skip := fn(tk); skip > tk.e {
+				if skip > consumedUntil {
+					consumedUntil = skip
+				}
+				continue
+			}
+			nextPos, tail, hasTail := repair.SkipTeXPrefixRawArgs(tex, name, tk.e)
+			if nextPos > consumedUntil {
+				consumedUntil = nextPos
+			}
+			if hasTail {
+				switch tail {
+				case repair.TeXArgText:
+					pending = pendText
+				case repair.TeXArgMath:
+					pending = pendMath
+				}
+			}
+		}
+	}
+}
+
+func hasMacroDef(tex string, toks []texTok) bool {
+	cu := -1
+	for _, tk := range toks {
+		if tk.s < cu || tk.kind != tokCmd {
+			continue
+		}
+		name := tex[tk.s+1 : tk.e]
+		if macroDefCmds[name] {
+			return true
+		}
+		if end := skipRawCmdArgs(tex, name, tk.e); end > tk.e {
+			cu = end
+		}
+	}
+	return false
+}
+
+// rewriteBoldCmds 词法级把 \bm / \pmb 改写为 \boldsymbol（KaTeX 真粗体），
+// 跳过 \\ 换行后的普通字母（如 a\\bm）、% 注释、\verb、原样参数及 \TextOrMath 未生效分支。
+func rewriteBoldCmds(tex string) string {
+	if !strings.Contains(tex, `\bm`) && !strings.Contains(tex, `\pmb`) {
+		return tex
+	}
+	toks := scanTexTokens(tex)
+	var edits []texEdit
+	walkActiveTexTokens(tex, toks, func(tk texTok) int {
+		if tk.kind != tokCmd {
+			return 0
+		}
+		name := tex[tk.s+1 : tk.e]
+		if name == "bm" || name == "pmb" {
+			edits = append(edits, texEdit{tk.s, tk.e, `\boldsymbol`})
+		}
+		return 0
+	})
+	if len(edits) == 0 {
+		return tex
+	}
+	return applyTexEdits(tex, edits)
+}
 
 // texFixer 聚合一次排版构建内全部公式的清洗命中。nil 与零值安全：
 // 不关心统计的调用方传 nil 或零值结构体，清洗照常执行。
@@ -98,249 +432,389 @@ func sanitizeTex(tex string) (string, TexFixStats) {
 	return tex, stats
 }
 
-// rewriteKnownCmds 应用同义映射与空转命令剥除。
+// rewriteKnownCmds 基于词法器应用同义映射与空转命令剥除，跳过 \\、% 注释、\verb、原样参数及 \TextOrMath 未生效分支。
 func rewriteKnownCmds(tex string, stats TexFixStats) string {
-	locs := texCmdRe.FindAllStringIndex(tex, -1)
-	if len(locs) == 0 {
+	if !strings.ContainsRune(tex, '\\') {
 		return tex
 	}
-	var out strings.Builder
-	out.Grow(len(tex))
-	pos := 0
-	needSepAfterStrip := false
-	for _, l := range locs {
-		if l[0] > pos {
-			if needSepAfterStrip && out.Len() > 0 && isASCIILetterByte(out.String()[out.Len()-1]) && isASCIILetterByte(tex[pos]) {
-				out.WriteByte(' ')
-			}
-			out.WriteString(tex[pos:l[0]])
-			needSepAfterStrip = false
+	toks := scanTexTokens(tex)
+	var edits []texEdit
+	walkActiveTexTokens(tex, toks, func(tk texTok) int {
+		if tk.kind != tokCmd {
+			return 0
 		}
-		m := tex[l[0]:l[1]]
-		if precedingBackslashes(tex, l[0])%2 == 1 {
-			// 前紧邻 \\ 转义换行，此处为 \\ 后接普通字母而非独立 TeX 命令
-			out.WriteString(m)
-			needSepAfterStrip = false
-			pos = l[1]
-			continue
-		}
-		name := m[1:]
+		name := tex[tk.s+1 : tk.e]
 		if rep, ok := texSynonymCmds[name]; ok {
 			stats["映射 \\"+name+"→\\"+rep]++
-			out.WriteByte('\\')
-			out.WriteString(rep)
-			needSepAfterStrip = false
+			edits = append(edits, texEdit{tk.s, tk.e, `\` + rep})
 		} else if texNullCmds[name] {
 			stats["剥除 \\"+name]++
-			needSepAfterStrip = true
-		} else {
-			out.WriteString(m)
-			needSepAfterStrip = false
+			edits = append(edits, texEdit{tk.s, tk.e, ""})
 		}
-		pos = l[1]
-	}
-	if pos < len(tex) {
-		if needSepAfterStrip && out.Len() > 0 && isASCIILetterByte(out.String()[out.Len()-1]) && isASCIILetterByte(tex[pos]) {
-			out.WriteByte(' ')
-		}
-		out.WriteString(tex[pos:])
-	}
-	return out.String()
-}
-
-// matchBrace 返回 tex 中 i 处 '{' 开头花括号组的结束位置（'}' 之后）。
-// 不平衡返回 -1。转义括号 \{ \} 原样计数——成对出现不影响平衡，与
-// nestedMathDelimRe 对 \tag 参数的既有取舍同源。
-func matchBrace(tex string, i int) int {
-	depth := 0
-	for j := i; j < len(tex); j++ {
-		switch tex[j] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return j + 1
-			}
-		}
-	}
-	return -1
-}
-
-// keepFirstTag 收敛多 \tag：KaTeX 每个公式至多一个 \tag，MinerU 常把
-// 多行编号公式组合并进一个 $$ 块，各行的 \tag{…} 叠在一起。保留首个
-// 编号（确定性取舍，其余编号本已因合并丢失行列语义），其余连参数剥除。
-func keepFirstTag(tex string, stats TexFixStats) string {
-	// \tag 必须整词：\tagx 不是 \tag
-	locs := texTagWordRe.FindAllStringSubmatchIndex(tex, -1)
-	var tags []int
-	for _, loc := range locs {
-		if loc[2] == loc[3] && precedingBackslashes(tex, loc[0])%2 == 0 { // 后随非字母且前导反斜杠为偶数，才是真 \tag
-			tags = append(tags, loc[0])
-		}
-	}
-	if len(tags) <= 1 {
+		return 0
+	})
+	if len(edits) == 0 {
 		return tex
 	}
-	var b strings.Builder
-	prev := 0
-	for n, start := range tags {
-		if start < prev {
-			// 首个 \tag 的花括号参数被整体保留时已覆盖此处（参数内嵌套
-			// \tag 的形态）：内层 tag 随参数保留，公式仍多 tag，交由
-			// 渲染降级；直接写入会切片反序 panic
-			continue
-		}
-		j := start + len(`\tag`)
-		for j < len(tex) && (tex[j] == ' ' || tex[j] == '\t') {
-			j++
-		}
-		hasArg := j < len(tex) && tex[j] == '{'
-		argEnd := -1
-		if hasArg {
-			argEnd = matchBrace(tex, j)
-		}
-		if n == 0 {
-			// 首个 \tag 原样保留（含参数）；无参数形式只保留 \tag 本身
-			keepTo := start + len(`\tag`)
-			if hasArg && argEnd > 0 {
-				keepTo = argEnd
-			}
-			b.WriteString(tex[prev:keepTo])
-			prev = keepTo
-			continue
-		}
-		// 其余连参数剥除；无参数形式只删 \tag 四字符
-		b.WriteString(tex[prev:start])
-		if hasArg && argEnd > 0 {
-			prev = argEnd
-		} else {
-			prev = j
-		}
+	return applyTexEdits(tex, edits)
+}
+
+func matchBrace(tex string, i int) int {
+	return repair.MatchTeXBrace(tex, i, false)
+}
+
+// keepFirstTag 按 KaTeX 0.16.22 实际能力收敛多 \tag / \tag*：
+// - align / align* / alignat / alignat* / gather / gather* 顶层环境每行允许 1 个 \tag（或 \tag*），且各独立环境互不污染；
+// - equation / equation* 顶层环境各自独立允许 1 个 \tag（或 \tag*），结束后不污染后续环境；
+// - 其余环境（aligned/gathered/array/split/CD/cases 等）与顶层共享首个 \tag；
+// - 含宏定义（\def/\newcommand 等）时整条公式保守跳过，避免删掉真实 \tag 或误留未执行宏体内的 \tag。
+func keepFirstTag(tex string, stats TexFixStats) string {
+	if !strings.Contains(tex, `\tag`) {
+		return tex
 	}
-	b.WriteString(tex[prev:])
-	out := b.String()
+	toks := scanTexTokens(tex)
+	if hasMacroDef(tex, toks) {
+		return tex
+	}
+	type envFrame struct {
+		multi     bool
+		indep     bool
+		baseBrace int
+		baseLeft  int
+		rowHasTag bool
+	}
+	var envs []envFrame
+	var edits []texEdit
+	braceDepth := 0
+	leftDepth := 0
+	globalHasTag := false
+
+	walkActiveTexTokens(tex, toks, func(tk texTok) int {
+		switch tk.kind {
+		case tokLBrace:
+			braceDepth++
+		case tokRBrace:
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case tokCtrlSym:
+			if tex[tk.s:tk.e] == `\\` && len(envs) == 1 && envs[0].multi && braceDepth == envs[0].baseBrace && leftDepth == envs[0].baseLeft {
+				envs[0].rowHasTag = false
+			}
+		case tokCmd:
+			name := tex[tk.s+1 : tk.e]
+			switch name {
+			case "bgroup":
+				braceDepth++
+			case "egroup":
+				if braceDepth > 0 {
+					braceDepth--
+				}
+			case "left":
+				leftDepth++
+			case "right":
+				if leftDepth > 0 {
+					leftDepth--
+				}
+			case "cr", "newline":
+				if len(envs) == 1 && envs[0].multi && braceDepth == envs[0].baseBrace && leftDepth == envs[0].baseLeft {
+					envs[0].rowHasTag = false
+				}
+			case "begin", "end":
+				j := skipSpaceAndComments(tex, tk.e)
+				if j >= len(tex) || tex[j] != '{' {
+					return 0
+				}
+				e := matchBrace(tex, j)
+				if e < 0 {
+					return 0
+				}
+				envName := strings.TrimSpace(tex[j+1 : e-1])
+				if name == "begin" {
+					isTop := len(envs) == 0
+					envs = append(envs, envFrame{
+						multi:     isTop && multiTagEnvs[envName],
+						indep:     isTop && (multiTagEnvs[envName] || indepSingleTagEnvs[envName]),
+						baseBrace: braceDepth,
+						baseLeft:  leftDepth,
+					})
+				} else if len(envs) > 0 {
+					envs = envs[:len(envs)-1]
+				}
+				return e
+			case "tag":
+				j := skipSpaceAndComments(tex, tk.e)
+				starEnd := tk.e
+				if j < len(tex) && tex[j] == '*' {
+					j++
+					starEnd = j
+					j = skipSpaceAndComments(tex, j)
+				}
+				hasArg := j < len(tex) && tex[j] == '{'
+				argEnd := -1
+				if hasArg {
+					argEnd = matchBrace(tex, j)
+				}
+				keep := false
+				if len(envs) >= 1 && envs[0].indep && !globalHasTag {
+					if !envs[0].rowHasTag {
+						envs[0].rowHasTag = true
+						keep = true
+					}
+				} else if !globalHasTag {
+					globalHasTag = true
+					keep = true
+				}
+				if keep {
+					if hasArg && argEnd > 0 {
+						return argEnd
+					}
+					return starEnd
+				}
+				stripEnd := j
+				if hasArg && argEnd > 0 {
+					stripEnd = argEnd
+				}
+				edits = append(edits, texEdit{tk.s, stripEnd, ""})
+				return stripEnd
+			}
+		}
+		return 0
+	})
+	if len(edits) == 0 {
+		return tex
+	}
+	out := applyTexEdits(tex, edits)
 	if out != tex {
 		stats["多 \\tag 只留首个"]++
 	}
 	return out
 }
 
-// texTagWordRe 匹配 \tag 及其后随字母（用于整词判定）；第二组捕获后随
-// 字母，非空说明是 \tagx 类别的其他命令。
-var texTagWordRe = regexp.MustCompile(`\\tag([A-Za-z]*)`)
-
-// skipSpace 返回 tex 中 i 之后跳过空白的首个下标。
-func skipSpace(tex string, i int) int {
-	for i < len(tex) && (tex[i] == ' ' || tex[i] == '\t' || tex[i] == '\n' || tex[i] == '\r') {
-		i++
+// nextDelimToken 从 pos 起跳过空白与注释，读取紧随 \left/\right 的候选定界符。
+// 若遇到自身具结构语义的 token（如 \end、\left、&、{、}、\\），返回空串以免重叠吞并。
+func nextDelimToken(tex string, pos int) (end int, delim string) {
+	j := skipSpaceAndComments(tex, pos)
+	if j >= len(tex) {
+		return pos, ""
 	}
-	return i
+	var cand string
+	if tex[j] == '\\' {
+		if j+1 >= len(tex) {
+			return pos, ""
+		}
+		if isASCIILetterByte(tex[j+1]) || tex[j+1] == '@' {
+			m := j + 1
+			for m < len(tex) && (isASCIILetterByte(tex[m]) || tex[m] == '@') {
+				m++
+			}
+			cand = tex[j:m]
+		} else {
+			_, sz := utf8.DecodeRuneInString(tex[j+1:])
+			cand = tex[j : j+1+sz]
+		}
+	} else {
+		_, sz := utf8.DecodeRuneInString(tex[j:])
+		cand = tex[j : j+sz]
+	}
+	if isStructuralTok(cand) {
+		return pos, ""
+	}
+	return j + len(cand), cand
 }
 
-// fixStructure 结构配对修补：环境名对齐、孤立 \end、未配对 \left/\right、
-// 环境外的孤立 &。全部修补进编辑列表，倒序统一应用。
+// fixStructure 结构配对修补：环境名对齐、孤立 \end、按作用域隔离的未配对 \left/\right、
+// 环境外的孤立 &。不遇 \\ / \cr 清空栈（KaTeX 接受 \left(a\\b\right)）；
+// 剥离不可见定界符 \left. / \right. 时连带去除 `.`；含 \middle 或宏定义时保守不动。
 func fixStructure(tex string, stats TexFixStats) string {
-	type edit struct {
-		s, e int
-		r    string
+	type scopeKind uint8
+	const (
+		scopeRoot scopeKind = iota
+		scopeEnv
+		scopeBrace
+		scopeSemiGroup
+	)
+	type leftEntry struct {
+		pos       int
+		hasMiddle bool
 	}
-	var edits []edit
-	var envStack []string
-	var leftStack []int
+	type structScope struct {
+		kind  scopeKind
+		name  string
+		lefts []leftEntry
+	}
 
-	tokens := texTokenRe.FindAllStringIndex(tex, -1)
-	// 已被 \begin/\end 花括号参数消费的区间：内部 token 不再处理。
-	// 否则 \end{\right.array} 这类乱码参数里的 \right 会被当成孤立
-	// \right 再修补一次，两处编辑重叠、倒序应用时坐标失效。
-	consumedUntil := -1
-	for _, loc := range tokens {
-		if loc[0] < consumedUntil {
-			continue
-		}
-		t := tex[loc[0]:loc[1]]
-		switch {
-		case t == `\begin` || t == `\end`:
-			j := skipSpace(tex, loc[1])
-			if j >= len(tex) || tex[j] != '{' {
-				continue
-			}
-			e := matchBrace(tex, j)
-			if e < 0 {
-				continue
-			}
-			consumedUntil = e
-			name := strings.TrimSpace(tex[j+1 : e-1])
-			if t == `\begin` {
-				envStack = append(envStack, name)
-				continue
-			}
-			if len(envStack) == 0 {
-				// 孤立 \end：无对应 \begin，整体剥除
-				edits = append(edits, edit{loc[0], e, ""})
-				stats["孤立 \\end 剥除"]++
-				continue
-			}
-			top := envStack[len(envStack)-1]
-			if name != top {
-				// 环境名错配：对齐最内层打开环境（LaTeX 语法有效性），
-				// 对齐后的 \end 语义上闭合该环境 → 出栈
-				edits = append(edits, edit{loc[0], e, "\\end{" + top + "}"})
-				envStack = envStack[:len(envStack)-1]
-				stats["环境名对齐 \\end"]++
-				continue
-			}
-			envStack = envStack[:len(envStack)-1]
-		case t == `\left`:
-			leftStack = append(leftStack, loc[0])
-		case t == `\right`:
-			j := skipSpace(tex, loc[1])
-			delim := ""
-			if m := texDelimRe.FindStringIndex(tex[j:]); m != nil {
-				cand := tex[j+m[0] : j+m[1]]
-				if !isStructuralTok(cand) {
-					delim = cand
-				}
-			}
-			if len(leftStack) > 0 {
-				leftStack = leftStack[:len(leftStack)-1]
-				continue
-			}
-			// 孤立 \right：剥命令保裸定界符；若后随另一结构命令则仅剥 \right 自身防重叠
-			end := loc[1]
-			if delim != "" {
-				end = j + len(delim)
-			}
-			edits = append(edits, edit{loc[0], end, delim})
-			stats["孤立 \\right 剥除"]++
-		case t == `&`:
-			if len(envStack) == 0 {
-				// 环境外的 & 非法（KaTeX 实证抛错）：剥除。
-				// \& 是控制符号，分词阶段已整体消费，不会走到这里。
-				edits = append(edits, edit{loc[0], loc[1], ""})
-				stats["孤立 & 剥除"]++
-			}
-		}
+	toks := scanTexTokens(tex)
+	if hasMacroDef(tex, toks) {
+		// 含宏定义时（如 \def\a{&}、\def\R{\right)}），整项保守跳过避免改坏未展开宏体结构
+		return tex
 	}
-	// 结束时仍未闭合的 \left：剥命令保裸定界符（保留可见括号，去掉
-	// 配对语义——比补 \right. 稳，后者必须找准作用域闭合点）
-	for _, p := range leftStack {
-		j := skipSpace(tex, p+len(`\left`))
-		delim := ""
-		if m := texDelimRe.FindStringIndex(tex[j:]); m != nil {
-			cand := tex[j+m[0] : j+m[1]]
-			if !isStructuralTok(cand) {
-				delim = cand
-			}
+
+	var edits []texEdit
+	stripLeft := func(e leftEntry) {
+		if e.hasMiddle {
+			return
 		}
-		end := p + len(`\left`)
-		if delim != "" {
-			end = j + len(delim)
+		end, delim := nextDelimToken(tex, e.pos+len(`\left`))
+		rep := delim
+		if delim == "." {
+			rep = ""
 		}
-		edits = append(edits, edit{p, end, delim})
+		if delim == "" {
+			end = e.pos + len(`\left`)
+		}
+		edits = append(edits, texEdit{e.pos, end, rep})
 		stats["未闭合 \\left 剥除"]++
 	}
-	// 倒序应用（附加防重叠守卫，确保任何畸形输入均不会切片越界 panic）
+	flushScopeLefts := func(sc *structScope) {
+		for _, le := range sc.lefts {
+			stripLeft(le)
+		}
+		sc.lefts = nil
+	}
+
+	scopes := []structScope{{kind: scopeRoot}}
+	envDepth := 0
+
+	walkActiveTexTokens(tex, toks, func(tk texTok) int {
+		switch tk.kind {
+		case tokLBrace:
+			scopes = append(scopes, structScope{kind: scopeBrace})
+		case tokRBrace:
+			// 仅在最近环境之内寻找可闭合的 scopeBrace，绝不越界弹出 scopeEnv
+			idx := -1
+			for k := len(scopes) - 1; k >= 1; k-- {
+				if scopes[k].kind == scopeEnv {
+					break
+				}
+				if scopes[k].kind == scopeBrace {
+					idx = k
+					break
+				}
+			}
+			if idx >= 1 {
+				for k := len(scopes) - 1; k >= idx; k-- {
+					flushScopeLefts(&scopes[k])
+				}
+				scopes = scopes[:idx]
+			}
+		case tokAmp:
+			if envDepth == 0 {
+				edits = append(edits, texEdit{tk.s, tk.e, ""})
+				stats["孤立 & 剥除"]++
+			} else if scopes[len(scopes)-1].kind == scopeEnv {
+				// 同一环境行内 & 切分单元格，\left 不可跨 &
+				flushScopeLefts(&scopes[len(scopes)-1])
+			}
+		case tokCmd:
+			name := tex[tk.s+1 : tk.e]
+			switch name {
+			case "bgroup":
+				scopes = append(scopes, structScope{kind: scopeBrace})
+			case "egroup":
+				idx := -1
+				for k := len(scopes) - 1; k >= 1; k-- {
+					if scopes[k].kind == scopeEnv {
+						break
+					}
+					if scopes[k].kind == scopeBrace {
+						idx = k
+						break
+					}
+				}
+				if idx >= 1 {
+					for k := len(scopes) - 1; k >= idx; k-- {
+						flushScopeLefts(&scopes[k])
+					}
+					scopes = scopes[:idx]
+				}
+			case "begingroup":
+				scopes = append(scopes, structScope{kind: scopeSemiGroup})
+			case "endgroup":
+				if len(scopes) > 1 && scopes[len(scopes)-1].kind == scopeSemiGroup {
+					flushScopeLefts(&scopes[len(scopes)-1])
+					scopes = scopes[:len(scopes)-1]
+				}
+			case "begin", "end":
+				j := skipSpaceAndComments(tex, tk.e)
+				if j >= len(tex) || tex[j] != '{' {
+					return 0
+				}
+				e := matchBrace(tex, j)
+				if e < 0 {
+					return 0
+				}
+				envName := strings.TrimSpace(tex[j+1 : e-1])
+				if name == "begin" {
+					scopes = append(scopes, structScope{kind: scopeEnv, name: envName})
+					envDepth++
+					return e
+				}
+				envIdx := -1
+				for k := len(scopes) - 1; k >= 1; k-- {
+					if scopes[k].kind == scopeEnv {
+						envIdx = k
+						break
+					}
+				}
+				if envIdx < 0 {
+					edits = append(edits, texEdit{tk.s, e, ""})
+					stats["孤立 \\end 剥除"]++
+					return e
+				}
+				for k := len(scopes) - 1; k >= envIdx; k-- {
+					flushScopeLefts(&scopes[k])
+				}
+				topName := scopes[envIdx].name
+				scopes = scopes[:envIdx]
+				envDepth--
+				if envName != topName {
+					edits = append(edits, texEdit{tk.s, e, `\end{` + topName + `}`})
+					stats["环境名对齐 \\end"]++
+				}
+				return e
+			case "left":
+				top := &scopes[len(scopes)-1]
+				top.lefts = append(top.lefts, leftEntry{pos: tk.s})
+			case "middle":
+				top := &scopes[len(scopes)-1]
+				if len(top.lefts) > 0 {
+					top.lefts[len(top.lefts)-1].hasMiddle = true
+				}
+			case "right":
+				end, delim := nextDelimToken(tex, tk.e)
+				top := &scopes[len(scopes)-1]
+				if len(top.lefts) > 0 {
+					top.lefts = top.lefts[:len(top.lefts)-1]
+					if delim != "" {
+						return end
+					}
+					return 0
+				}
+				rep := delim
+				if delim == "." {
+					rep = ""
+				}
+				if delim == "" {
+					end = tk.e
+				}
+				edits = append(edits, texEdit{tk.s, end, rep})
+				stats["孤立 \\right 剥除"]++
+			}
+		}
+		return 0
+	})
+	for k := len(scopes) - 1; k >= 0; k-- {
+		flushScopeLefts(&scopes[k])
+	}
+	if len(edits) == 0 {
+		return tex
+	}
+	return applyTexEdits(tex, edits)
+}
+
+// applyTexEdits 按起点倒序防重叠应用编辑，并防止剥除后前后 ASCII 字母拼接成新命令。
+func applyTexEdits(tex string, edits []texEdit) string {
 	sort.Slice(edits, func(a, b int) bool {
 		if edits[a].s != edits[b].s {
 			return edits[a].s > edits[b].s
@@ -353,7 +827,6 @@ func fixStructure(tex string, stats TexFixStats) string {
 			continue
 		}
 		rep := ed.r
-		// 防命令拼接：前面紧邻 ASCII 字母且替换为空（后随 ASCII 字母）或以 ASCII 字母开头时，保留空格分隔
 		if ed.s > 0 && isASCIILetterByte(tex[ed.s-1]) {
 			if (len(rep) > 0 && isASCIILetterByte(rep[0])) ||
 				(len(rep) == 0 && ed.e < len(tex) && isASCIILetterByte(tex[ed.e])) {
@@ -371,19 +844,11 @@ func isASCIILetterByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
-// precedingBackslashes 统计 s[idx] 之前紧邻连续反斜杠数量，用于区分 \\ 换行与 \cmd。
-func precedingBackslashes(s string, idx int) int {
-	n := 0
-	for i := idx - 1; i >= 0 && s[i] == '\\'; i-- {
-		n++
-	}
-	return n
-}
-
 // isStructuralTok 判断候选定界符是否为自身带结构语义的控制 token（避免被 \left/\right 吞并）。
 func isStructuralTok(tok string) bool {
 	switch tok {
-	case `\left`, `\right`, `\begin`, `\end`, `&`, `{`, `}`:
+	case `\left`, `\right`, `\middle`, `\begin`, `\end`, `\bgroup`, `\egroup`, `\begingroup`, `\endgroup`,
+		`\\`, `\cr`, `\newline`, `&`, `{`, `}`:
 		return true
 	}
 	return false

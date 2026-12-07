@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -715,13 +716,13 @@ func closeControllerOnly(ctrl *edge.ICoreWebView2Controller) {
 }
 
 type wv2Host struct {
-	res       wv2OwnedResources
-	rawWV2    *rawICoreWebView2
-	wv2_7     *iCoreWebView2_7
-	env6      *iCoreWebView2Environment6
-	sta       *staQueue
-	navMu     sync.Mutex
-	navCh     chan error
+	res    wv2OwnedResources
+	rawWV2 *rawICoreWebView2
+	wv2_7  *iCoreWebView2_7
+	env6   *iCoreWebView2Environment6
+	sta    *staQueue
+	navMu  sync.Mutex
+	navCh  chan error
 	// curToken 与 origin 在宿主构造后保持只读，供请求拦截器校验同源访问。
 	curToken  string
 	origin    string
@@ -797,18 +798,18 @@ func (a *envCompletedAdapter) EnvironmentCompleted(errorCode webviewloader.HRESU
 }
 
 type wv2InitOps struct {
-	createEnv      func(dataDir string, onEnv func(hr uintptr, env *edge.ICoreWebView2Environment)) error
-	createCtrl     func(env *edge.ICoreWebView2Environment, hwnd uintptr, onCtrl func(hr uintptr, ctrl *edge.ICoreWebView2Controller)) error
-	addRefEnv      func(env *edge.ICoreWebView2Environment)
-	addRefCtrl     func(ctrl *edge.ICoreWebView2Controller)
-	closeLateCtrl  func(ctrl *edge.ICoreWebView2Controller)
-	setTimer       func(hwnd, id, ms uintptr) uintptr
-	killTimer      func(hwnd, id uintptr)
-	postMessage    func(hwnd, msg, wp, lp uintptr) bool
-	getMessage     func(m *msgW) (int32, error)
-	dispatchMsg    func(m *msgW)
-	cleanup        func(res *wv2OwnedResources)
-	attachHost     func(ctx context.Context, res *wv2OwnedResources, h *wv2Host, onFailure func(error)) error
+	createEnv     func(dataDir string, onEnv func(hr uintptr, env *edge.ICoreWebView2Environment)) error
+	createCtrl    func(env *edge.ICoreWebView2Environment, hwnd uintptr, onCtrl func(hr uintptr, ctrl *edge.ICoreWebView2Controller)) error
+	addRefEnv     func(env *edge.ICoreWebView2Environment)
+	addRefCtrl    func(ctrl *edge.ICoreWebView2Controller)
+	closeLateCtrl func(ctrl *edge.ICoreWebView2Controller)
+	setTimer      func(hwnd, id, ms uintptr) uintptr
+	killTimer     func(hwnd, id uintptr)
+	postMessage   func(hwnd, msg, wp, lp uintptr) bool
+	getMessage    func(m *msgW) (int32, error)
+	dispatchMsg   func(m *msgW)
+	cleanup       func(res *wv2OwnedResources)
+	attachHost    func(ctx context.Context, res *wv2OwnedResources, h *wv2Host, onFailure func(error)) error
 }
 
 func defaultWV2InitOps() wv2InitOps {
@@ -1114,13 +1115,31 @@ func attachWV2Interfaces(ctx context.Context, res *wv2OwnedResources, h *wv2Host
 		return classifyWV2InitError("interface_attach", 0, errors.New("WebView2 控制器或环境为空"))
 	}
 
-	if err := res.ctrl.PutBounds(edge.Rect{Left: 0, Top: 0, Right: 800, Bottom: 1000}); err != nil {
-		return classifyWV2InitError("interface_attach", 0, fmt.Errorf("PutBounds: %w", err))
-	}
+	// 固定 1.0 栅格缩放与原始像素视口（860px 宽，高于 A4 可排宽 659.5px）。
+	// 注意：go-webview2@v1.0.22 的 PutRasterizationScale / PutShouldDetectMonitorScaleChanges
+	// 封装错误地把值参数按指针传入，此处复用 PrintToPdf 的正确 ABI 直接调 COM vtable 并回读校验。
 	if ctrl3 := res.ctrl.GetICoreWebView2Controller3(); ctrl3 != nil {
-		_ = ctrl3.PutBoundsMode(edge.COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS)
-		_ = ctrl3.PutShouldDetectMonitorScaleChanges(false)
-		ctrl3.Vtbl.Release.Call(uintptr(unsafe.Pointer(ctrl3)))
+		defer ctrl3.Vtbl.Release.Call(uintptr(unsafe.Pointer(ctrl3)))
+		if err := ctrl3.PutBoundsMode(edge.COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS); err != nil {
+			return classifyWV2InitError("interface_attach", 0, fmt.Errorf("PutBoundsMode: %w", err))
+		}
+		hr, _, _ := ctrl3.Vtbl.PutShouldDetectMonitorScaleChanges.Call(uintptr(unsafe.Pointer(ctrl3)), 0)
+		if int32(hr) < 0 {
+			return classifyWV2InitError("interface_attach", hr, fmt.Errorf("PutShouldDetectMonitorScaleChanges: 0x%x", hr))
+		}
+		hr, _, _ = ctrl3.Vtbl.PutRasterizationScale.Call(uintptr(unsafe.Pointer(ctrl3)), uintptr(math.Float64bits(1.0)))
+		if int32(hr) < 0 {
+			return classifyWV2InitError("interface_attach", hr, fmt.Errorf("PutRasterizationScale: 0x%x", hr))
+		}
+		if detect, err := ctrl3.GetShouldDetectMonitorScaleChanges(); err != nil || detect {
+			return classifyWV2InitError("interface_attach", 0, fmt.Errorf("自动缩放关闭校验失败: detect=%v err=%v", detect, err))
+		}
+		if scale, err := ctrl3.GetRasterizationScale(); err != nil || math.Abs(scale-1.0) > 1e-3 {
+			return classifyWV2InitError("interface_attach", 0, fmt.Errorf("栅格缩放回读不符: scale=%v err=%v", scale, err))
+		}
+	}
+	if err := res.ctrl.PutBounds(edge.Rect{Left: 0, Top: 0, Right: 860, Bottom: 1000}); err != nil {
+		return classifyWV2InitError("interface_attach", 0, fmt.Errorf("PutBounds: %w", err))
 	}
 	_ = res.ctrl.PutIsVisible(false)
 

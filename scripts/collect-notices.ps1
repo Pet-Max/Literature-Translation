@@ -1,13 +1,15 @@
 # Collect third-party notices for Literature Translation from third_party/notices/manifest.json,
 # the local Go toolchain, and linked Go modules in GOMODCACHE (always offline).
-# Emits a single THIRD_PARTY_NOTICES.txt into OutputDirectory and optional audit files into
+# Emits THIRD_PARTY_NOTICES.txt (at OutputDirectory\NoticeRelativePath) and optional audit files into
 # AuditDirectory. Must remain compatible with both Windows PowerShell 5.1 and PowerShell 7 (pwsh).
 param(
     [Parameter(Mandatory=$true)][string]$Binary,
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
     [string]$AuditDirectory = '',
     [string]$ManifestPath = '',
-    [string]$GoExecutable = 'go'
+    [string]$GoExecutable = 'go',
+    [string]$NoticeRelativePath = 'licenses/THIRD_PARTY_NOTICES.txt',
+    [switch]$RequireStagedSidecars
 )
 $ErrorActionPreference = 'Stop'
 # Load the built-in hashing function explicitly in Windows PowerShell as well.
@@ -100,6 +102,30 @@ try {
 
     function Normalize-RelPath([string]$Rel) {
         return ($Rel -replace '\\', '/').TrimStart('/')
+    }
+
+    function Resolve-SafeRelativePath([string]$RelPath, [string]$ContextLabel) {
+        if ([string]::IsNullOrWhiteSpace($RelPath)) {
+            throw "$ContextLabel path must not be empty."
+        }
+        $norm = ($RelPath -replace '\\', '/').Trim('/')
+        if ([string]::IsNullOrWhiteSpace($norm) -or
+            $RelPath.StartsWith('/') -or $RelPath.StartsWith('\') -or
+            $norm.Contains(':') -or [IO.Path]::IsPathRooted($RelPath)) {
+            throw "Unsafe relative path for $ContextLabel`: '$RelPath'"
+        }
+        $parts = $norm -split '/'
+        foreach ($seg in $parts) {
+            if ([string]::IsNullOrWhiteSpace($seg) -or $seg -eq '.' -or $seg -eq '..') {
+                throw "Invalid relative segment in $ContextLabel`: '$RelPath'"
+            }
+        }
+        return ($parts -join '/')
+    }
+
+    $noticeRelNorm = Resolve-SafeRelativePath -RelPath $NoticeRelativePath -ContextLabel 'NoticeRelativePath'
+    if (([IO.Path]::GetFileName($noticeRelNorm)) -cne 'THIRD_PARTY_NOTICES.txt') {
+        throw "NoticeRelativePath leaf must be 'THIRD_PARTY_NOTICES.txt', got '$noticeRelNorm'"
     }
 
     function Read-NoticeText([string]$Path) {
@@ -217,6 +243,7 @@ try {
     # without triggering local-scope variable shadowing.
     $allEntries = [Collections.Generic.List[object]]::new()
     $excludedRecords = [Collections.Generic.List[object]]::new()
+    $stagedSidecars = [Collections.Generic.List[object]]::new()
     $noticeGroupsByHash = @{}
     $noticeGroupsOrder = [Collections.Generic.List[object]]::new()
 
@@ -360,6 +387,46 @@ try {
                 throw "Guarded module asset SHA-256 drift for '$($b.id)' ($($gmf.module)/$($gmf.relative_path)): expected $gmfSha, got $actualSha. Re-audit upstream notices before packaging."
             }
         }
+        if ($null -ne $b.guard_staged_file) {
+            $gsf = $b.guard_staged_file
+            $gsfName = [string]$gsf.name
+            if ([string]::IsNullOrWhiteSpace($gsfName) -or $gsfName.Contains('/') -or $gsfName.Contains('\')) {
+                throw "Invalid guard_staged_file name for '$($b.id)': '$gsfName'"
+            }
+            $gsfRelRaw = if ($null -ne $gsf.PSObject.Properties['staged_path'] -and ![string]::IsNullOrWhiteSpace([string]$gsf.staged_path)) {
+                [string]$gsf.staged_path
+            } else {
+                $gsfName
+            }
+            $gsfRel = Resolve-SafeRelativePath -RelPath $gsfRelRaw -ContextLabel "guard_staged_file '$($b.id)'"
+            $gsfSha = Assert-Sha256Hex ([string]$gsf.sha256) "guard_staged_file '$($b.id)' ($gsfRel)"
+            $stagedTarget = Join-Path $OutputDirectory ($gsfRel.Replace('/', '\'))
+            $hasStaged = Test-Path -LiteralPath $stagedTarget -PathType Leaf
+            if (!$hasStaged -and $RequireStagedSidecars) {
+                throw "Required staged sidecar binary missing for '$($b.id)': $stagedTarget"
+            }
+            if ($hasStaged) {
+                $actualStagedSha = (Get-FileHash -LiteralPath $stagedTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actualStagedSha -cne $gsfSha) {
+                    throw "Staged sidecar SHA-256 drift for '$($b.id)' ($gsfRel): expected $gsfSha, got $actualStagedSha."
+                }
+                $verOut = ''
+                if ($null -ne $gsf.PSObject.Properties['expected_version'] -and ![string]::IsNullOrWhiteSpace([string]$gsf.expected_version)) {
+                    $verOut = ((& $stagedTarget --version) -join ' ').Trim()
+                    if ($LASTEXITCODE -ne 0 -or $verOut -cne [string]$gsf.expected_version) {
+                        throw "Staged sidecar version mismatch for '$($b.id)' ($gsfRel): expected '$($gsf.expected_version)', got '$verOut' (exit $LASTEXITCODE)."
+                    }
+                }
+                [void]$stagedSidecars.Add([pscustomobject]@{
+                    id = [string]$b.id
+                    name = $gsfName
+                    staged_path = $gsfRel
+                    sha256 = $actualStagedSha
+                    bytes = (Get-Item -LiteralPath $stagedTarget).Length
+                    version = $verOut
+                })
+            }
+        }
 
         $srcPath = Join-Path $repoRoot ($b.source_file.Replace('/', '\'))
         if (!(Test-Path -LiteralPath $srcPath -PathType Leaf)) {
@@ -497,8 +564,9 @@ try {
     [void]$sb.AppendLine('================================================================================')
     [void]$sb.AppendLine('')
     [void]$sb.AppendLine('This file summarizes third-party components bundled into Literature Translation')
-    [void]$sb.AppendLine('(embedded fonts, JavaScript/CSS assets, PDFium WebAssembly binary, linked Go')
-    [void]$sb.AppendLine('toolchain and Go modules, plus the Windows Setup installer translation resource).')
+    [void]$sb.AppendLine('(embedded fonts, JavaScript/CSS assets, PDFium WebAssembly binary, sidecar')
+    [void]$sb.AppendLine('Typst compiler with its embedded fonts/assets, linked Go toolchain and Go')
+    [void]$sb.AppendLine('modules, plus the Windows Setup installer translation resource).')
     [void]$sb.AppendLine('License and NOTICE texts are retained verbatim. Identical verbatim texts are')
     [void]$sb.AppendLine('cross-referenced below without omitting any component, version, or copyright')
     [void]$sb.AppendLine('holder. This engineering inventory is not a formal legal certification.')
@@ -511,7 +579,7 @@ try {
     [void]$sb.AppendLine('SECTION 1: COMPONENT INDEX')
     [void]$sb.AppendLine('--------------------------------------------------------------------------------')
     [void]$sb.AppendLine('')
-    [void]$sb.AppendLine('1A. Bundled Assets & Embedded Binaries (Literature-Translation.exe)')
+    [void]$sb.AppendLine('1A. Bundled Assets, Embedded Binaries & Sidecar Binaries')
     foreach ($e in @($allEntries | Where-Object { $_.category -eq 'bundled-asset' })) {
         [void]$sb.AppendLine("  [$($e.notice_ref)] $($e.component) ($($e.version)) | $($e.license) | $($e.copyright)")
     }
@@ -546,10 +614,11 @@ try {
         [void]$sb.AppendLine($g.Text)
     }
 
-    if (!(Test-Path -LiteralPath $OutputDirectory)) {
-        [void](New-Item -ItemType Directory -Force -Path $OutputDirectory)
+    $outNoticePath = Join-Path $OutputDirectory ($noticeRelNorm.Replace('/', '\'))
+    $outNoticeDir = Split-Path -Parent $outNoticePath
+    if (!(Test-Path -LiteralPath $outNoticeDir)) {
+        [void](New-Item -ItemType Directory -Force -Path $outNoticeDir)
     }
-    $outNoticePath = Join-Path $OutputDirectory 'THIRD_PARTY_NOTICES.txt'
     $finalText = ($sb.ToString() -replace "`r`n", "`n" -replace "`n", "`r`n")
     [IO.File]::WriteAllText($outNoticePath, $finalText, $utf8NoBom)
 
@@ -571,7 +640,9 @@ try {
             go_module_notices_count = $goModuleNoticeCount
             excluded_go_module_files_count = $excludedRecords.Count
             unique_verbatim_notice_sections = $noticeGroupsOrder.Count
+            third_party_notices_path = $noticeRelNorm
             third_party_notices_sha256 = (Get-FileHash -LiteralPath $outNoticePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            staged_sidecars = @($stagedSidecars.ToArray())
             entries = @($allEntries.ToArray())
         }
         # Pass -InputObject so Windows PowerShell 5.1 preserves 0/1-element JSON arrays.

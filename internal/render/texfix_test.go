@@ -163,3 +163,101 @@ func TestFixerAggregation(t *testing.T) {
 		t.Fatalf("零值 fixer 统计异常: %v / %d", zf.stats, zf.affected)
 	}
 }
+
+func TestMultiTagPerRowAndStarred(t *testing.T) {
+	// KaTeX 0.16.22 实测支持逐行 \tag / \tag* 的全部 6 个顶层环境
+	for _, env := range []string{"align", "align*", "gather", "gather*"} {
+		in := `\begin{` + env + `}a=1\tag{1}\\b=2\tag*{2}\end{` + env + `}`
+		mustSame(t, in)
+	}
+	for _, env := range []string{"alignat", "alignat*"} {
+		in := `\begin{` + env + `}{2}a&=1&c&=3\tag{1}\\b&=2&d&=4\tag*{2}\end{` + env + `}`
+		mustSame(t, in)
+	}
+	// 同一行出现两个 \tag 仍只留首个，下一行继续保留
+	mustEq(t, `\begin{align}a&=1\tag{1}\tag*{2}\\b&=2\tag{3}\end{align}`,
+		`\begin{align}a&=1\tag{1}\\b&=2\tag{3}\end{align}`)
+	// \left(...\\...\right) 与花括号内的 \\ 不开启新的 align 行
+	mustEq(t, `\begin{align}\left(a\tag{1}\\b\tag{2}\right)\\c&=3\tag{3}\end{align}`,
+		`\begin{align}\left(a\tag{1}\\b\right)\\c&=3\tag{3}\end{align}`)
+	// 不支持多 \tag 的环境仍收敛为首个
+	for _, env := range []string{"aligned", "gathered", "split", "equation", "equation*"} {
+		in := `\begin{` + env + `}a=1\tag{1}\\b=2\tag{2}\end{` + env + `}`
+		want := `\begin{` + env + `}a=1\tag{1}\\b=2\end{` + env + `}`
+		mustEq(t, in, want)
+	}
+	mustEq(t, `\begin{array}{l}a=1\tag{1}\\b=2\tag{2}\end{array}`,
+		`\begin{array}{l}a=1\tag{1}\\b=2\end{array}`)
+	// \tag* 去重不得残留 *{2}；转义花括号不干扰参数匹配；注释与 \verb 跳过
+	mustEq(t, `a \tag*{1} + b \tag*{2}`, `a \tag*{1} + b `)
+	mustEq(t, `a \tag{\{1\}} + b \tag{2}`, `a \tag{\{1\}} + b `)
+	mustSame(t, "% \\tag{1}\na \\tag{2}")
+	mustSame(t, `\verb|\tag{1}| + a \tag{2}`)
+}
+
+func TestScopedLeftRightAndLexerGuards(t *testing.T) {
+	// 跨环境/分组错配（S4）：按作用域隔离后救回，不留下孤立 `.`
+	mustEq(t, `\left\{ \begin{array}{l} x \right\} \end{array}`,
+		`\{ \begin{array}{l} x \} \end{array}`)
+	mustEq(t, `\begin{array}{r} { \left. x } \end{\right.array}`,
+		`\begin{array}{r} {  x } \end{array}`)
+	mustEq(t, `x \right. + \left. y`, `x  +  y`)
+	mustEq(t, `\bgroup \left( x \egroup \right)`, `\bgroup ( x \egroup )`)
+	mustEq(t, `\begingroup \left[ x \endgroup \right]`, `\begingroup [ x \endgroup ]`)
+	mustEq(t, `\begin{array}{cc}\left(a & b\right)\end{array}`,
+		`\begin{array}{cc}(a & b)\end{array}`)
+
+	// KaTeX 接受的合法跨行/子环境/成对不可见定界符/中分隔符必须逐字节不变
+	for _, valid := range []string{
+		`\left(a\\b\right)`,
+		`\begin{array}{c}\left(a\\b\right)\end{array}`,
+		`\begin{array}{c}\left(a\cr b\right)\end{array}`,
+		`\left(\begin{array}{c}a\\b\end{array}\right)`,
+		`\left. x \right|`,
+		`\left\{ x \middle| y \right\}`,
+		`\left\{ x \middle| y`, // 含 \middle 的未闭合 \left 保守不动
+		`\def\R{\right)}\left( x \R`,
+		`\verb|\normalfont \hdots & \left. \bm|`,
+		"% \\normalfont \\left(\nx + y",
+		`\href{https://example.invalid/?a=1&b=2\normalfont}{link}`,
+	} {
+		mustSame(t, valid)
+	}
+
+	// 词法级 \bm / \pmb 改写，不误改 \\bm、\verb、注释与原样参数
+	if got := rewriteBoldCmds(`a \\bm+x + \bm{v} + \pmb{w} + \verb|\bm|`); got != `a \\bm+x + \boldsymbol{v} + \boldsymbol{w} + \verb|\bm|` {
+		t.Fatalf("rewriteBoldCmds mismatch: %q", got)
+	}
+	if got := rewriteBoldCmds("% \\bm{a}\n\\href{https://example.invalid/\\bm}{\\bm{b}}"); got != "% \\bm{a}\n\\href{https://example.invalid/\\bm}{\\boldsymbol{b}}" {
+		t.Fatalf("rewriteBoldCmds raw/comment mismatch: %q", got)
+	}
+
+	// 独立顶层编号环境互不污染；宏定义保守跳过 tag 去重与 & 删除；URL 内 % 不截断
+	for _, keep := range []string{
+		`\begin{align}a&=b\tag{1}\end{align}\begin{align}c&=d\tag{2}\end{align}`,
+		`\begin{gather}a=1\tag{1}\end{gather}\begin{gather}b=2\tag{2}\end{gather}`,
+		`\begin{align}a&=1\tag{1}\end{align}\begin{equation}b=2\tag{2}\end{equation}`,
+		`\begin{equation}a=1\tag{1}\end{equation}\begin{equation}b=2\tag{2}\end{equation}`,
+		`\begin{align}a&=1\tag{1}\end{align} + x\tag{2}`,
+		`\def\foo{\tag{unused}}x\tag{real}`,
+		`\def\a{&}\begin{matrix}1\a2\end{matrix}`,
+		`\url{a%b} + x \tag{1}`,
+		`\href{a%b}{x}`,
+	} {
+		mustSame(t, keep)
+	}
+	// 非独立环境连续出现，以及先顶层 \tag 后接 align，KaTeX 仍报 Multiple \tag → 须去重第二个
+	mustEq(t, `\begin{aligned}a&=1\tag{1}\end{aligned}\begin{aligned}b&=2\tag{2}\end{aligned}`,
+		`\begin{aligned}a&=1\tag{1}\end{aligned}\begin{aligned}b&=2\end{aligned}`)
+	mustEq(t, `x\tag{1} + \begin{align}a&=2\tag{2}\end{align}`,
+		`x\tag{1} + \begin{align}a&=2\end{align}`)
+
+	// \TextOrMath 未生效分支跳过、\verb@...@ 整体保护及 \tag 与 * 间换行/注释处理
+	mustSame(t, `\TextOrMath{\tag{ghost}}{x}\tag{real}`)
+	mustSame(t, `\text{\TextOrMath{a}{x\tag{ghost}}}\tag{real}`)
+	if got := rewriteBoldCmds(`\TextOrMath{\bm{a}}{\bm{b}} + \text{\TextOrMath{\bm{c}}{d}}`); got != `\TextOrMath{\bm{a}}{\boldsymbol{b}} + \text{\TextOrMath{\boldsymbol{c}}{d}}` {
+		t.Fatalf("TextOrMath bold rewrite mismatch: %q", got)
+	}
+	mustSame(t, `\verb@\tag{1} \normalfont & \bm@ + x\tag{2}`)
+	mustEq(t, "a \\tag*{1} + b \\tag % c\n*{2}", "a \\tag*{1} + b ")
+}

@@ -1,6 +1,7 @@
 # ============ 构建产物（build.bat / go build 本地产出，不入库） ============
 build/bin/
 build/package/
+/build/tools/
 # 发布工作流在根目录生成压缩包；frontend/dist/ 是源码，不能一并忽略。
 /dist/
 /Literature-Translation-*.zip
@@ -49,12 +50,11 @@ go.work.sum
 .playwright-mcp/
 
 # ============ 本地文档（仅本机留存，不入库） ============
-/CHANGELOG.md
-/changelog.md
-/AGENTS.md
-/agents.md
-/CLAUDE.md
-/CLAUDE.local.md
+/[Cc][Hh][Aa][Nn][Gg][Ee][Ll][Oo][Gg].[Mm][Dd]
+/[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+/[Aa][Gg][Ee][Nn][Tt].[Mm][Dd]
+/[Cc][Ll][Aa][Uu][Dd][Ee].[Mm][Dd]
+/[Cc][Ll][Aa][Uu][Dd][Ee].[Ll][Oo][Cc][Aa][Ll].[Mm][Dd]
 
 # ============ 操作系统与编辑器杂物 ============
 Thumbs.db
@@ -74,6 +74,7 @@ config.json
 config.json.lock
 config.json.damaged-*
 queue.json
+retry-snapshots/
 Literature Library/
 .settings-*
 .queue-*
@@ -83,8 +84,19 @@ Literature Library/
 .parse-*/
 .probe-*/
 *.progress.jsonl
+*.progress-*.jsonl
 *.md.run.json
 
 # ============ 本机私有资料（文献、证书、手工打包等，不入库） ============
 # 自定义归档放在仓库外或此目录下，避免提交原文和译文。
 /.local/
+
+# ============ 根目录本机密钥与凭据容器（测试证书放在明确的测试目录） ============
+/*.[Pp][Ee][Mm]
+/*.[Kk][Ee][Yy]
+/*.[Pp]8
+/*.[Pp][Ff][Xx]
+/*.[Pp]12
+/*.[Pp][Pp][Kk]
+/*.[Jj][Kk][Ss]
+/*.[Kk][Ee][Yy][Ss][Tt][Oo][Rr][Ee]

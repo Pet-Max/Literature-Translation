@@ -70,7 +70,9 @@ func TestUnsafeHTMLescaped(t *testing.T) {
 
 // MarkdownToHTMLForTest 供测试访问内部转换。
 func MarkdownToHTMLForTest(md string) string {
-	return markdownToHTML(md, nil)
+	d := &Document{}
+	d.parse(md)
+	return d.html()
 }
 
 func TestRenderGeneralityAndStats(t *testing.T) {
@@ -164,5 +166,68 @@ func TestSingleLineQuotedMath(t *testing.T) {
 	}
 	if strings.Contains(out, "&gt;") {
 		t.Errorf("引用标记混进公式源码: %q", out)
+	}
+}
+
+// TestHeadingSynthesisCSSAndCoverH1InlineSafety 验证标题粗体合成控制与封面 H1 行内安全渲染：
+// - 标题类元素关闭人为合成粗体（保留 font-weight:700），表头与正文 strong 不受影响；
+// - 标题内显式 strong/b 与 .katex/.katex * 恢复合成权限；
+// - 封面 H1 复用正文安全行内通道（支持粗体/公式/安全链接，过滤原始 HTML 与危险链接），<title> 用纯文本且公式只统计一次；
+// - 文件名兜底标题保持纯文本转义，不按 Markdown 解析。
+func TestHeadingSynthesisCSSAndCoverH1InlineSafety(t *testing.T) {
+	md := "# **重点**结论 $\\bm{\\aleph} + x^2$ [论文](https://example.com) [坏](javascript:alert(1)) <script>evil()</script>\n\n" +
+		"## 含公式标题 $\\boldsymbol{\\aleph}$ 与 **显式粗体**\n\n" +
+		"| 表头 |\n|---|\n| 正文 **加粗** |\n"
+	htmlOut, st := BuildWithStats(md, Options{Title: "fallback.md", TOC: true})
+
+	// CSS 规则存在、层叠正确且表头 th 未被修改
+	if !strings.Contains(htmlOut, "h1, h2, h3, h4, h5, h6, .doc-title, .toc-head { font-synthesis-weight:none; }") {
+		t.Fatalf("missing heading font-synthesis-weight:none rule")
+	}
+	if !strings.Contains(htmlOut, ".doc-title strong, .doc-title b, .toc-head strong, .toc-head b, .katex, .katex * { font-synthesis-weight:auto; }") {
+		t.Fatalf("missing heading strong/b and katex restoration rule")
+	}
+	if strings.Contains(htmlOut, "th { font-synthesis-weight:none") {
+		t.Fatalf("table header th must not be modified")
+	}
+
+	// 页面封面保留安全行内节点，过滤原始 HTML 与危险链接
+	if !strings.Contains(htmlOut, `<h1 class="doc-title"><strong>重点</strong>结论 <span class="ktx" data-tex="\boldsymbol{\aleph} + x^2"></span> <a href="https://example.com">论文</a> <a href="">坏</a> <!-- raw HTML omitted -->evil()<!-- raw HTML omitted --></h1>`) {
+		t.Fatalf("unexpected cover doc-title HTML:\n%s", htmlOut)
+	}
+	// <title> 使用纯文本元数据，不含 Markdown 星号或 HTML 标签
+	if !strings.Contains(htmlOut, `<title>重点结论 \boldsymbol{\aleph} + x^2 论文 坏 evil()</title>`) {
+		t.Fatalf("unexpected <title> metadata:\n%s", htmlOut)
+	}
+	if st.RawHTMLOmitted != 2 {
+		t.Fatalf("expected cover RawHTMLOmitted=2, got %+v", st)
+	}
+	// 封面里公式含 \bm -> \boldsymbol，清洗一次且仅计入一次（不会因 <title> 提取重复计数）
+	if st.Affected != 0 {
+		// \bm 是固定前置改写，不触发 texfix；验证 texfix 统计未被意外破坏
+		t.Logf("texfix stats: %+v", st)
+	}
+
+	// 封面含会触发 texfix 的公式，确认只计一次（不会因 coverPlain 提取翻倍）
+	_, stOnce := BuildWithStats("# 标题 $\\hdots$\n\n正文无公式。\n", Options{Title: "f.md"})
+	_, stBodyOnce := BuildWithStats("正文 $\\hdots$。\n", Options{Title: "f.md"})
+	if stOnce.Affected != 1 || stOnce.Affected != stBodyOnce.Affected {
+		t.Fatalf("cover formula texfix count mismatch: cover=%d body=%d (want 1)", stOnce.Affected, stBodyOnce.Affected)
+	}
+	lowerDoc := "<html><HEAD></HEAD><body></body></html>"
+	if gotReset := InjectEqnCounterReset(lowerDoc, 2, 3); !strings.Contains(gotReset, "katexEqnNo 2 mmlEqnNo 3") {
+		t.Fatalf("InjectEqnCounterReset missed case-insensitive </HEAD>: %q", gotReset)
+	}
+
+	// 编号开头的封面 H1 必须保持行内标题，不得误解析成 <ol>
+	numHTML := Build("# 1. 量子计算导论\n\n正文。\n", Options{Title: "f.md"})
+	if !strings.Contains(numHTML, `<h1 class="doc-title">1. 量子计算导论</h1>`) || strings.Contains(numHTML, "<ol>") {
+		t.Fatalf("numbered cover H1 wrongly parsed as list:\n%s", numHTML)
+	}
+
+	// 文件名兜底标题保持纯文本转义，不把 * / _ / $ 当作 Markdown
+	fbHTML := Build("正文没有一级标题。\n", Options{Title: "paper_v1*2*_$x$.md"})
+	if !strings.Contains(fbHTML, `<h1 class="doc-title">paper_v1*2*_$x$.md</h1>`) || strings.Contains(fbHTML, "<em>") {
+		t.Fatalf("filename fallback title must not parse Markdown:\n%s", fbHTML)
 	}
 }

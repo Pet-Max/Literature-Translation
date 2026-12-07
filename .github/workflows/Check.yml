@@ -1,11 +1,29 @@
 # Check.yml — 日常质量检查：push main / PR / 手动触发。永不发布。
+# 日常 push / PR 默认以 -short 并行快检（跳过 4 处重型 WebView2/E2E 用例，保留 -race 与 Typst 真实编译）；
+# 发版前或修改导出核心时可手动 workflow_dispatch 勾选 full=true 跑全量。
 name: Check
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "*.md"
+      - "images/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".gitignore"
   pull_request:
+    paths-ignore:
+      - "*.md"
+      - "images/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".gitignore"
   workflow_dispatch:
+    inputs:
+      full:
+        description: "运行全量测试（不带 -short，并强制执行第三方声明审计）"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -15,8 +33,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Check
+  go-test:
+    name: Go Test (-race)
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -24,24 +42,54 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26"
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Cache pinned Typst binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/typst-0.15.1
+          key: typst-windows-amd64-${{ hashFiles('scripts/fetch-typst.ps1', 'third_party/notices/manifest.json') }}
+
+      - name: Fetch and verify pinned Typst 0.15.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/fetch-typst.ps1 -WriteGitHubEnv -LogCjkFonts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: go vet
         shell: pwsh
         run: go vet ./...
 
-      - name: go test -race (unit + fuzz seeds + pipeline E2E)
+      - name: go test -race
         shell: pwsh
         env:
           CGO_ENABLED: "1"
-        run: go test -race -count=1 -timeout=10m ./...
-
-      - name: third-party notice audit
-        shell: pwsh
+          FULL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
         run: |
           $ErrorActionPreference = 'Stop'
-          & ./scripts/verify-notices.ps1
+          $argsList = @('test', '-race', '-count=1', '-timeout=10m')
+          if ($env:FULL_SUITE -ne 'true') {
+            $argsList += '-short'
+            Write-Output 'Mode: fast (-short); use workflow_dispatch with full=true for full WebView2/E2E suite.'
+          } else {
+            $argsList += @('-p', '1')
+            Write-Output 'Mode: full (no -short, serial -p 1).'
+          }
+          $argsList += './...'
+          & go @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  frontend-e2e:
+    name: Frontend E2E
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
 
       - uses: actions/setup-node@v4
         with:
@@ -56,3 +104,85 @@ jobs:
           npm ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/e2e_frontend.mjs
+
+  notices:
+    name: Notice Audit
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check if notice-relevant files changed
+        id: filter
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_FULL: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $run = $false
+          $reason = ''
+          if ($env:FORCE_FULL -eq 'true') {
+            $run = $true
+            $reason = 'workflow_dispatch full=true'
+          } else {
+            $base = if ($env:EVENT_NAME -eq 'pull_request') { $env:PR_BASE_SHA } else { $env:PUSH_BEFORE_SHA }
+            $files = $null
+            if ($base -and $base -cnotmatch '^0+$') {
+              git fetch --no-tags --depth=1 origin $base 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $out = @(git diff --name-only "$base...HEAD" 2>$null)
+                if ($LASTEXITCODE -ne 0) {
+                  $out = @(git diff --name-only $base HEAD 2>$null)
+                }
+                if ($LASTEXITCODE -eq 0) { $files = $out }
+              }
+            }
+            if ($null -eq $files) {
+              $run = $true
+              $reason = 'cannot resolve diff base (fail-safe)'
+            } else {
+              $hit = $files | Where-Object {
+                $_ -match '^(LICENSE|go\.(mod|sum)|third_party/notices/.+|internal/render/assets/.+|build/installer/(ChineseSimplified\.isl|installer\.iss)|scripts/(collect-notices|verify-notices|fetch-typst|package)\.ps1|scripts/package\.bat|\.github/workflows/(Check|release)\.yml)$'
+              } | Select-Object -First 1
+              if ($hit) {
+                $run = $true
+                $reason = "matched: $hit"
+              } else {
+                $reason = "no dependency/asset/notice files changed ($($files.Count) file(s) inspected)"
+              }
+            }
+          }
+          "run=$($run.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8NoBOM
+          Write-Output "notices_audit=$run ($reason)"
+
+      - uses: actions/setup-go@v6
+        if: steps.filter.outputs.run == 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Cache pinned Typst binary
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/typst-0.15.1
+          key: typst-windows-amd64-${{ hashFiles('scripts/fetch-typst.ps1', 'third_party/notices/manifest.json') }}
+
+      - name: Fetch and verify pinned Typst 0.15.1
+        if: steps.filter.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/fetch-typst.ps1 -WriteGitHubEnv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: third-party notice audit (incl. staged typst.exe SHA-256)
+        if: steps.filter.outputs.run == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/verify-notices.ps1 -TypstBinary $env:TYPST_BIN -NoticeRelativePath 'licenses/THIRD_PARTY_NOTICES.txt' -ExpectedStagedFiles 'licenses/THIRD_PARTY_NOTICES.txt,typst/typst.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

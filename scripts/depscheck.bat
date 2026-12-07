@@ -87,7 +87,7 @@ if defined EDGE (
 
 echo.
 rem 修复步骤与官方下载链接的唯一维护处是 README「常见问题」；Y 键直达该页
-set "OPEN_URL=https://github.com/Pet-Max/Literature-Translation#%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98"
+set "OPEN_URL=https://github.com/Pet-Max/Literature-Translation#%%E5%%B8%%B8%%E8%%A7%%81%%E9%%97%%AE%%E9%%A2%%98"
 
 if "!MISS!"=="1" (
     echo 结论：WebView2 运行时缺失。修复步骤与官方下载链接见 README「常见问题」：

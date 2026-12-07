@@ -773,12 +773,9 @@ func TestWebView2InitializationFailureCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	goPath := filepath.Join(runtime.GOROOT(), "bin", "go.exe")
-	if _, err := os.Stat(goPath); err != nil {
-		goPath, err = exec.LookPath("go")
-		if err != nil {
-			t.Fatal("初始化故障回归需要本机已有 Go 工具链：", err)
-		}
+	goPath, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal("初始化故障回归需要本机已有 Go 工具链：", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()

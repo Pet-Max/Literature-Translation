@@ -178,6 +178,16 @@ export namespace app {
 	    attempt?: number;
 	    // Go type: time
 	    added_at: any;
+	    export_engine?: string;
+	    export_report?: any;
+	    export_options?: any;
+	    can_retry_webview2?: boolean;
+	    retry_webview2_why?: string;
+	    retried_to_task_id?: string;
+	    retry_from_task_id?: string;
+	    retry_override?: any;
+	    retry_only_export?: boolean;
+	    retry_snapshot?: any;
 	
 	    static createFrom(source: any = {}) {
 	        return new Task(source);
@@ -212,6 +222,16 @@ export namespace app {
 	        this.err = source["err"];
 	        this.attempt = source["attempt"];
 	        this.added_at = this.convertValues(source["added_at"], null);
+	        this.export_engine = source["export_engine"];
+	        this.export_report = source["export_report"];
+	        this.export_options = source["export_options"];
+	        this.can_retry_webview2 = source["can_retry_webview2"];
+	        this.retry_webview2_why = source["retry_webview2_why"];
+	        this.retried_to_task_id = source["retried_to_task_id"];
+	        this.retry_from_task_id = source["retry_from_task_id"];
+	        this.retry_override = source["retry_override"];
+	        this.retry_only_export = source["retry_only_export"];
+	        this.retry_snapshot = source["retry_snapshot"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -325,6 +345,8 @@ export namespace config {
 	    font_preset: string;
 	    font: string;
 	    user_font: string;
+	    font_preset_typst?: string;
+	    user_font_typst?: string;
 	    output_dir: string;
 	
 	    static createFrom(source: any = {}) {
@@ -342,6 +364,8 @@ export namespace config {
 	        this.font_preset = source["font_preset"];
 	        this.font = source["font"];
 	        this.user_font = source["user_font"];
+	        this.font_preset_typst = source["font_preset_typst"];
+	        this.user_font_typst = source["user_font_typst"];
 	        this.output_dir = source["output_dir"];
 	    }
 	}

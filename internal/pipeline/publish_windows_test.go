@@ -204,15 +204,24 @@ func TestPublishPDFDoesNotMisclassifyReadOnlyOrDeniedAsLocked(t *testing.T) {
 
 func TestExportMDPlanPropagatesSavedAsPathOnLockedLongPDF(t *testing.T) {
 	root := t.TempDir()
-	archiveRoot := makeLongDir(t, filepath.Join(root, "lib"), 185)
 	srcMD := filepath.Join(root, "Quantum_Book_Sample_zh.md")
 	writeRegressionFile(t, srcMD, "# 测试文档\n\n中文内容。\n")
 
+	// 根据 NewArchivePlan 生成的实际目标 PDF 路径动态补齐目录深度，避免较短 TEMP 下不足 260 UTF-16 码元。
+	archiveRoot := makeLongDir(t, filepath.Join(root, "lib"), 205)
 	plan, err := NewArchivePlan(archiveRoot, srcMD)
 	if err != nil {
 		t.Fatalf("建立归档方案失败: %v", err)
 	}
 	targetPDF := filepath.Join(plan.ZhPDFDir, "Quantum_Book_Sample_zh.pdf")
+	for i := 0; i < 8 && len(utf16.Encode([]rune(targetPDF))) <= 260; i++ {
+		archiveRoot = makeLongDir(t, archiveRoot, len(utf16.Encode([]rune(archiveRoot)))+1)
+		plan, err = NewArchivePlan(archiveRoot, srcMD)
+		if err != nil {
+			t.Fatalf("建立归档方案失败: %v", err)
+		}
+		targetPDF = filepath.Join(plan.ZhPDFDir, "Quantum_Book_Sample_zh.pdf")
+	}
 	if len(utf16.Encode([]rune(targetPDF))) <= 260 {
 		t.Fatalf("ExportMDPlan 测试目标 PDF 长度应超过 260，实际=%d (%s)", len(utf16.Encode([]rune(targetPDF))), targetPDF)
 	}

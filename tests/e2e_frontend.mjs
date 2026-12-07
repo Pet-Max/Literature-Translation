@@ -268,7 +268,7 @@ console.log("\n[6] 公式预览");
 
   // 切字体：预览字体栈变化，KaTeX 不重渲染（不增殖）
   const fontBefore = await page.locator("#font-preview").evaluate((el) => getComputedStyle(el).fontFamily);
-  await page.selectOption("#cfg-font", "yahei");
+  await page.selectOption("#cfg-font", "heiti");
   await page.waitForTimeout(200);
   const fontAfter = await page.locator("#font-preview").evaluate((el) => getComputedStyle(el).fontFamily);
   ok("切字体后字体栈变化", fontBefore !== fontAfter);
@@ -1000,10 +1000,10 @@ console.log("\n[11] 保存变更判断与反馈时序");
   await p.locator('[data-gi="0"][data-gk="en"]').focus();await p.locator('[data-gi="0"][data-gk="en"]').blur();
   await p.evaluate(()=>flushSettings());
   ok("已保存术语再次失焦不重复保存",await writes()===afterTerm && await p.evaluate(()=>MOCK_CFG.glossary[0].en==="changed term"));
-  await p.selectOption("#cfg-font","yahei");await p.evaluate(()=>flushSettings());
+  await p.selectOption("#cfg-font","heiti");await p.evaluate(()=>flushSettings());
   const afterFont=await writes();
   await p.locator("#cfg-font").dispatchEvent("change");await p.evaluate(()=>flushSettings());
-  ok("已保存字体的相同选择不重复保存",await writes()===afterFont && await p.evaluate(()=>MOCK_CFG.export.font_preset==="yahei"));
+  ok("已保存字体的相同选择不重复保存",await writes()===afterFont && await p.evaluate(()=>MOCK_CFG.export.font_preset==="heiti"));
   await p.click("#font-import");await p.evaluate(()=>flushSettings());
   const afterImport=await writes();
   await p.locator("#cfg-font").dispatchEvent("change");await p.evaluate(()=>flushSettings());
@@ -1056,8 +1056,8 @@ console.log("\n[12] 输出卡片右上角保存反馈");
   await card.screenshot({path:"output/playwright/settings-output-status-v4.png"});
 
   await p.evaluate(()=>window.__settingsMock.delay=600);
-  await p.selectOption("#cfg-font","yahei");await p.fill("#cfg-outdir","D:\\Demo\\Library");await p.locator("#cfg-outdir").blur();
-  await until(()=>p.evaluate(()=>MOCK_CFG.export.font_preset==="yahei"));
+  await p.selectOption("#cfg-font","heiti");await p.fill("#cfg-outdir","D:\\Demo\\Library");await p.locator("#cfg-outdir").blur();
+  await until(()=>p.evaluate(()=>MOCK_CFG.export.font_preset==="heiti"));
   ok("字体先保存完成时仍提示目录保存中",(await status()).includes("保存中") && !(await status()).includes("已保存"));
   await p.evaluate(()=>flushSettings());
   ok("字体与目录完成后只显示一条成功提示",(await status())==="✓ 已保存" && await card.locator(".autosave-state.saved").count()===1 && await p.evaluate(()=>MOCK_CFG.export.output_dir==="D:\\Demo\\Library"));
@@ -1074,14 +1074,14 @@ console.log("\n[12] 输出卡片右上角保存反馈");
   await p.locator("#save-output button").click();await until(()=>status().then(t=>t.includes("已保存")));
   ok("共享位置可重试目录保存",await p.evaluate(()=>MOCK_CFG.export.output_dir==="D:\\Demo\\Blocked"));
 
-  await p.evaluate(()=>window.__settingsMock.failSaves=true);await p.selectOption("#cfg-font","yahei");
+  await p.evaluate(()=>window.__settingsMock.failSaves=true);await p.selectOption("#cfg-font","heiti");
   await until(()=>status().then(t=>t.includes("保存失败")));
   await p.evaluate(()=>window.__settingsMock.failSaves=false);
   await p.fill("#cfg-outdir","D:\\Demo\\Other");await p.locator("#cfg-outdir").blur();
   await until(()=>p.evaluate(()=>MOCK_CFG.export.output_dir==="D:\\Demo\\Other"));
   ok("目录成功不覆盖字体失败",(await status()).includes("保存失败") && (await status()).includes("字体："));
   await p.locator("#save-output button").click();await until(()=>status().then(t=>t.includes("已保存")));
-  ok("共享位置可重试字体保存",await p.evaluate(()=>MOCK_CFG.export.font_preset==="yahei"));
+  ok("共享位置可重试字体保存",await p.evaluate(()=>MOCK_CFG.export.font_preset==="heiti"));
 
   await p.evaluate(()=>window.__settingsMock.failSaves=true);await p.selectOption("#cfg-font","songti");
   await p.fill("#cfg-outdir","D:\\Demo\\Both");await p.locator("#cfg-outdir").blur();
@@ -1588,10 +1588,10 @@ console.log("\n[22] UI 布局与新增交互回归");
 
   await p.click('.nav-item[data-view="settings"]');
   const languageControls = p.locator("#cfg-mineru-lang, #mineru-lang-override, #btn-mineru-lang-reset");
-  ok("解析语言入口已移除，精准和快速解析仍可选择，说明标明使用 MinerU 默认语言",
+  ok("解析语言入口已移除，精准和快速解析仍可选择，解析模式无多余说明图标",
     await languageControls.count() === 0 &&
     (await p.locator("#cfg-mineru-mode option").evaluateAll(options => options.map(o => o.value))).join(",") === "vlm,pipeline" &&
-    await p.locator('[aria-label="解析模式说明"]').getAttribute("data-tip") === "PDF 使用 MinerU 的默认语言设置");
+    await p.locator('[aria-label="解析模式说明"]').count() === 0);
   // 即便旧桥接数据仍带语言字段，界面也不显示、不主动回写该字段。
   const oldConfigStart = await p.evaluate(() => window.__settingsMock.calls.length);
   await p.evaluate(async () => { MOCK_CFG.mineru.language = "korean"; await loadSettings(); initSettingsBaseline(); });
@@ -1778,7 +1778,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   ok("设置页表单标签全部左对齐且单行不折行", alignCheck.allLeft && alignCheck.singleLine, JSON.stringify(alignCheck));
   ok("前往 MinerU API 管理链接文本及位置正确", alignCheck.linkBelowTitle && alignCheck.linkText.includes("前往 MinerU API 管理"), JSON.stringify(alignCheck));
   ok("并发段数选项文案层次完整", JSON.stringify(alignCheck.concOptions) === JSON.stringify(["1（最稳）", "3（推荐）", "5（高速）", "8（极速 · 易限流）"]), JSON.stringify(alignCheck.concOptions));
-  ok("16 枚 (i) 说明图标均有图形且提示文案无多余标点", alignCheck.tipCount === 16 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
+  ok("15 枚 (i) 说明图标均有图形且提示文案无多余标点", alignCheck.tipCount === 15 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
 
   const firstTipBtn = p.locator('.set-card[data-section="service"] h3 .info-tip');
   await firstTipBtn.evaluate((btn) => {
@@ -1821,7 +1821,7 @@ console.log("\n[23] UI 精修与交互增强回归");
     tipState = await readTipState();
     return tipState.visible && tipState.width > 40 && tipState.x >= 0 && tipState.y >= 0 &&
       tipState.right <= tipState.viewportWidth && tipState.bottom <= tipState.viewportHeight &&
-      tipState.text.includes("MinerU") && tipState.describedBy === "ui-tooltip" && tipState.expanded === "true";
+      tipState.text.includes("配置解析与翻译接口") && tipState.describedBy === "ui-tooltip" && tipState.expanded === "true";
   });
   ok("点击 (i) 弹出说明浮层且不越界并设置 aria-describedby", !!tipReady, JSON.stringify(tipState));
   await p.mouse.move(0, 0);
@@ -2747,6 +2747,266 @@ console.log("\n[27] 成品定位与错误兜底交互回归");
   await until(() => p.locator("#modal-scrim").isHidden());
 
   ok("成品定位交互回归无运行时错误", errors.length === 0, errors.join(" | "));
+  await p.close();
+}
+
+// ============ [Typst] 自研（Typst）引擎、双字体槽、双栏置灰与 WebView2 手动重导 ============
+console.log("\n[Typst] 自研（Typst）设置与手动重导交互");
+{
+  const p = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  const errors = [];
+  p.on("pageerror", (e) => errors.push(String(e)));
+  await p.goto(PAGE_URL, { waitUntil: "load" });
+  await until(() => p.evaluate(() => window.__settingsMock.ready));
+  await p.click('.nav-item[data-view="settings"]');
+  await until(() => p.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
+
+  // 1) 导出引擎 3 选项（webview2 / typst / legacy）
+  const engineVals = await p.locator("#cfg-export-engine option").evaluateAll((opts) => opts.map((o) => o.value));
+  ok("导出引擎包含 webview2/typst/legacy 三项",
+    engineVals.join(",") === "webview2,typst,legacy", engineVals.join(","));
+
+  // 2) 开启双栏 + 浏览器槽切 heiti，再切 typst：双栏强制显示关且置灰，但不改写已保存 two_column
+  await p.check("#cfg-twocolumn");
+  await p.selectOption("#cfg-font", "heiti");
+  await p.evaluate(() => flushSettings());
+  ok("切 typst 前 two_column=true 且 font_preset=heiti",
+    await p.evaluate(() => MOCK_CFG.export.two_column === true && MOCK_CFG.export.font_preset === "heiti"));
+
+  await p.evaluate(() => {
+    window.__settingsMock.typstStatus = { ok: false, category: "engine_unavailable", message: "未找到 typst.exe" };
+  });
+  await p.selectOption("#cfg-export-engine", "typst");
+  await p.evaluate(() => flushSettings());
+  await until(() => p.locator("#typst-engine-hint").isVisible());
+  const typstOpts = await p.locator("#cfg-font option").evaluateAll((opts) => opts.map((o) => o.value));
+  const twoColTip = (await p.locator('[aria-label="双栏排版说明"]').getAttribute("data-tip")) || "";
+  ok("typst 下双栏强制关且置灰、说明已并入信息图标、不改写配置与基线",
+    !(await p.locator("#cfg-twocolumn").isChecked()) &&
+    await p.locator("#cfg-twocolumn").isDisabled() &&
+    await p.locator("#twocolumn-typst-note").count() === 0 &&
+    twoColTip.includes("Typst") && twoColTip.includes("恢复") &&
+    await p.locator("#font-preview-note").isVisible() &&
+    await p.evaluate(() => MOCK_CFG.export.two_column === true && settingsConfirmed.export.two_column === true));
+  ok("typst 状态异常时显示 #typst-engine-hint",
+    (await p.locator("#typst-engine-hint").textContent()).includes("未找到 typst.exe"));
+  ok("typst 字体下拉隐藏 lxgw 并独立显示默认 songti",
+    !typstOpts.includes("lxgw") && typstOpts.includes("songti") && typstOpts.includes("heiti") &&
+    (await p.locator("#cfg-font").inputValue()) === "songti");
+
+  // 3) typst 下点击「导入字体」，在文件框未返回前切回 webview2：导入仍写入锁定好的 typst 槽位
+  await p.evaluate(() => {
+    window.__resolvePick = null;
+    window.__settingsMock.pickFontFile = () => new Promise((r) => { window.__resolvePick = r; });
+  });
+  await p.click("#font-import");
+  await until(() => p.evaluate(() => typeof window.__resolvePick === "function"));
+  await p.selectOption("#cfg-export-engine", "webview2");
+  await p.evaluate(() => flushSettings());
+  ok("切回 webview2 后恢复双栏勾选与独立 heiti 槽位，隐藏 typst 提示",
+    await p.locator("#cfg-twocolumn").isChecked() &&
+    !(await p.locator("#cfg-twocolumn").isDisabled()) &&
+    (await p.locator("#cfg-font").inputValue()) === "heiti" &&
+    await p.locator("#typst-engine-hint").isHidden());
+
+  await p.evaluate(() => window.__resolvePick("C:\\Demo\\SharedFont.ttf"));
+  await until(() => p.evaluate(() => MOCK_CFG.export.user_font_typst === "MockFont"));
+  await p.evaluate(() => flushSettings());
+  ok("选框期间切换引擎仍写入打开选框前锁定的 typst 槽位",
+    await p.evaluate(() => MOCK_CFG.export.user_font_typst === "MockFont" && MOCK_CFG.export.font_preset_typst === "custom" &&
+      MOCK_CFG.export.user_font === "" && MOCK_CFG.export.font_preset === "heiti"));
+
+  // 4) 同编号字体文件身份冲突时，选择和删除均携带 expectedFile 并被拒绝
+  await p.evaluate(() => {
+    MOCK_CFG.user_fonts[0].file_name = "replaced.ttf"; // 模拟外部窗口同编号替换物理文件
+  });
+  await p.selectOption("#cfg-font", "MockFont");
+  await until(() => p.locator("#save-output").textContent().then((t) => t.includes("文件身份已变化")));
+  ok("切换导入字体时文件身份冲突报错且不静默覆盖",
+    (await p.locator("#save-output").textContent()).includes("文件身份已变化"));
+
+  // 恢复一致的 file_name，让两槽同时引用 MockFont，再验证删除时双槽原子复位
+  await p.evaluate(() => {
+    MOCK_CFG.user_fonts[0].file_name = "mock.ttf";
+  });
+  await p.locator("#save-output button").click();
+  await until(() => p.evaluate(() => MOCK_CFG.export.user_font === "MockFont"));
+  await p.evaluate(() => flushSettings());
+  await p.click("#font-remove");
+  await until(() => p.locator("#modal-scrim").isVisible());
+  await p.locator("#modal-btns button", { hasText: "删除" }).click();
+  await until(() => p.evaluate(() => MOCK_CFG.user_fonts.length === 0));
+  await p.evaluate(() => flushSettings());
+  ok("删除共用导入字体后 webview2 复位 lxgw 且 typst 复位 songti",
+    await p.evaluate(() =>
+      MOCK_CFG.export.user_font === "" && MOCK_CFG.export.font_preset === "lxgw" &&
+      MOCK_CFG.export.user_font_typst === "" && MOCK_CFG.export.font_preset_typst === "songti"));
+
+  // 5) 失败任务卡片「用 WebView2 重新导出」：可用派生新任务+保留原卡+防重复点击；不可用置灰并带原因
+  await p.click('.nav-item[data-view="tasks"]');
+  await until(() => p.locator("#view-tasks").evaluate((el) => el.classList.contains("active")));
+  await p.evaluate(() => {
+    window.__settingsMock.delay = 120;
+    MOCK_TASKS.unshift(
+      {
+        id: "TYPST_FAIL_OK", code: "S001", kind: "export", mode: "export", source_lang: "zh",
+        source_path: "D:\\Demo\\Library\\S001_zh.md", work_dir: "D:\\Demo\\Library\\S001",
+        status: "失败", stage: "排版中", done: 0, total: 0, failed: 0, refs_kept: 0,
+        out_pdf: "", zh_md: "", err: "公式超出单栏宽度",
+        export_engine: "typst",
+        export_report: { engine: "typst", typst: { allow_manual_retry: true, error_category: "formula_unsupported" } },
+        export_options: { engine: "typst", font_preset: "songti", two_column: false, toc: true, enbg: "paper", zhbg: "paper" },
+        can_retry_webview2: true,
+        retry_webview2_why: "",
+      },
+      {
+        id: "TYPST_FAIL_DIS", code: "S002", kind: "export", mode: "export", source_lang: "zh",
+        source_path: "D:\\Demo\\Library\\S002_zh.md", work_dir: "D:\\Demo\\Library\\S002",
+        status: "失败", stage: "排版中", done: 0, total: 0, failed: 0, refs_kept: 0,
+        out_pdf: "", zh_md: "", err: "公式不支持",
+        export_engine: "typst",
+        export_report: { engine: "typst", typst: { allow_manual_retry: true, error_category: "formula_unsupported" } },
+        export_options: { engine: "typst", font_preset: "songti", two_column: false },
+        can_retry_webview2: false,
+        retry_webview2_why: "当前系统缺少可用的 WebView2 Runtime",
+      },
+    );
+    window.__cfgBeforeRetry = JSON.stringify(MOCK_CFG);
+    renderQueue();
+  });
+  await until(() => p.locator("#task-TYPST_FAIL_OK").count().then((n) => n === 1));
+  const disBtn = p.locator("#task-TYPST_FAIL_DIS button", { hasText: "用 WebView2 重新导出" });
+  ok("不可重导卡片显示置灰按钮并携带原因 title",
+    await disBtn.count() === 1 && await disBtn.isDisabled() &&
+    (await disBtn.getAttribute("title")).includes("WebView2 Runtime"));
+
+  const okBtn = p.locator("#task-TYPST_FAIL_OK button[data-retry-webview2]");
+  const countBefore = await p.locator("#queue-list .task").count();
+  // 快速连续点击两次，验证防重复派生
+  await okBtn.evaluate((el) => { el.click(); el.click(); });
+  await until(() => p.locator("#queue-list .task").count().then((n) => n === countBefore + 1));
+  await p.waitForTimeout(200);
+  const derivedCheck = await p.evaluate(() => {
+    const derived = MOCK_TASKS.filter((t) => t.retry_from_task_id === "TYPST_FAIL_OK");
+    const orig = MOCK_TASKS.find((t) => t.id === "TYPST_FAIL_OK");
+    return {
+      derivedLen: derived.length,
+      origStatus: orig?.status,
+      origLink: orig?.retried_to_task_id,
+      derivedId: derived[0]?.id,
+      derivedEngine: derived[0]?.retry_override?.engine,
+      derivedTwoCol: derived[0]?.retry_override?.two_column,
+      cfgUnchanged: JSON.stringify(MOCK_CFG) === window.__cfgBeforeRetry,
+    };
+  });
+  ok("点击重导派生 1 条新任务、保留原失败卡、防双击、且不改动全局配置",
+    derivedCheck.derivedLen === 1 &&
+    derivedCheck.origStatus === "失败" &&
+    derivedCheck.origLink === derivedCheck.derivedId &&
+    derivedCheck.derivedEngine === "webview2" &&
+    derivedCheck.derivedTwoCol === false &&
+    derivedCheck.cfgUnchanged,
+    JSON.stringify(derivedCheck));
+  ok("派生任务进行中/排队中原卡重导按钮保持禁用",
+    await p.locator("#task-TYPST_FAIL_OK button[data-retry-webview2]").isDisabled());
+
+  // 6) 派生 WebView2 重导任务失败后点击普通「重试」仍保留仅导出与 webview2 覆盖约束
+  const retryPreserved = await p.evaluate(async () => {
+    const derived = MOCK_TASKS.find((t) => t.retry_from_task_id === "TYPST_FAIL_OK");
+    if (!derived) return null;
+    derived.status = "失败";
+    derived.err = "模拟 WebView2 瞬时失败";
+    const after = await window.go.app.App.QueueRetry(derived.id);
+    return {
+      status: after?.status,
+      engine: after?.export_engine,
+      onlyExport: after?.retry_only_export,
+      ovEngine: after?.retry_override?.engine,
+      ovTwoCol: after?.retry_override?.two_column,
+      fromId: after?.retry_from_task_id,
+    };
+  });
+  ok("派生重导任务普通重试保留 webview2 与仅导出约束",
+    Boolean(retryPreserved && retryPreserved.status === "等待" && retryPreserved.engine === "webview2" &&
+      retryPreserved.onlyExport === true && retryPreserved.ovEngine === "webview2" &&
+      retryPreserved.ovTwoCol === false && retryPreserved.fromId === "TYPST_FAIL_OK"),
+    JSON.stringify(retryPreserved));
+
+  // 7) 派生 WebView2 重导任务完成后，「重跑」按钮置灰并提示快照已清理
+  const doneId = await p.evaluate(() => {
+    const derived = MOCK_TASKS.find((t) => t.retry_from_task_id === "TYPST_FAIL_OK");
+    derived.status = "完成";
+    derived.stage = "完成";
+    derived.out_pdf = "D:\\Demo\\Library\\S001\\S001_zh.pdf";
+    derived.work_dir = "D:\\Demo\\Library\\S001";
+    renderQueue();
+    return derived.id;
+  });
+  const doneRerun = p.locator(`#task-${doneId} button`, { hasText: "重跑" });
+  ok("已完成的一次性重导任务禁用重跑按钮并提示原因",
+    await doneRerun.count() === 1 && await doneRerun.isDisabled() &&
+    (await doneRerun.getAttribute("title")).includes("快照已清理"));
+
+  // 8) 删除字体时清理指向该字体的过期失败槽位任务，不阻断 flushSettings，且保留另一槽位草稿
+  await p.click('.nav-item[data-view="settings"]');
+  await until(() => p.locator("#view-settings").evaluate((el) => el.classList.contains("active")));
+  await p.evaluate(async () => {
+    window.__settingsMock.delay = 0;
+    MOCK_CFG.user_fonts = [
+      { internal_name: "UserFont-A", display_name: "Font A", file_name: "font-a.ttf" },
+      { internal_name: "UserFont-B", display_name: "Font B", file_name: "font-b.ttf" },
+    ];
+    MOCK_CFG.export.engine = "typst";
+    MOCK_CFG.export.font_preset = "lxgw";
+    MOCK_CFG.export.user_font = "";
+    MOCK_CFG.export.font_preset_typst = "songti";
+    MOCK_CFG.export.user_font_typst = "";
+    window.__settingsMock.failSaves = false;
+    await loadSettings();
+    initSettingsBaseline();
+    settingsReady = true;
+    // 1) 在 WebView2 槽位制造指向 UserFont-B 的失败保存任务（应保留）
+    window.__settingsMock.failSaves = true;
+    $("cfg-export-engine").value = "webview2";
+    onExportEngineChanged();
+    $("cfg-font").value = "UserFont-B";
+    $("cfg-font").dispatchEvent(new Event("change"));
+  });
+  await until(() => p.evaluate(() => Boolean(settingsJobs.get("output-font-webview2")?.error)));
+  await p.evaluate(() => {
+    // 2) 在 Typst 槽位制造指向 UserFont-A 的失败保存任务（删掉 UserFont-A 后应自动清除）
+    $("cfg-export-engine").value = "typst";
+    onExportEngineChanged();
+    $("cfg-font").value = "UserFont-A";
+    $("cfg-font").dispatchEvent(new Event("change"));
+  });
+  await until(() => p.evaluate(() => Boolean(settingsJobs.get("output-font-typst")?.error)));
+  await p.evaluate(() => { window.__settingsMock.failSaves = false; });
+  await p.locator("#font-remove").click();
+  await until(() => p.locator("#modal-scrim").isVisible());
+  await p.locator("#modal-btns button", { hasText: "删除" }).click();
+  await until(() => p.evaluate(() => !settingsRunning && !settingsJobs.has("output-font-typst")));
+  const fontDelCheck = await p.evaluate(async () => {
+    const typstCleared = !settingsJobs.has("output-font-typst") && outputSaveStates.get("output-font-typst")?.state === "idle";
+    const draftKeptBeforeFlush = CFG.export.user_font === "UserFont-B" &&
+      CFG.export.user_font_typst === "" &&
+      settingsConfirmed.export?.user_font === "";
+    $("cfg-export-engine").value = "webview2";
+    onExportEngineChanged();
+    const uiDropdownKept = $("cfg-font").value === "UserFont-B";
+    const webKept = Boolean(settingsJobs.get("output-font-webview2")?.error &&
+      settingsJobs.get("output-font-webview2")?.patch?.export?.user_font === "UserFont-B");
+    let flushOk = false;
+    await flushSettings(true);
+    flushOk = settingsJobs.size === 0 && MOCK_CFG.export.user_font === "UserFont-B";
+    return { typstCleared, draftKeptBeforeFlush, uiDropdownKept, webKept, flushOk };
+  });
+  ok("删除字体后清除指向该字体的失败槽位任务，保留另一槽位内存草稿/下拉框/后端基线并可正常冲刷保存",
+    fontDelCheck.typstCleared && fontDelCheck.draftKeptBeforeFlush && fontDelCheck.uiDropdownKept &&
+      fontDelCheck.webKept && fontDelCheck.flushOk,
+    JSON.stringify(fontDelCheck));
+
+  ok("Typst 设置与手动重导交互回归无运行时错误", errors.length === 0, errors.join(" | "));
   await p.close();
 }
 

@@ -55,6 +55,16 @@ type App struct {
 	// 测试可注入自定义路径定位/打开钩子；nil 时使用 Windows 原生 Shell 实现。
 	openOps      *openTargetOps
 	openInFlight atomic.Bool // 限制同时仅一个路径定位/打开操作在途，防止超时后堆积后台 Shell 调用
+	// 测试可注入 WebView2 可用性检查；nil 时检查真实 WebView2 Runtime 版本。
+	webview2AvailableFn func() bool
+}
+
+func (a *App) isWebView2Available() bool {
+	if a.webview2AvailableFn != nil {
+		return a.webview2AvailableFn()
+	}
+	_, err := export.WebView2Version()
+	return err == nil
 }
 
 // LogLine 日志页的一条记录。
@@ -266,13 +276,17 @@ func (a *App) restoreQueue() {
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return // 首次运行没有队列文件
+		if errors.Is(err, os.ErrNotExist) {
+			a.pruneOrphanRetrySnapshots()
+		}
+		return
 	}
 	var tasks []Task
 	if json.Unmarshal(data, &tasks) != nil {
 		a.pushLog("warn", "任务队列文件损坏，已忽略（下次变更会重建）")
 		return
 	}
+	defer a.pruneOrphanRetrySnapshots()
 	if len(tasks) > 0 {
 		a.pushLog("info", "已恢复上次任务列表")
 	}
@@ -286,7 +300,7 @@ func (a *App) backfillRestoredTasks(tasks []Task) {
 	var jobs []Task
 	mdUpdated := false
 	for _, t := range tasks {
-		if t.Status != StatusPending || t.SourceLang != "" || t.SourcePath == "" {
+		if t.RetryOnlyExport || t.Status != StatusPending || t.SourceLang != "" || t.SourcePath == "" {
 			continue
 		}
 		if t.Kind != "pdf" {
@@ -416,13 +430,39 @@ func (a *App) runTask(t *Task) error {
 
 	// 为该任务各阶段固定同一份不可变配置快照。
 	pl := a.taskPipeline()
-	if err := pl.PrepareTask(true); err != nil {
-		return err
+	isDedicatedRetry := t.RetryOnlyExport
+	var dedicatedSnap *pipeline.RetrySnapshot
+	if isDedicatedRetry {
+		if t.RetryOverride == nil {
+			return a.finishTaskError(t.Code, fmt.Errorf("重导任务缺少原有效导出选项快照，无法用 WebView2 重新导出，不会重新触发解析和翻译"))
+		}
+		ov := *t.RetryOverride
+		ov.Engine = export.EngineWebView2 // 固定 WebView2，不转向 legacy
+		pl.Cfg = a.GetConfig()
+		pl.Cfg.Export.OutputDir = ov.OutputDir
+		if t.RetrySnapshot == nil {
+			return a.finishTaskError(t.Code, fmt.Errorf("重导任务缺少点击时建立的输入快照，无法用 WebView2 重新导出，不会重新触发解析和翻译"))
+		}
+		dedicatedSnap = t.RetrySnapshot.Clone()
+		pl.OverrideExport = &ov
+	} else {
+		if err := pl.PrepareTask(true); err != nil {
+			return a.finishTaskError(t.Code, err)
+		}
 	}
-	defer pl.Close()
+	closed := false
+	closePipeline := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return pl.CloseErr()
+	}
+	defer func() { _ = closePipeline() }()
+
 	taskCfg := pl.Cfg
 	settingsErr := validateTaskSettings(t.Kind, taskCfg)
-	if settingsErr != nil && !resumeExport {
+	if settingsErr != nil && !resumeExport && !isDedicatedRetry {
 		return a.finishTaskError(t.Code, settingsErr)
 	}
 
@@ -438,7 +478,14 @@ func (a *App) runTask(t *Task) error {
 
 	var res *pipeline.Result
 	attemptedExport := false
-	if resumeExport {
+	if isDedicatedRetry {
+		a.setTask(func(x *Task) {
+			x.Status = StatusRendering
+			x.Stage = string(StatusRendering)
+		})
+		res, err = pl.ExportRetrySnapshot(taskCtx, dedicatedSnap, t.SourcePath, plan)
+		attemptedExport = true
+	} else if resumeExport {
 		var reason string
 		res, attemptedExport, reason, err = pl.ResumeExport(taskCtx, plan)
 		if !attemptedExport {
@@ -483,8 +530,31 @@ func (a *App) runTask(t *Task) error {
 		return fmt.Errorf("未知任务类型: %s", t.Kind)
 	}
 
+	closeErr := closePipeline()
+	if closeErr != nil {
+		pl.CleanupIncomplete = true
+		a.logEmit("warn", t.Code+" 清理任务临时字体目录失败: "+closeErr.Error())
+	}
+
+	// 将成功或失败时的导出报告与实际生效选项写入任务卡片。
+	a.setTask(func(x *Task) {
+		if pl.LastExportReport != nil {
+			cp := *pl.LastExportReport
+			x.ExportReport = &cp
+			x.ExportEngine = cp.Engine
+		}
+		if pl.LastExportOptions != nil {
+			cp := *pl.LastExportOptions
+			x.ExportOptions = &cp
+			if x.ExportEngine == "" {
+				x.ExportEngine = cp.Engine
+			}
+		}
+	})
+
 	if err != nil {
-		return a.finishTaskError(t.Code, err)
+		cleanupBad := pl.CleanupIncomplete || closeErr != nil || errors.Is(err, export.ErrCleanup)
+		return a.finishTaskErrorWithRetryCheck(taskCtx, t, pl, cleanupBad, err)
 	}
 
 	a.setTask(func(x *Task) {
@@ -501,7 +571,58 @@ func (a *App) runTask(t *Task) error {
 		x.ResumeExport = false
 		x.PauseRequested = false
 		x.PauseStage = ""
+		x.CanRetryWebView2 = false
+		x.RetryWebView2Why = ""
+		x.RetrySnapshot = nil
 	})
+	if dedicatedSnap != nil && dedicatedSnap.Dir != "" {
+		a.removeRetrySnapshot(dedicatedSnap.Dir)
+	}
+	return nil
+}
+
+// finishTaskErrorWithRetryCheck 落定任务失败状态，并在最近一次导出使用 Typst 时评估是否允许人工用 WebView2 重导。
+func (a *App) finishTaskErrorWithRetryCheck(taskCtx context.Context, t *Task, pl *pipeline.Pipeline, cleanupBad bool, err error) error {
+	retErr := a.finishTaskError(t.Code, err)
+	if retErr == nil {
+		// 主动暂停，不是失败终态
+		return nil
+	}
+	if pl == nil || pl.LastExportOptions == nil || pl.LastExportOptions.Engine != export.EngineTypst {
+		return retErr
+	}
+	lastOpts := pl.LastExportOptions
+	canRetry, why := export.CanRetryTypstWithWebView2(taskCtx, cleanupBad, err, func() error {
+		return a.validateRetrySourceExists(t, pl.Cfg, lastOpts)
+	}, a.isWebView2Available())
+	a.setTask(func(x *Task) {
+		x.CanRetryWebView2 = canRetry
+		x.RetryWebView2Why = why
+	})
+	return retErr
+}
+
+func (a *App) validateRetrySourceExists(t *Task, cfg *config.Config, opts *pipeline.EffectiveExportOptions) error {
+	if t == nil {
+		return fmt.Errorf("缺少任务信息")
+	}
+	if t.Kind == "export" {
+		st, err := os.Stat(t.SourcePath)
+		if err != nil || !st.Mode().IsRegular() {
+			return fmt.Errorf("源 Markdown 文件不存在或不可读：%s", t.SourcePath)
+		}
+		return nil
+	}
+	checkCfg := cfg
+	expectedHash := ""
+	if opts != nil {
+		checkCfg = cfg.Clone()
+		checkCfg.Export.OutputDir = opts.OutputDir
+		expectedHash = opts.SourceMDHash
+	}
+	if err := pipeline.CanResumeArchivedExportForRetry(checkCfg, t.SourcePath, expectedHash); err != nil {
+		return fmt.Errorf("未找到完整可复用的已归档译文（%v），无法仅重导出", err)
+	}
 	return nil
 }
 
@@ -891,18 +1012,183 @@ func (a *App) QueueRetry(id string) (Task, error) {
 	return t, err
 }
 
+// QueueRetryWithWebView2 为失败的自研（Typst）任务派生一条全新 WebView2 重导任务：
+//  1. 原任务已退出且允许人工重导，原子防重复点击，保留原失败记录；
+//  2. 复制失败任务当时的有效选项（字体、回退栈、目录、配色、单栏、归档目录），仅把引擎固定覆盖为 webview2，不写回任何配置；
+//  3. 点击瞬间在配置锁内核对原导入字体身份并复制私有字体副本（缺失或同编号替换均明确失败）；
+//  4. 点击瞬间核对并复制输入源（或已归档译文）及关联本地图片快照，排队等待期间不受外部改动影响；
+//  5. 走既有安全发布逻辑，不覆盖/破坏既有成品；
+//  6. WebView2 不可用时明确失败，不回退 legacy；已翻译任务仅重导译文快照，绝不重触发翻译。
+func (a *App) QueueRetryWithWebView2(id string) (Task, error) {
+	if a.configBlocked.Load() {
+		return Task{}, fmt.Errorf("请先恢复配置，再发起重导")
+	}
+	if !a.isWebView2Available() {
+		return Task{}, fmt.Errorf("当前系统缺少可用的 WebView2 Runtime，无法用 WebView2 重新导出")
+	}
+	tasks := a.queue.List()
+	var src *Task
+	for _, item := range tasks {
+		if item.ID == id {
+			cp := item
+			src = &cp
+			break
+		}
+	}
+	if src == nil {
+		return Task{}, fmt.Errorf("未找到失败任务 %s", id)
+	}
+	if src.Status != StatusFailed || !src.CanRetryWebView2 || src.ExportOptions == nil || src.ExportOptions.Engine != export.EngineTypst {
+		why := src.RetryWebView2Why
+		if why == "" {
+			why = "该任务当前不满足用 WebView2 重新导出的条件"
+		}
+		return Task{}, fmt.Errorf("%s", why)
+	}
+	if src.RetriedToTaskID != "" {
+		for _, other := range tasks {
+			if other.ID == src.RetriedToTaskID && other.Status != StatusDone && other.Status != StatusFailed {
+				return Task{}, fmt.Errorf("已存在进行中或排队中的 WebView2 重导任务，请勿重复点击")
+			}
+		}
+	}
+	if _, err := a.latestConfig(); err != nil {
+		return Task{}, err
+	}
+
+	ov := *src.ExportOptions
+	ov.Engine = export.EngineWebView2
+
+	snapRoot := retrySnapshotsRoot()
+	if snapRoot == "" {
+		return Task{}, fmt.Errorf("无法确定重导快照保存目录")
+	}
+	if err := os.MkdirAll(snapRoot, 0o755); err != nil {
+		return Task{}, fmt.Errorf("创建重导快照根目录失败：%w", err)
+	}
+	snapDir, err := os.MkdirTemp(snapRoot, "retry-*")
+	if err != nil {
+		return Task{}, fmt.Errorf("分配重导快照目录失败：%w", err)
+	}
+	snap, err := pipeline.CreateRetrySnapshot(
+		context.Background(),
+		snapDir,
+		src.Kind,
+		src.SourcePath,
+		ov.OutputDir,
+		ov.SourceMDHash,
+		ov.UserFont,
+		ov.UserFontFile,
+	)
+	if err != nil {
+		a.removeRetrySnapshot(snapDir)
+		return Task{}, err
+	}
+
+	created, err := a.queue.AddWebView2Retry(id, ov, snap)
+	if err != nil {
+		a.removeRetrySnapshot(snapDir)
+		return Task{}, err
+	}
+	_, _ = a.queue.StartOneIfIdle(created.ID)
+	a.afterQueueChange()
+	a.logEmit("info", fmt.Sprintf("%s 已新建 WebView2 重导任务（已固定输入与字体快照，不改动当前配置）", created.Code))
+	return created, nil
+}
+
+func retrySnapshotsRoot() string {
+	p, err := config.Path()
+	if err != nil || p == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(p), "retry-snapshots")
+}
+
+// removeRetrySnapshot 仅允许删除位于本应用 retry-snapshots 根目录下的直接子目录，避免误删外部路径。
+func (a *App) removeRetrySnapshot(dir string) {
+	root := retrySnapshotsRoot()
+	if root == "" || dir == "" {
+		return
+	}
+	absRoot, err1 := filepath.Abs(root)
+	absDir, err2 := filepath.Abs(dir)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	rel, err := filepath.Rel(absRoot, absDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
+		return
+	}
+	_ = os.RemoveAll(absDir)
+}
+
+// pruneOrphanRetrySnapshots 启动恢复队列后清理不再被任何任务引用的孤儿重导快照目录。
+func (a *App) pruneOrphanRetrySnapshots() {
+	root := retrySnapshotsRoot()
+	if root == "" {
+		return
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	keep := map[string]bool{}
+	if a.queue != nil {
+		for _, t := range a.queue.List() {
+			if t.RetrySnapshot != nil && t.RetrySnapshot.Dir != "" {
+				if abs, aerr := filepath.Abs(t.RetrySnapshot.Dir); aerr == nil {
+					keep[strings.ToLower(abs)] = true
+				}
+			}
+		}
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		cand := filepath.Join(root, entry.Name())
+		abs, aerr := filepath.Abs(cand)
+		if aerr != nil {
+			continue
+		}
+		if !keep[strings.ToLower(abs)] {
+			a.removeRetrySnapshot(abs)
+		}
+	}
+}
+
 // QueueRemove 取消一个等待中的任务。
 func (a *App) QueueRemove(id string) error {
+	var snapDir string
+	for _, t := range a.queue.List() {
+		if t.ID == id && t.RetrySnapshot != nil {
+			snapDir = t.RetrySnapshot.Dir
+			break
+		}
+	}
 	err := a.queue.Remove(id)
 	if err == nil {
+		if snapDir != "" {
+			a.removeRetrySnapshot(snapDir)
+		}
 		a.afterQueueChange()
 	}
 	return err
 }
 
-// QueueClearFinished 清掉已完成/失败的任务卡片。
+// QueueClearFinished 清掉已完成/失败的任务卡片，并回收对应任务的私有重导快照。
 func (a *App) QueueClearFinished() []Task {
+	before := a.queue.List()
 	tasks := a.queue.ClearFinished()
+	keptIDs := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		keptIDs[t.ID] = true
+	}
+	for _, t := range before {
+		if !keptIDs[t.ID] && t.RetrySnapshot != nil && t.RetrySnapshot.Dir != "" {
+			a.removeRetrySnapshot(t.RetrySnapshot.Dir)
+		}
+	}
 	a.afterQueueChange()
 	return tasks
 }
@@ -982,34 +1268,52 @@ func (a *App) FontAdd(path string) (config.UserFont, error) {
 	return uf, err
 }
 
-// SetFontPreset 切换正文字体预设并落盘。preset: lxgw | songti | yahei |
-// custom（userFont 为导入字体内部名）。字体栈与预设同步更新。
+// SetFontPreset 兼容旧接口，默认修改 WebView2/浏览器槽位。
 func (a *App) SetFontPreset(preset, userFont string) error {
-	_, err := a.updateConfig(func(nc *config.Config) error {
-		switch preset {
-		case "songti":
-			nc.Export.Font = `"Times New Roman", "SimSun", "Songti SC", "STSong", serif`
-		case "yahei":
-			nc.Export.Font = `"Arial", "Microsoft YaHei", "PingFang SC", sans-serif`
-		case "custom":
-			if userFont == "" {
-				return fmt.Errorf("custom 预设需要字体内部名")
-			}
-		default: // lxgw
-			preset = "lxgw"
-			nc.Export.Font = config.Default().Export.Font
-		}
-		nc.Export.FontPreset = preset
-		if userFont == "builtin" {
-			userFont = ""
-		}
-		if userFont != "" && nc.FindUserFont(userFont) == nil {
-			return fmt.Errorf("未找到字体 %s", userFont)
-		}
-		nc.Export.UserFont = userFont
-		return nil
-	})
+	_, err := a.SetFontPresetForEngine("webview2", preset, userFont, "")
 	return err
+}
+
+// SetFontPresetForEngine 按目标引擎切换正文字体预设并落盘；在同一配置事务内核对导入字体物理文件身份。
+func (a *App) SetFontPresetForEngine(engine, preset, userFont, expectedFile string) (*config.Config, error) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if a.configBlocked.Load() {
+		return nil, fmt.Errorf("请先恢复配置，再保存字体设置")
+	}
+	if err := fonts.SetPresetForEngine(engine, preset, userFont, expectedFile); err != nil {
+		return nil, err
+	}
+	var latest *config.Config
+	if err := config.WithSnapshot(func(c *config.Config) error {
+		latest = c.Clone()
+		a.cfg.Store(latest)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return latest.Clone(), nil
+}
+
+// CheckTypstStatus 返回设置页选择自研（Typst）时的引擎与主字体状态说明。
+func (a *App) CheckTypstStatus() map[string]any {
+	cfg := a.GetConfig()
+	sel := cfg.FontFor(export.EngineTypst)
+	uDir, _ := fonts.Dir()
+	customFile := ""
+	if sel.UserFontInfo != nil {
+		customFile = sel.UserFontInfo.FileName
+	}
+	err := export.CheckTypstAvailable(context.Background(), sel.Preset, customFile, uDir)
+	if err == nil {
+		return map[string]any{"ok": true, "message": ""}
+	}
+	var te *export.TypstError
+	cat := "engine_unavailable"
+	if errors.As(err, &te) {
+		cat = te.Category
+	}
+	return map[string]any{"ok": false, "category": cat, "message": err.Error()}
 }
 
 // FetchModelsWithConfig 从上游 OpenAI 兼容接口拉取模型列表（GET {base_url}/models）。
@@ -1192,14 +1496,19 @@ func (a *App) PickDirectory() (string, error) {
 	})
 }
 
-// FontRemove 移除已导入的用户字体并同步更新内存配置快照；若正在使用该字体则回退默认。
+// FontRemove 兼容旧接口：无身份断言移除已导入字体。
 func (a *App) FontRemove(internalName string) (*config.Config, error) {
+	return a.FontRemoveChecked(internalName, "")
+}
+
+// FontRemoveChecked 在同一配置写入事务内核对物理文件名身份后移除导入字体，并同时复位引用它的两个槽位。
+func (a *App) FontRemoveChecked(internalName, expectedFile string) (*config.Config, error) {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
 	if a.configBlocked.Load() {
 		return nil, fmt.Errorf("请先恢复配置，再删除字体")
 	}
-	unregErr := fonts.Unregister(internalName)
+	unregErr := fonts.UnregisterChecked(internalName, expectedFile)
 	var latest *config.Config
 	if err := config.WithSnapshot(func(c *config.Config) error {
 		latest = c.Clone()
@@ -1212,8 +1521,9 @@ func (a *App) FontRemove(internalName string) (*config.Config, error) {
 		return nil, err
 	}
 	if unregErr != nil {
-		// 配置解绑已落盘、仅物理文件清理失败（如文件占用）时记日志告警，避免前端误触发重试死循环
-		if latest.FindUserFont(internalName) == nil {
+		// 仅当配置解绑确实已成功且只有物理文件清理失败（如文件占用）时记告警返回；
+		// 找不到字体或身份不匹配错误必须如实返回。
+		if strings.Contains(unregErr.Error(), "已解绑字体，但清理文件失败") && latest.FindUserFont(internalName) == nil {
 			a.logEmit("warn", unregErr.Error())
 			return latest.Clone(), nil
 		}

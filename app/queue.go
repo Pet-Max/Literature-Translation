@@ -8,6 +8,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"literature-translation/internal/export"
+	"literature-translation/internal/pipeline"
 )
 
 // TaskStatus 任务状态机：等待 → 解析中 → 翻译中 → 排版中 → 完成/失败。
@@ -58,6 +61,18 @@ type Task struct {
 	Err        string     `json:"err"`
 	Attempt    int        `json:"attempt,omitempty"` // 重试轮次（每次重新排队递增），供前端区分同卡片新旧操作提示
 	AddedAt    time.Time  `json:"added_at"`
+
+	// 导出报告与「用 WebView2 重新导出」关联快照（不含 API Key/Token）。
+	ExportEngine     string                           `json:"export_engine,omitempty"`
+	ExportReport     *export.ExportReport             `json:"export_report,omitempty"`
+	ExportOptions    *pipeline.EffectiveExportOptions `json:"export_options,omitempty"`
+	CanRetryWebView2 bool                             `json:"can_retry_webview2,omitempty"`
+	RetryWebView2Why string                           `json:"retry_webview2_why,omitempty"`
+	RetriedToTaskID  string                           `json:"retried_to_task_id,omitempty"`
+	RetryFromTaskID  string                           `json:"retry_from_task_id,omitempty"`
+	RetryOverride    *pipeline.EffectiveExportOptions `json:"retry_override,omitempty"`
+	RetryOnlyExport  bool                             `json:"retry_only_export,omitempty"`
+	RetrySnapshot    *pipeline.RetrySnapshot          `json:"retry_snapshot,omitempty"`
 }
 
 var codeRe = regexp.MustCompile(`^[A-Za-z]+\d+`)
@@ -138,9 +153,7 @@ func (q *TaskQueue) Start() {
 	q.wake()
 }
 
-// StartOne 只开始指定的一篇：提到队首，跑完即回到待开始，其余等待任务不动。
-func (q *TaskQueue) StartOne(id string) error {
-	q.mu.Lock()
+func (q *TaskQueue) promotePendingLocked(id string) error {
 	idx := -1
 	for i, t := range q.tasks {
 		if t.ID == id {
@@ -149,7 +162,6 @@ func (q *TaskQueue) StartOne(id string) error {
 		}
 	}
 	if idx < 0 || q.tasks[idx].Status != StatusPending {
-		q.mu.Unlock()
 		return fmt.Errorf("任务不在等待状态")
 	}
 	t := q.tasks[idx]
@@ -157,10 +169,43 @@ func (q *TaskQueue) StartOne(id string) error {
 	q.tasks = append([]*Task{t}, q.tasks...)
 	q.paused = false
 	q.soloID = id
+	return nil
+}
+
+// StartOne 只开始指定的一篇：提到队首，跑完即回到待开始，其余等待任务不动。
+func (q *TaskQueue) StartOne(id string) error {
+	q.mu.Lock()
+	if err := q.promotePendingLocked(id); err != nil {
+		q.mu.Unlock()
+		return err
+	}
 	q.mu.Unlock()
 	q.persist()
 	q.wake()
 	return nil
+}
+
+// StartOneIfIdle 在队列空闲且处于暂停/待开始态时，于单锁内把指定任务提到队首并以单跑模式启动；
+// 若当前已有任务在跑或队列处于自动推进态（!paused），不会篡改 soloID 或打断排队顺序（仅唤醒推进）。
+func (q *TaskQueue) StartOneIfIdle(id string) (bool, error) {
+	q.mu.Lock()
+	if q.current != nil {
+		q.mu.Unlock()
+		return false, nil
+	}
+	if !q.paused {
+		q.mu.Unlock()
+		q.wake()
+		return false, nil
+	}
+	if err := q.promotePendingLocked(id); err != nil {
+		q.mu.Unlock()
+		return false, err
+	}
+	q.mu.Unlock()
+	q.persist()
+	q.wake()
+	return true, nil
 }
 
 // Pause 暂停：正在跑的这篇自然跑完，之后不再取新任务。
@@ -227,7 +272,7 @@ func (q *TaskQueue) Add(kind, path, mode string) (Task, error) {
 func (q *TaskQueue) AddWithLang(kind, path, mode, sourceLang string) (Task, error) {
 	q.mu.Lock()
 	for _, t := range q.tasks {
-		if t.SourcePath == path && (t.Status == StatusPending || t == q.current) {
+		if !t.RetryOnlyExport && t.SourcePath == path && (t.Status == StatusPending || t == q.current) {
 			changed := false
 			if t.SourceLang == "" && sourceLang != "" {
 				t.SourceLang = sourceLang
@@ -383,25 +428,136 @@ func (q *TaskQueue) Retry(id string) (Task, error) {
 		q.mu.Unlock()
 		return Task{}, fmt.Errorf("任务正在处理，跑完后再重跑")
 	}
-	// 只为翻译任务保留重导出意图，实际复用时仍需核对归档和配置。
-	t.ResumeExport = t.resumeExportRequested() ||
-		(t.isTranslation() && strings.HasPrefix(t.Stage, string(StatusRendering)))
-	t.ResumeNote = "" // 上次尝试的降级原因不再适用于新一轮尝试
-	t.PauseStage = ""
-	t.Status = StatusPending
-	t.Stage = "重新排队"
-	t.Err = ""
-	t.Done, t.Total, t.Failed = 0, 0, 0
-	t.RefsKept = 0
-	t.CheckpointUncertain = false
-	// 上次产物一并清空：重排队的卡片不该显示旧成品路径
-	t.OutPDF, t.ZHMD, t.WorkDir = "", "", ""
-	t.DoneIdx, t.FailedIdx, t.Sweeping = nil, nil, false
-	t.Attempt++
+	isDedicatedRetry := t.RetryOnlyExport
+	if isDedicatedRetry && t.RetryOverride == nil {
+		q.mu.Unlock()
+		return Task{}, fmt.Errorf("专用重导任务缺少原有效导出选项快照，无法重新排队，不会重新触发解析和翻译")
+	}
+	if isDedicatedRetry && t.Status == StatusDone && t.RetrySnapshot == nil {
+		q.mu.Unlock()
+		return Task{}, fmt.Errorf("该 WebView2 重导任务已完成且快照已清理，如需再次导出请重新发起排版")
+	}
+	if isDedicatedRetry && t.RetrySnapshot == nil {
+		q.mu.Unlock()
+		return Task{}, fmt.Errorf("专用重导任务缺少输入快照，无法重新排队，不会重新触发解析和翻译")
+	}
+	if isDedicatedRetry {
+		// 专用 WebView2 重导任务再次重试时，必须保留其锁定引擎、原有效选项、仅导出标记与点击时快照，
+		// 严禁退回当前全局配置或重新触发解析/翻译。
+		ovCopy := *t.RetryOverride
+		ovCopy.Engine = export.EngineWebView2
+		t.RetryOverride = &ovCopy
+		t.RetryOnlyExport = true
+		t.ResumeExport = t.isTranslation()
+		t.ResumeNote = ""
+		t.PauseStage = ""
+		t.Status = StatusPending
+		t.Stage = "重新排队（WebView2 重导）"
+		t.Err = ""
+		t.Done, t.Total, t.Failed = 0, 0, 0
+		t.RefsKept = 0
+		t.CheckpointUncertain = false
+		t.OutPDF, t.ZHMD = "", ""
+		t.DoneIdx, t.FailedIdx, t.Sweeping = nil, nil, false
+		t.ExportEngine = export.EngineWebView2
+		t.ExportReport = nil
+		t.CanRetryWebView2 = false
+		t.RetryWebView2Why = ""
+		t.RetriedToTaskID = ""
+		t.Attempt++
+	} else {
+		// 只为翻译任务保留重导出意图，实际复用时仍需核对归档和配置。
+		t.ResumeExport = t.resumeExportRequested() ||
+			(t.isTranslation() && strings.HasPrefix(t.Stage, string(StatusRendering)))
+		t.ResumeNote = "" // 上次尝试的降级原因不再适用于新一轮尝试
+		t.PauseStage = ""
+		t.Status = StatusPending
+		t.Stage = "重新排队"
+		t.Err = ""
+		t.Done, t.Total, t.Failed = 0, 0, 0
+		t.RefsKept = 0
+		t.CheckpointUncertain = false
+		// 上次产物一并清空：重排队的卡片不该显示旧成品路径
+		t.OutPDF, t.ZHMD, t.WorkDir = "", "", ""
+		t.DoneIdx, t.FailedIdx, t.Sweeping = nil, nil, false
+		t.ExportEngine = ""
+		t.ExportReport = nil
+		t.ExportOptions = nil
+		t.CanRetryWebView2 = false
+		t.RetryWebView2Why = ""
+		t.RetriedToTaskID = ""
+		t.RetryOverride = nil
+		t.RetryOnlyExport = false
+		t.RetrySnapshot = nil
+		t.Attempt++
+	}
 	snapshot := *t
 	q.mu.Unlock()
 	q.persist()
 	q.wake()
+	return snapshot, nil
+}
+
+// AddWebView2Retry 为失败的自研任务派生一条全新 WebView2 重导任务：
+// 保留原失败记录不变，锁内原子防止重复点击并发派生，且不受普通同源路径去重影响。
+func (q *TaskQueue) AddWebView2Retry(srcID string, ov pipeline.EffectiveExportOptions, snap *pipeline.RetrySnapshot) (Task, error) {
+	q.mu.Lock()
+	var src *Task
+	for _, cand := range q.tasks {
+		if cand.ID == srcID {
+			src = cand
+			break
+		}
+	}
+	if src == nil {
+		q.mu.Unlock()
+		return Task{}, fmt.Errorf("未找到原失败任务 %s", srcID)
+	}
+	if src == q.current || src.Status != StatusFailed {
+		q.mu.Unlock()
+		return Task{}, fmt.Errorf("原任务尚未结束失败，不能发起 WebView2 重新导出")
+	}
+	if !src.CanRetryWebView2 {
+		why := src.RetryWebView2Why
+		if why == "" {
+			why = "当前任务不满足用 WebView2 重新导出的条件"
+		}
+		q.mu.Unlock()
+		return Task{}, fmt.Errorf("%s", why)
+	}
+	if src.RetriedToTaskID != "" {
+		for _, other := range q.tasks {
+			if other.ID == src.RetriedToTaskID && (other.Status != StatusDone && other.Status != StatusFailed) {
+				q.mu.Unlock()
+				return Task{}, fmt.Errorf("已存在进行中或排队中的 WebView2 重导任务，请勿重复点击")
+			}
+		}
+	}
+
+	ovCopy := ov
+	newTask := &Task{
+		ID:              fmt.Sprintf("T%d-%d", time.Now().UnixNano(), q.idSeq.Add(1)),
+		Code:            src.Code,
+		Kind:            src.Kind,
+		Mode:            src.Mode,
+		SourceLang:      src.SourceLang,
+		SourcePath:      src.SourcePath,
+		WorkDir:         src.WorkDir,
+		Status:          StatusPending,
+		Stage:           "待开始（WebView2 重导）",
+		AddedAt:         time.Now(),
+		ExportEngine:    export.EngineWebView2,
+		RetryFromTaskID: src.ID,
+		RetryOverride:   &ovCopy,
+		RetryOnlyExport: true,
+		RetrySnapshot:   snap.Clone(),
+		ResumeExport:    src.isTranslation(),
+	}
+	src.RetriedToTaskID = newTask.ID
+	q.tasks = append(q.tasks, newTask)
+	snapshot := *newTask
+	q.mu.Unlock()
+	q.persist()
 	return snapshot, nil
 }
 

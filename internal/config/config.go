@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -195,16 +196,284 @@ type UserFont struct {
 
 // Export 导出选项。
 type Export struct {
-	Engine     string `json:"engine,omitempty"` // 空/webview2=隔离分段（默认），legacy=原浏览器兼容路线；不静默回退
-	Bilingual  bool   `json:"bilingual"`        // 译文段后附原文（引用块）
-	EnBg       string `json:"enbg"`             // 英文引用块配色预设键：paper|cool|teal|warm|none，空=paper（默认米白）
-	ZhBg       string `json:"zhbg"`             // 中文正文纸色/墨色预设键：paper|cream|cool|teal|warm，空=paper（默认白底黑字）
-	TOC        bool   `json:"toc"`              // 按标题层级生成目录
-	TwoColumn  bool   `json:"two_column"`       // 双栏排版（公式多时建议关）
-	FontPreset string `json:"font_preset"`      // lxgw | songti | yahei | custom（导入字体）
-	Font       string `json:"font"`             // 正文字体栈（中西文配对，含跨平台回退）
-	UserFont   string `json:"user_font"`        // 选中的用户字体内部名，空=不用
-	OutputDir  string `json:"output_dir"`       // 归档根目录；GUI 留空由配置归一化为默认归档目录，CLI 无归档模式回退源文件同目录
+	Engine          string `json:"engine,omitempty"`            // 空/webview2=WebView2 分段导出（默认），typst=内置自研导出，legacy=原浏览器兼容路线；不静默回退
+	Bilingual       bool   `json:"bilingual"`                   // 译文段后附原文（引用块）
+	EnBg            string `json:"enbg"`                        // 英文引用块配色预设键：paper|cool|teal|warm|none，空=paper（默认米白）
+	ZhBg            string `json:"zhbg"`                        // 中文正文纸色/墨色预设键：paper|cream|cool|teal|warm，空=paper（默认白底黑字）
+	TOC             bool   `json:"toc"`                         // 按标题层级生成目录
+	TwoColumn       bool   `json:"two_column"`                  // 双栏排版（WebView2/兼容路线生效，自研路线恒按单栏导出且不修改本字段）
+	FontPreset      string `json:"font_preset"`                 // WebView2/浏览器槽位：lxgw | songti | heiti | custom（导入字体）
+	Font            string `json:"font"`                        // WebView2/浏览器正文字体栈（中西文配对，含跨平台回退；custom 时作基础栈）
+	UserFont        string `json:"user_font"`                   // WebView2/浏览器选中的用户字体内部名，空=不用
+	FontPresetTypst string `json:"font_preset_typst,omitempty"` // 自研（Typst）槽位：songti（默认）| heiti | custom
+	UserFontTypst   string `json:"user_font_typst,omitempty"`   // 自研选中的用户字体内部名，空=不用
+	OutputDir       string `json:"output_dir"`                  // 归档根目录；GUI 留空由配置归一化为默认归档目录，CLI 无归档模式回退源文件同目录
+}
+
+// FontPresetDef 描述一条正文字体预设的权威定义（两条导出路线共用）。
+type FontPresetDef struct {
+	Key           string   `json:"key"`
+	Label         string   `json:"label"`
+	CSSStack      string   `json:"css_stack"`
+	TypstFamilies []string `json:"typst_families,omitempty"`
+	AllowWebView2 bool     `json:"allow_webview2"`
+	AllowTypst    bool     `json:"allow_typst"`
+}
+
+// FontSelection 描述某个导出引擎下实际生效的完整字体选择。
+type FontSelection struct {
+	Engine        string
+	Preset        string
+	CSSStack      string    // WebView2 / 浏览器基础字体栈（custom 时保留槽位基础栈）
+	FullCSSStack  string    // WebView2 / 浏览器注入 body 的完整字体栈（已前置 UserFont 内部名）
+	TypstFamilies []string  // Typst 使用的回退族链（预设为完整链，custom 时为 [Times New Roman, SimSun]）
+	UserFont      string    // custom 预设下的导入字体内部名
+	UserFontInfo  *UserFont // 命中的导入字体记录（含 FileName、DisplayName）
+}
+
+const legacyDefaultFontStack = `"LXGW WenKai", "Microsoft YaHei", sans-serif`
+
+const typstCustomFallbackCSSStack = `"Times New Roman", "SimSun", serif`
+
+var typstCustomFallbackFamilies = []string{"Times New Roman", "SimSun"}
+
+var fontPresets = []FontPresetDef{
+	{
+		Key:           "lxgw",
+		Label:         "霞鹜文楷（内嵌 · 译文风）",
+		CSSStack:      `"Times New Roman", "LXGW WenKai", "Microsoft YaHei", serif`,
+		AllowWebView2: true,
+		AllowTypst:    false,
+	},
+	{
+		Key:           "songti",
+		Label:         "宋体 · 刊物排版风（系统）",
+		CSSStack:      `"Times New Roman", "SimSun", "Songti SC", "STSong", serif`,
+		TypstFamilies: []string{"Times New Roman", "SimSun"},
+		AllowWebView2: true,
+		AllowTypst:    true,
+	},
+	{
+		Key:           "heiti",
+		Label:         "黑体 · 屏读风（系统）",
+		CSSStack:      `"Arial", "SimHei", "Heiti SC", sans-serif`,
+		TypstFamilies: []string{"Arial", "SimHei"},
+		AllowWebView2: true,
+		AllowTypst:    true,
+	},
+}
+
+// FontPresets 返回系统字体预设表的副本（顺序固定：lxgw、songti、heiti）。
+func FontPresets() []FontPresetDef {
+	out := make([]FontPresetDef, len(fontPresets))
+	for i, p := range fontPresets {
+		p.TypstFamilies = append([]string(nil), p.TypstFamilies...)
+		out[i] = p
+	}
+	return out
+}
+
+// LookupFontPreset 按预设键查找权威定义（不含已废弃的 yahei 与 custom）。
+func LookupFontPreset(key string) (FontPresetDef, bool) {
+	for _, p := range fontPresets {
+		if p.Key == key {
+			p.TypstFamilies = append([]string(nil), p.TypstFamilies...)
+			return p, true
+		}
+	}
+	return FontPresetDef{}, false
+}
+
+func mustFontPreset(key string) FontPresetDef {
+	if p, ok := LookupFontPreset(key); ok {
+		return p
+	}
+	return fontPresets[0]
+}
+
+// isKnownYaheiStack 仅匹配历史 yahei 预设的精确栈（四个族名与顺序列一致），
+// 不误伤含 Microsoft YaHei 回退的霞鹜文楷默认栈、空栈兜底或自定义字体栈。
+func isKnownYaheiStack(stack string) bool {
+	parts := strings.Split(stack, ",")
+	if len(parts) != 4 {
+		return false
+	}
+	want := [4]string{"Arial", "Microsoft YaHei", "PingFang SC", "sans-serif"}
+	for i, raw := range parts {
+		clean := strings.TrimSpace(raw)
+		clean = strings.Trim(clean, `"'`)
+		if clean != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func findUserFontIn(list []UserFont, internal string) *UserFont {
+	if internal == "" {
+		return nil
+	}
+	for i := range list {
+		if list[i].InternalName == internal {
+			return &list[i]
+		}
+	}
+	return nil
+}
+
+func isBuiltinOrLegacyStack(stack string) bool {
+	s := strings.TrimSpace(stack)
+	if s == "" || s == legacyDefaultFontStack || isKnownYaheiStack(s) {
+		return true
+	}
+	for _, p := range fontPresets {
+		if s == p.CSSStack {
+			return true
+		}
+	}
+	return false
+}
+
+// FontFor 按导出引擎返回完整的生效字体选择：
+// webview2 与 legacy 共用原槽位并保留自定义基础 CSS 栈；typst 读取独立自研槽位且只认识 songti|heiti|custom。
+func (e Export) FontFor(engine string, userFonts []UserFont) FontSelection {
+	eng := strings.TrimSpace(engine)
+	if eng == "" {
+		eng = strings.TrimSpace(e.Engine)
+	}
+	if eng == "" {
+		eng = "webview2"
+	}
+	if eng == "typst" {
+		switch strings.TrimSpace(e.FontPresetTypst) {
+		case "heiti":
+			def := mustFontPreset("heiti")
+			return FontSelection{
+				Engine:        "typst",
+				Preset:        "heiti",
+				CSSStack:      def.CSSStack,
+				FullCSSStack:  def.CSSStack,
+				TypstFamilies: append([]string(nil), def.TypstFamilies...),
+			}
+		case "custom":
+			if uf := findUserFontIn(userFonts, strings.TrimSpace(e.UserFontTypst)); uf != nil {
+				uCopy := *uf
+				return FontSelection{
+					Engine:        "typst",
+					Preset:        "custom",
+					CSSStack:      typstCustomFallbackCSSStack,
+					FullCSSStack:  fmt.Sprintf(`"%s", %s`, uf.InternalName, typstCustomFallbackCSSStack),
+					TypstFamilies: append([]string(nil), typstCustomFallbackFamilies...),
+					UserFont:      uf.InternalName,
+					UserFontInfo:  &uCopy,
+				}
+			}
+		}
+		def := mustFontPreset("songti")
+		return FontSelection{
+			Engine:        "typst",
+			Preset:        "songti",
+			CSSStack:      def.CSSStack,
+			FullCSSStack:  def.CSSStack,
+			TypstFamilies: append([]string(nil), def.TypstFamilies...),
+		}
+	}
+
+	// webview2 与 legacy 共用原槽位；保留合法的自定义基础栈，内置预设缺失或不匹配时回落预设表定义。
+	lxgw := mustFontPreset("lxgw")
+	rawBase := strings.TrimSpace(e.Font)
+	if rawBase == legacyDefaultFontStack {
+		rawBase = lxgw.CSSStack
+	}
+	userName := strings.TrimSpace(e.UserFont)
+	if uf := findUserFontIn(userFonts, userName); uf != nil {
+		base := rawBase
+		if base == "" {
+			base = lxgw.CSSStack
+		}
+		uCopy := *uf
+		return FontSelection{
+			Engine:       eng,
+			Preset:       "custom",
+			CSSStack:     base,
+			FullCSSStack: fmt.Sprintf(`"%s", %s`, uf.InternalName, base),
+			UserFont:     uf.InternalName,
+			UserFontInfo: &uCopy,
+		}
+	}
+
+	preset := strings.TrimSpace(e.FontPreset)
+	switch preset {
+	case "yahei", "heiti":
+		heiti := mustFontPreset("heiti")
+		stack := rawBase
+		if stack == "" || isBuiltinOrLegacyStack(stack) {
+			stack = heiti.CSSStack
+		}
+		return FontSelection{Engine: eng, Preset: "heiti", CSSStack: stack, FullCSSStack: stack}
+	case "songti":
+		songti := mustFontPreset("songti")
+		stack := rawBase
+		if stack == "" || isBuiltinOrLegacyStack(stack) {
+			stack = songti.CSSStack
+		}
+		return FontSelection{Engine: eng, Preset: "songti", CSSStack: stack, FullCSSStack: stack}
+	case "lxgw":
+		stack := rawBase
+		if stack == "" || isBuiltinOrLegacyStack(stack) {
+			stack = lxgw.CSSStack
+		}
+		return FontSelection{Engine: eng, Preset: "lxgw", CSSStack: stack, FullCSSStack: stack}
+	case "custom":
+		// 悬空 custom 回退默认 lxgw
+		return FontSelection{Engine: eng, Preset: "lxgw", CSSStack: lxgw.CSSStack, FullCSSStack: lxgw.CSSStack}
+	default:
+		if isKnownYaheiStack(rawBase) {
+			heiti := mustFontPreset("heiti")
+			return FontSelection{Engine: eng, Preset: "heiti", CSSStack: heiti.CSSStack, FullCSSStack: heiti.CSSStack}
+		}
+		if strings.Contains(rawBase, "SimSun") {
+			return FontSelection{Engine: eng, Preset: "songti", CSSStack: rawBase, FullCSSStack: rawBase}
+		}
+		stack := rawBase
+		if stack == "" {
+			stack = lxgw.CSSStack
+		}
+		return FontSelection{Engine: eng, Preset: "lxgw", CSSStack: stack, FullCSSStack: stack}
+	}
+}
+
+// FontFor 返回配置在指定引擎下实际生效的完整字体选择。
+func (c *Config) FontFor(engine string) FontSelection {
+	if c == nil {
+		d := Default()
+		return d.Export.FontFor(engine, d.UserFonts)
+	}
+	return c.Export.FontFor(engine, c.UserFonts)
+}
+
+// TwoColumnFor 返回指定引擎下实际生效的双栏开关及提示信息。
+// 自研（Typst）恒按单栏导出，但不修改配置字段本身。
+func (e Export) TwoColumnFor(engine string) (bool, string) {
+	eng := strings.TrimSpace(engine)
+	if eng == "" {
+		eng = strings.TrimSpace(e.Engine)
+	}
+	if eng == "typst" {
+		if e.TwoColumn {
+			return false, "自研（Typst）暂不支持双栏，本次按单栏导出"
+		}
+		return false, ""
+	}
+	return e.TwoColumn, ""
+}
+
+// TwoColumnFor 返回配置在指定引擎下实际生效的双栏开关及提示信息。
+func (c *Config) TwoColumnFor(engine string) (bool, string) {
+	if c == nil {
+		return false, ""
+	}
+	return c.Export.TwoColumnFor(engine)
 }
 
 // Repair 解析后处理选项。
@@ -328,7 +597,8 @@ func Default() *Config {
 			TwoColumn:  false,
 			FontPreset: "lxgw",
 			// 中西文配对：西文/数字/希腊字母统一 Times，中文落霞鹜文楷
-			Font: `"Times New Roman", "LXGW WenKai", "Microsoft YaHei", serif`,
+			Font:            `"Times New Roman", "LXGW WenKai", "Microsoft YaHei", serif`,
+			FontPresetTypst: "songti",
 		},
 		Repair:    Repair{Spelling: true, Symbols: true},
 		Translate: Translate{SkipReferences: true},
@@ -375,13 +645,22 @@ func decodeConfig(data []byte) (*Config, error) {
 			return nil, err
 		}
 		var raw struct {
-			Rules map[string]json.RawMessage `json:"rules"`
+			Rules  map[string]json.RawMessage `json:"rules"`
+			Export map[string]json.RawMessage `json:"export"`
 		}
 		if err := json.Unmarshal(data, &raw); err != nil {
 			return nil, err
 		}
 		if _, has := raw.Rules["presets"]; !has && strings.TrimSpace(cfg.Rules.UserGlobal) != "" {
 			cfg.Rules.Presets = nil
+		}
+		// 保留原始 JSON 的字段存在性：避免 Default() 预设值掩盖历史配置里缺失 font_preset / font 的旧形态，
+		// 使 Normalize() 能精确执行旧栈迁移与内置预设栈对齐。
+		if _, has := raw.Export["font_preset"]; !has {
+			cfg.Export.FontPreset = ""
+		}
+		if _, has := raw.Export["font"]; !has {
+			cfg.Export.Font = ""
 		}
 	}
 	return cfg, nil
@@ -457,8 +736,8 @@ func (c *Config) Normalize() {
 		c.Glossary = []Term{}
 	}
 	// 旧版默认字体栈迁移到中西文配对版（自定义栈不动）
-	if c.Export.Font == `"LXGW WenKai", "Microsoft YaHei", sans-serif` {
-		c.Export.Font = Default().Export.Font
+	if c.Export.Font == legacyDefaultFontStack {
+		c.Export.Font = mustFontPreset("lxgw").CSSStack
 	}
 	c.MinerU.Token = cleanCredential(c.MinerU.Token)
 	c.LLM.APIKey = cleanCredential(c.LLM.APIKey)
@@ -519,9 +798,6 @@ func (c *Config) Normalize() {
 	if !activeOK {
 		c.Rules.Active = c.Rules.Presets[0].Name
 	}
-	if strings.TrimSpace(c.Export.Font) == "" {
-		c.Export.Font = Default().Export.Font
-	}
 	// 归档根目录：空则默认 = 程序本体目录\Literature Library（便携式：程序与产出同在）
 	c.Export.OutputDir = strings.TrimSpace(c.Export.OutputDir)
 	if c.Export.OutputDir == "" {
@@ -529,27 +805,106 @@ func (c *Config) Normalize() {
 			c.Export.OutputDir = filepath.Join(filepath.Dir(exe), "Literature Library")
 		}
 	}
-	// 字体预设：与字体栈/导入字体联动。旧配置无此字段时按栈特征推断迁移；
-	// 选了导入字体则一律视为 custom（渲染时 fontStack 会把内部名前置）。
-	switch c.Export.FontPreset {
-	case "lxgw", "songti", "yahei", "custom":
-	default:
-		switch {
-		case strings.Contains(c.Export.Font, "SimSun"):
-			c.Export.FontPreset = "songti"
-		case c.Export.UserFont != "":
-			c.Export.FontPreset = "custom"
-		default:
-			c.Export.FontPreset = "lxgw"
-		}
-	}
-	if c.Export.UserFont != "" {
-		c.Export.FontPreset = "custom"
-	}
 	// 旧版落盘的 "user_fonts": null 载入后是 nil，归一化为空切片：
-	// null 发到前端会让 FontList 的 list.map 崩溃，整条初始化链中断
+	// null 发到前端会让 FontList 的 list.map 崩溃，整条初始化链中断；须在校验两槽 UserFont 前完成。
 	if c.UserFonts == nil {
 		c.UserFonts = []UserFont{}
+	}
+	// 字体预设与两个槽位：先规范化 WebView2/浏览器槽位，再规范化自研槽位。
+	c.normalizeExportFonts()
+}
+
+func (c *Config) normalizeExportFonts() {
+	lxgw := mustFontPreset("lxgw")
+	songti := mustFontPreset("songti")
+	heiti := mustFontPreset("heiti")
+
+	c.Export.Font = strings.TrimSpace(c.Export.Font)
+	if c.Export.Font == legacyDefaultFontStack {
+		c.Export.Font = lxgw.CSSStack
+	}
+	c.Export.FontPreset = strings.TrimSpace(c.Export.FontPreset)
+	c.Export.UserFont = strings.TrimSpace(c.Export.UserFont)
+
+	// 兼容 1.5.x 旧配置：若 WebView2 槽位存在有效已注册的 UserFont，则优先保留其真实生效的 custom 选择，
+	// 避免旧配置里残留的内置 font_preset 键在归一化时覆盖用户已选字体。
+	if c.Export.UserFont != "" && c.FindUserFont(c.Export.UserFont) != nil {
+		origPreset := c.Export.FontPreset
+		c.Export.FontPreset = "custom"
+		if c.Export.Font == "" || isKnownYaheiStack(c.Export.Font) {
+			switch origPreset {
+			case "yahei", "heiti":
+				c.Export.Font = heiti.CSSStack
+			case "songti":
+				c.Export.Font = songti.CSSStack
+			default:
+				if isKnownYaheiStack(c.Export.Font) {
+					c.Export.Font = heiti.CSSStack
+				} else {
+					c.Export.Font = lxgw.CSSStack
+				}
+			}
+		}
+	} else {
+		// 悬空/无效导入字体引用一律清除，再按内置预设或历史字体栈规则归位。
+		c.Export.UserFont = ""
+		switch c.Export.FontPreset {
+		case "yahei":
+			c.Export.FontPreset = "heiti"
+			if c.Export.Font == "" || isBuiltinOrLegacyStack(c.Export.Font) {
+				log.Printf("config: 迁移字体预设 yahei -> heiti（改写为系统黑体栈）")
+				c.Export.Font = heiti.CSSStack
+			} else {
+				log.Printf("config: 迁移字体预设 yahei -> heiti（保留自定义 CSS 基础栈）")
+			}
+		case "heiti":
+			if isKnownYaheiStack(c.Export.Font) {
+				log.Printf("config: 迁移旧版黑体栈 -> 系统黑体栈")
+				c.Export.Font = heiti.CSSStack
+			} else if c.Export.Font == "" || isBuiltinOrLegacyStack(c.Export.Font) {
+				c.Export.Font = heiti.CSSStack
+			}
+		case "songti":
+			if c.Export.Font == "" || isBuiltinOrLegacyStack(c.Export.Font) {
+				c.Export.Font = songti.CSSStack
+			}
+		case "lxgw":
+			if c.Export.Font == "" || isBuiltinOrLegacyStack(c.Export.Font) {
+				c.Export.Font = lxgw.CSSStack
+			}
+		case "custom":
+			c.Export.FontPreset = "lxgw"
+			c.Export.Font = lxgw.CSSStack
+		default:
+			switch {
+			case isKnownYaheiStack(c.Export.Font):
+				log.Printf("config: 按精确旧黑体定义迁移配置 -> heiti")
+				c.Export.FontPreset = "heiti"
+				c.Export.Font = heiti.CSSStack
+			case strings.Contains(c.Export.Font, "SimSun"):
+				c.Export.FontPreset = "songti"
+			default:
+				c.Export.FontPreset = "lxgw"
+				if c.Export.Font == "" {
+					c.Export.Font = lxgw.CSSStack
+				}
+			}
+		}
+	}
+
+	c.Export.FontPresetTypst = strings.TrimSpace(c.Export.FontPresetTypst)
+	c.Export.UserFontTypst = strings.TrimSpace(c.Export.UserFontTypst)
+	switch c.Export.FontPresetTypst {
+	case "songti", "heiti":
+		c.Export.UserFontTypst = ""
+	case "custom":
+		if c.Export.UserFontTypst == "" || c.FindUserFont(c.Export.UserFontTypst) == nil {
+			c.Export.FontPresetTypst = "songti"
+			c.Export.UserFontTypst = ""
+		}
+	default:
+		c.Export.FontPresetTypst = "songti"
+		c.Export.UserFontTypst = ""
 	}
 }
 

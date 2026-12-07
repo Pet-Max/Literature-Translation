@@ -107,10 +107,10 @@ func extractPageText(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, idx i
 	return got.Text, nil
 }
 
-// normalizeText 按包规范合并多页文本：统一换行、还原连字、替换 U+0338= 为 ≠，并还原 U+FFFE 断词。
-func normalizeText(pages []string) string {
+// normalizePageText 按包规范清洗单页文本：统一换行、还原连字、替换 U+0338= 为 ≠，并还原 U+FFFE 断词。
+func normalizePageText(text string) string {
 	// pdfium 行尾为 \r\n；统一为 \n
-	text := strings.ReplaceAll(strings.Join(pages, "\n"), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	// 连字码点还原；CM 字体还会把 ≠ 映射为"组合删除符+等号"，一并归一
 	text = ligatures.Replace(text)
@@ -118,6 +118,10 @@ func normalizeText(pages []string) string {
 	// pdfium 的行尾断词合并标记还原为 "-\n"
 	text = strings.ReplaceAll(text, "\uFFFE", "-\n")
 	return text
+}
+
+func normalizeText(pages []string) string {
+	return normalizePageText(strings.Join(pages, "\n"))
 }
 
 // PageCount 返回 PDF 页数。不依赖文本层：扫描件同样可数。
@@ -218,18 +222,27 @@ var ligatures = strings.NewReplacer(
 
 // ExtractText 抽取 PDF 文本层全文。
 func ExtractText(pdfPath string) (string, error) {
-	var text string
+	pages, err := ExtractPages(pdfPath)
+	if err != nil {
+		return "", err
+	}
+	return normalizeText(pages), nil
+}
+
+// ExtractPages 逐页抽取 PDF 文本层内容并按统一规则归一化每页文本。
+func ExtractPages(pdfPath string) ([]string, error) {
+	var pages []string
 	err := withDocument(pdfPath, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error {
-		pages := make([]string, pageCount)
+		raw := make([]string, pageCount)
 		for i := 0; i < pageCount; i++ {
 			txt, err := extractPageText(instance, doc, i)
 			if err != nil {
 				return err
 			}
-			pages[i] = txt
+			raw[i] = normalizePageText(txt)
 		}
-		text = normalizeText(pages)
+		pages = raw
 		return nil
 	})
-	return text, err
+	return pages, err
 }

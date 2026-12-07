@@ -268,20 +268,32 @@ function taskCard(t) {
 
   let sideActions = "";
   if (t.status === "完成") {
+    const isOneShotRetry = Boolean(t.retry_only_export);
+    const rerunBtn = isOneShotRetry
+      ? `<button class="btn sm" disabled title="该任务为一次性 WebView2 重导，完成后快照已清理；如需再次导出请重新发起排版">重跑</button>`
+      : `<button class="btn sm" data-retry="${t.id}">重跑</button>`;
     sideActions = `
       <div class="btn-rows">
         <button class="btn sm primary" data-open="${escAttr(t.out_pdf)}" data-open-kind="file" data-open-role="out_pdf" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}" data-fallback-dir="${escAttr(t.work_dir)}" title="在资源管理器中定位中文 PDF">中文 PDF</button>
         <button class="btn sm" data-open="${escAttr(t.work_dir)}" data-open-kind="dir" data-open-role="archive" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}">打开文件夹</button>
-        <button class="btn sm" data-retry="${t.id}">重跑</button>
+        ${rerunBtn}
         <button class="btn sm" data-remove="${t.id}" title="从队列移除这张卡片">移除</button>
       </div>`;
   } else if (t.status === "失败") {
     const failOpenBtn = t.work_dir
       ? `<button class="btn sm" data-open="${escAttr(t.work_dir)}" data-open-kind="dir" data-open-role="archive" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}" title="打开本次任务的归档目录">打开文件夹</button>`
       : `<button class="btn sm" data-open="${escAttr(t.source_path)}" data-open-kind="file" data-open-role="source" data-task-id="${escAttr(t.id)}" data-task-attempt="${t.attempt || 0}" data-task-status="${escAttr(t.status)}" title="在资源管理器中定位原始文献位置">打开源文件位置</button>`;
+    const derivedActive = Boolean(t.retried_to_task_id && latestTasks.get(t.retried_to_task_id) && !["完成", "失败"].includes(latestTasks.get(t.retried_to_task_id).status));
+    let wvRetryBtn = "";
+    if (t.can_retry_webview2) {
+      wvRetryBtn = `<button class="btn sm primary" data-retry-webview2="${escAttr(t.id)}" ${derivedActive ? "disabled" : ""} title="新建 WebView2 导出任务，沿用原任务字体、单栏与配色设置，不改动全局配置">用 WebView2 重新导出</button>`;
+    } else if (t.export_engine === "typst" && t.export_report?.typst?.allow_manual_retry && t.retry_webview2_why) {
+      wvRetryBtn = `<button class="btn sm" disabled title="${escAttr(t.retry_webview2_why)}">用 WebView2 重新导出</button>`;
+    }
     sideActions = `
       <div class="btn-rows">
-        <button class="btn sm primary" data-retry="${t.id}">重试</button>
+        ${wvRetryBtn}
+        <button class="btn sm ${wvRetryBtn ? "" : "primary"}" data-retry="${t.id}">重试</button>
         ${failOpenBtn}
         <button class="btn sm" data-remove="${t.id}" title="从队列移除这张卡片">移除</button>
       </div>`;
@@ -296,6 +308,8 @@ function taskCard(t) {
   }
   const failNote = t.status === "失败" && t.err
     ? `<div class="fail-note">${esc(t.err.slice(0, 240))}</div>` : "";
+  const wvWhyNote = t.status === "失败" && t.export_engine === "typst" && !t.can_retry_webview2 && t.export_report?.typst?.allow_manual_retry && t.retry_webview2_why
+    ? `<div class="warn-note">${esc(t.retry_webview2_why)}</div>` : "";
   // 仅重导出守卫未过的降级提示：告知为何这次从头执行（原因由后端给出）
   const resumeNote = t.resume_note
     ? `<div class="warn-note">${esc(t.resume_note)}</div>` : "";
@@ -328,6 +342,7 @@ function taskCard(t) {
       </div>
       ${progressHtml}
       ${failNote}
+      ${wvWhyNote}
       ${resumeNote}
       ${sweepNote}${checkpointNote}${openNote}
       <div class="task-bottom">
@@ -651,6 +666,22 @@ function bindCardButtons() {
     b.dataset.bound = "1";
     b.addEventListener("click", () => openCardPath(b));
   });
+  document.querySelectorAll("[data-retry-webview2]").forEach((b) => {
+    if (b.dataset.bound) return;
+    b.dataset.bound = "1";
+    b.addEventListener("click", async () => {
+      if (b.disabled) return;
+      b.disabled = true;
+      const id = b.dataset.retryWebview2;
+      try {
+        await App.QueueRetryWithWebView2(id);
+        renderQueue();
+      } catch (e) {
+        b.disabled = false;
+        await showModal({ icon: "warn", title: "无法用 WebView2 重新导出", body: esc(String(e)) });
+      }
+    });
+  });
   document.querySelectorAll("[data-retry]").forEach((b) => {
     if (b.dataset.bound) return;
     b.dataset.bound = "1";
@@ -903,6 +934,7 @@ async function loadSettings(config = null) {
   $("cfg-export-engine").value = CFG.export?.engine || "webview2";
   $("cfg-toc").checked = !!CFG.export?.toc;
   $("cfg-twocolumn").checked = !!CFG.export?.two_column;
+  syncTwoColumnForEngine();
   $("cfg-skiprefs").checked = CFG.translate?.skip_references !== false;
   $("cfg-repair").checked = CFG.repair?.spelling !== false;
   $("cfg-repair-symbols").checked = CFG.repair?.symbols !== false;
@@ -913,6 +945,7 @@ async function loadSettings(config = null) {
   DEFAULT_RULES_TEXT = await App.IronRules();
   GENERAL_RULES_TEXT = await App.GeneralRules();
   await loadFontSection();
+  refreshTypstEngineHint();
   renderGlossary();
   renderRules();
   syncOverflowFields();
@@ -966,13 +999,89 @@ function bindGlossary() {
 
 // ------------------------------------------------ 规则预设（折叠卡片列表）
 
-// 正文预设字体栈：mac 的宋体/黑体名（Songti SC / PingFang SC）写进栈里做
-// 零成本回退，Windows 上不存在时自动跳过；PDF 字形在导出时嵌入。
+// 正文预设字体栈（与 Go internal/config/config.go fontPresets 保持逐项一致，由单元测试核对）。
 const FONT_PRESETS = {
-  lxgw: { label: "霞鹜文楷（内嵌 · 译文风）", stack: '"Times New Roman","LXGW WenKai","Microsoft YaHei",serif' },
-  songti: { label: "宋体 · 刊物排版风（系统）", stack: '"Times New Roman","SimSun","Songti SC","STSong",serif' },
-  yahei: { label: "黑体 · 屏读风（系统）", stack: '"Arial","Microsoft YaHei","PingFang SC",sans-serif' },
+  lxgw:   { label: "霞鹜文楷（内嵌 · 译文风）", stack: '"Times New Roman", "LXGW WenKai", "Microsoft YaHei", serif', typst: false },
+  songti: { label: "宋体 · 刊物排版风（系统）", stack: '"Times New Roman", "SimSun", "Songti SC", "STSong", serif', typst: true },
+  heiti:  { label: "黑体 · 屏读风（系统）", stack: '"Arial", "SimHei", "Heiti SC", sans-serif', typst: true },
 };
+
+function currentExportEngine() {
+  return $("cfg-export-engine")?.value || CFG.export?.engine || "webview2";
+}
+
+// 返回指定导出引擎对应的独立字体配置槽位键名与保存队列键。
+function fontSlotForEngine(engine) {
+  if (engine === "typst") {
+    return {
+      engine: "typst",
+      presetKey: "font_preset_typst",
+      userKey: "user_font_typst",
+      defaultPreset: "songti",
+      saveKey: "output-font-typst",
+    };
+  }
+  return {
+    engine: "webview2",
+    presetKey: "font_preset",
+    userKey: "user_font",
+    defaultPreset: "lxgw",
+    saveKey: "output-font-webview2",
+  };
+}
+
+// 同步双栏开关与提示文案的显示态；自研（Typst）下置灰显示为关，但不改动已保存的 CFG.export.two_column。
+function syncTwoColumnForEngine() {
+  const isTypst = currentExportEngine() === "typst";
+  const chk = $("cfg-twocolumn");
+  if (chk) {
+    if (isTypst) {
+      chk.checked = false;
+      chk.disabled = true;
+    } else {
+      chk.disabled = typeof settingsRecoveryBlocked !== "undefined" ? settingsRecoveryBlocked : false;
+      chk.checked = !!CFG.export?.two_column;
+    }
+  }
+  const pvNote = $("font-preview-note");
+  if (pvNote) pvNote.hidden = !isTypst;
+}
+
+// 异步查询自研（Typst）引擎及主字体状态；使用递增序号令牌丢弃过期响应，避免快速切换引擎后状态错乱。
+let typstHintReqSeq = 0;
+async function refreshTypstEngineHint() {
+  const hint = $("typst-engine-hint");
+  if (!hint) return;
+  if (currentExportEngine() !== "typst") {
+    hint.hidden = true;
+    hint.textContent = "";
+    return;
+  }
+  const my = ++typstHintReqSeq;
+  if (typeof App.CheckTypstStatus !== "function") {
+    hint.hidden = true;
+    return;
+  }
+  try {
+    const st = await App.CheckTypstStatus();
+    if (my !== typstHintReqSeq || currentExportEngine() !== "typst") return;
+    if (st && !st.ok && st.message) {
+      hint.textContent = "Typst 提示：" + st.message;
+      hint.hidden = false;
+    } else {
+      hint.textContent = "";
+      hint.hidden = true;
+    }
+  } catch {
+    if (my === typstHintReqSeq) { hint.hidden = true; hint.textContent = ""; }
+  }
+}
+
+function onExportEngineChanged() {
+  syncTwoColumnForEngine();
+  renderFontOptionsForEngine(currentExportEngine());
+  refreshTypstEngineHint();
+}
 
 // ------------------------------------------------ 中英底色配色（色板 + 实时预览）
 
@@ -1043,7 +1152,7 @@ function syncEnBgRow() {
   const cap = $("enbg-preview-cap");
   if (cap) cap.textContent = on
     ? "实时预览：页面用「中文底色」，英文原文用「英文底色」"
-    : "实时预览：当前为纯译文效果；开启双语对照后将显示英文原文";
+    : "实时预览：当前为纯译文，开启双语后显示原文";
 }
 
 function bindSwatches() {
@@ -1571,22 +1680,34 @@ function startRuleRename(i) {
   });
 }
 
+function syncFontRemoveBtn() {
+  const sel = $("cfg-font");
+  const rem = $("font-remove");
+  if (rem && sel) rem.hidden = FONT_PRESETS[sel.value] !== undefined || !sel.value;
+}
+
+function renderFontOptionsForEngine(engine) {
+  const slot = fontSlotForEngine(engine);
+  const sel = $("cfg-font");
+  if (!sel) return;
+  const list = CFG.user_fonts || [];
+  const builtinEntries = Object.entries(FONT_PRESETS).filter(([, p]) => slot.engine !== "typst" || p.typst);
+  sel.innerHTML = builtinEntries
+    .map(([k, p]) => `<option value="${k}">${p.label}</option>`).join("") +
+    list.map((uf) => `<option value="${esc(uf.internal_name)}">${esc(uf.display_name)}（导入）</option>`).join("");
+  const want = CFG.export?.[slot.userKey] || CFG.export?.[slot.presetKey] || slot.defaultPreset;
+  sel.value = want;
+  if (sel.selectedIndex < 0) sel.value = slot.defaultPreset;
+  syncFontRemoveBtn();
+  updatePreview();
+}
+
 async function loadFontSection() {
   // || []：绑定层万一返回 null（Go nil 切片序列化形态）时不崩，空列表处理
   const list = (await App.FontList()) || [];
   CFG.user_fonts = copySettings(list);
+  renderFontOptionsForEngine(currentExportEngine());
   const sel = $("cfg-font");
-  sel.innerHTML = Object.entries(FONT_PRESETS)
-    .map(([k, p]) => `<option value="${k}">${p.label}</option>`).join("") +
-    list.map((uf) => `<option value="${esc(uf.internal_name)}">${esc(uf.display_name)}（导入）</option>`).join("");
-  sel.value = CFG.export?.user_font || CFG.export?.font_preset || "lxgw";
-  if (sel.selectedIndex < 0) sel.value = "lxgw";
-  const syncRemoveBtn = () => {
-    const rem = $("font-remove");
-    if (rem) rem.hidden = FONT_PRESETS[sel.value] !== undefined || !sel.value;
-  };
-  syncRemoveBtn();
-  updatePreview();
   const imp = $("font-import");
   const rem = $("font-remove");
   if (rem && !rem.dataset.bound) {
@@ -1595,26 +1716,52 @@ async function loadFontSection() {
       const target = sel.value;
       if (!target || FONT_PRESETS[target]) return;
       const uf = (CFG.user_fonts || []).find((u) => u.internal_name === target);
+      const expectedFile = uf?.file_name || "";
       const label = uf ? uf.display_name : target;
       if ((await showModal({
         icon: "bad",
         title: `删除字体「${label}」？`,
-        body: "将从本地字体库移除该导入字体，并恢复为默认正文字体。",
+        body: "将从共用字体库移除该导入字体，并把引用它的导出路线恢复为各自默认字体。",
         buttons: [{ label: "取消", kind: "ghost" }, { label: "删除", kind: "danger" }],
       })) !== 1) return;
       rem.disabled = imp.disabled = sel.disabled = true;
-      // 不传 patch：确保即使前序选字体操作失败未改变 settingsConfirmed，也不会被 changedSettings 判定为无变更而跳过删除
-      queueSettingsAction("output-font", async () => {
+      // 携带预期物理文件名交后端同事务核对身份；删除后同步更新两槽状态与保存基线。
+      queueSettingsAction("output-font-remove", async () => {
         try {
-          const next = await App.FontRemove(target);
+          const next = typeof App.FontRemoveChecked === "function"
+            ? await App.FontRemoveChecked(target, expectedFile)
+            : await App.FontRemove(target);
+          const persistedExport = {
+            font_preset: next.export?.font_preset || "lxgw",
+            user_font: next.export?.user_font || "",
+            font_preset_typst: next.export?.font_preset_typst || "songti",
+            user_font_typst: next.export?.user_font_typst || "",
+          };
           CFG.user_fonts = copySettings(next.user_fonts || []);
-          CFG.export.font_preset = next.export?.font_preset || "lxgw";
-          CFG.export.user_font = next.export?.user_font || "";
-          await loadFontSection();
+          // 先清理指向已删除字体的槽位任务，再按槽位仅刷新无未保存草稿的字段，保留另一槽位的待保存草稿。
+          for (const [sec, presetKey, userKey] of [
+            ["output-font-webview2", "font_preset", "user_font"],
+            ["output-font-typst", "font_preset_typst", "user_font_typst"],
+          ]) {
+            const stale = settingsJobs.get(sec);
+            const targetUser = stale?.patch?.export ? stale.patch.export[userKey] : stale?.userFont;
+            if (stale && targetUser === target) {
+              clearTimeout(stale.timer);
+              settingsJobs.delete(sec);
+              settingsState(sec, "idle");
+            }
+            if (!settingsJobs.has(sec)) {
+              CFG.export[presetKey] = persistedExport[presetKey];
+              CFG.export[userKey] = persistedExport[userKey];
+            }
+          }
+          renderFontOptionsForEngine(currentExportEngine());
+          refreshTypstEngineHint();
           localLog("info", `已删除字体：${label}`);
-          return { export: { font_preset: CFG.export.font_preset, user_font: CFG.export.user_font } };
+          // 返回后端实际落盘的基线（不含仍挂在待保存队列中的另一槽位草稿），确保后续 flushSettings 能提交草稿。
+          return { export: persistedExport };
         } finally {
-          rem.disabled = imp.disabled = sel.disabled = false;
+          rem.disabled = imp.disabled = sel.disabled = Boolean(typeof settingsRecoveryBlocked !== "undefined" && settingsRecoveryBlocked);
         }
       });
     });
@@ -1622,6 +1769,8 @@ async function loadFontSection() {
   if (imp.dataset.bound) return;
   imp.dataset.bound = "1";
   imp.addEventListener("click", async () => {
+    // 在打开文件选择框之前先锁定目标槽位，防止选择期间切换引擎写错槽位。
+    const targetSlot = fontSlotForEngine(currentExportEngine());
     let f = "";
     try {
       f = await App.PickFontFile();
@@ -1630,33 +1779,54 @@ async function loadFontSection() {
       return;
     }
     if (!f) return;
-    // 保持导入任务入队顺序：字体切换不得覆盖尚未执行完成的导入动作
     imp.disabled = sel.disabled = true;
     if (rem) rem.disabled = true;
     let uf = null;
-    queueSettingsAction("output-font", async () => {
+    queueSettingsAction(targetSlot.saveKey, async () => {
       try {
-        if (uf && !((await App.FontList()) || []).some(f => f.internal_name === uf.internal_name && f.file_name === uf.file_name)) uf = null;
+        if (uf && !((await App.FontList()) || []).some(item => item.internal_name === uf.internal_name && item.file_name === uf.file_name)) uf = null;
         uf ||= await App.FontAdd(f);
-        await App.SetFontPreset("custom", uf.internal_name);
-        if (!settingsJobs.has("output-font")) { CFG.export.font_preset = "custom"; CFG.export.user_font = uf.internal_name; }
-        await loadFontSection();
+        if (settingsActiveJob?.section === targetSlot.saveKey) settingsActiveJob.userFont = uf.internal_name;
+        const next = typeof App.SetFontPresetForEngine === "function"
+          ? await App.SetFontPresetForEngine(targetSlot.engine, "custom", uf.internal_name, uf.file_name)
+          : (await App.SetFontPreset("custom", uf.internal_name), null);
+        if (next && next.user_fonts) CFG.user_fonts = copySettings(next.user_fonts);
+        else CFG.user_fonts = copySettings((await App.FontList()) || []);
+        if (!settingsJobs.has(targetSlot.saveKey)) {
+          CFG.export[targetSlot.presetKey] = "custom";
+          CFG.export[targetSlot.userKey] = uf.internal_name;
+        }
+        renderFontOptionsForEngine(currentExportEngine());
+        refreshTypstEngineHint();
         localLog("info", `已导入字体：${uf.display_name}`);
-        return {export:{font_preset:"custom", user_font:uf.internal_name}};
+        return { export: { [targetSlot.presetKey]: "custom", [targetSlot.userKey]: uf.internal_name } };
       } finally {
-        imp.disabled = sel.disabled = false;
-        if (rem) rem.disabled = false;
+        const blocked = Boolean(typeof settingsRecoveryBlocked !== "undefined" && settingsRecoveryBlocked);
+        imp.disabled = sel.disabled = blocked;
+        if (rem) rem.disabled = blocked;
       }
     });
   });
   sel.addEventListener("change", async () => {
+    const slot = fontSlotForEngine(currentExportEngine());
     const v = sel.value;
     try {
       const preset = FONT_PRESETS[v] ? v : "custom", user = FONT_PRESETS[v] ? "" : v;
-      CFG.export.font_preset = preset; CFG.export.user_font = user;
-      syncRemoveBtn();
+      const expectedFile = user ? ((CFG.user_fonts || []).find((u) => u.internal_name === user)?.file_name || "") : "";
+      CFG.export[slot.presetKey] = preset;
+      CFG.export[slot.userKey] = user;
+      syncFontRemoveBtn();
       updatePreview();
-      queueSettingsAction("output-font", () => App.SetFontPreset(preset, user), {export:{font_preset:preset, user_font:user}});
+      const patch = { export: { [slot.presetKey]: preset, [slot.userKey]: user } };
+      queueSettingsAction(slot.saveKey, async () => {
+        if (typeof App.SetFontPresetForEngine === "function") {
+          await App.SetFontPresetForEngine(slot.engine, preset, user, expectedFile);
+        } else {
+          await App.SetFontPreset(preset, user);
+        }
+        refreshTypstEngineHint();
+        return patch;
+      }, patch);
     } catch (e) {
       localLog("error", "切换字体失败：" + e);
     }
@@ -1678,7 +1848,8 @@ const previewFaces = new Map();
 async function updatePreview() {
   const mine = ++previewVersion;
   const v = $("cfg-font").value, hint = $("font-preview-status");
-  const fallback = FONT_PRESETS.lxgw.stack;
+  const slot = fontSlotForEngine(currentExportEngine());
+  const fallback = (FONT_PRESETS[slot.defaultPreset] || FONT_PRESETS.lxgw).stack;
   hint.textContent = "";
   if (FONT_PRESETS[v]) {
     $("font-preview").style.fontFamily = FONT_PRESETS[v].stack;

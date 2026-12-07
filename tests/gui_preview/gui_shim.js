@@ -76,7 +76,12 @@ const MOCK_CFG = {
   glossary: [
     { en: "Schrödinger equation", zh: "薛定谔方程" },
   ],
-  export: { engine: "webview2", bilingual: false, toc: false, two_column: false, user_font: "", output_dir: "" },
+  export: {
+    engine: "webview2", bilingual: false, toc: false, two_column: false,
+    font_preset: "lxgw", user_font: "",
+    font_preset_typst: "songti", user_font_typst: "",
+    output_dir: "",
+  },
   translate: { skip_references: true },
   repair: { spelling: true },
   user_fonts: [],
@@ -126,17 +131,76 @@ const mockApp = {
     mockState.calls.push({method:"retry",id});
     const t = TASKS.find((x) => x.id === id);
     if (!t) return null;
+    const isDedicated = Boolean(t.retry_only_export);
+    if (isDedicated && !t.retry_override) {
+      throw new Error("专用重导任务缺少原有效导出选项快照，无法重新排队，不会重新触发解析和翻译");
+    }
+    if (isDedicated && t.status === "完成" && !t.retry_snapshot) {
+      throw new Error("该 WebView2 重导任务已完成且快照已清理，如需再次导出请重新发起排版");
+    }
     t.status = "等待";
-    t.stage = "重新排队";
+    t.stage = isDedicated ? "重新排队（WebView2 重导）" : "重新排队";
     t.err = "";
     t.done = 0;
     t.total = 0;
     t.failed = 0;
     t.out_pdf = "";
     t.zh_md = "";
-    t.work_dir = "";
+    t.export_report = undefined;
+    t.can_retry_webview2 = false;
+    t.retry_webview2_why = "";
+    t.retried_to_task_id = "";
+    if (isDedicated) {
+      t.export_engine = "webview2";
+      t.retry_override = {...cloneMock(t.retry_override), engine: "webview2"};
+    } else {
+      t.work_dir = "";
+      t.export_engine = "";
+      t.export_options = undefined;
+      t.retry_override = undefined;
+      t.retry_only_export = false;
+    }
     t.attempt = (t.attempt || 0) + 1;
     return cloneMock(t);
+  },
+  QueueRetryWithWebView2: async (id) => {
+    mockState.calls.push({method:"retry-webview2",id});
+    await waitMock();
+    if (mockState.corrupt) throw new Error("请先恢复配置，再发起重导");
+    if (mockState.webview2Unavailable) throw new Error("当前系统缺少可用的 WebView2 Runtime，无法用 WebView2 重新导出");
+    const src = TASKS.find((x) => x.id === id);
+    if (!src) throw new Error("未找到失败任务 " + id);
+    if (src.status !== "失败" || !src.can_retry_webview2) {
+      throw new Error(src.retry_webview2_why || "该任务当前不满足用 WebView2 重新导出的条件");
+    }
+    if (src.retried_to_task_id) {
+      const existing = TASKS.find((x) => x.id === src.retried_to_task_id);
+      if (existing && existing.status !== "完成" && existing.status !== "失败") {
+        throw new Error("已存在进行中或排队中的 WebView2 重导任务，请勿重复点击");
+      }
+    }
+    const ov = cloneMock(src.export_options || { engine: "typst", font_preset: "songti", two_column: false });
+    ov.engine = "webview2";
+    const created = {
+      id: "TWV" + Date.now() + "_" + TASKS.length,
+      code: src.code,
+      kind: src.kind,
+      mode: src.mode || "export",
+      source_lang: src.source_lang || "zh",
+      source_path: src.source_path,
+      work_dir: src.work_dir || "",
+      status: "等待",
+      stage: "待开始（WebView2 重导）",
+      done: 0, total: 0, failed: 0, refs_kept: 0,
+      out_pdf: "", zh_md: "", err: "",
+      export_engine: "webview2",
+      retry_from_task_id: src.id,
+      retry_override: ov,
+      retry_only_export: true,
+    };
+    src.retried_to_task_id = created.id;
+    TASKS.push(created);
+    return cloneMock(created);
   },
   QueueRemove: async (id) => {
     const idx = TASKS.findIndex((t) => t.id === id);
@@ -229,27 +293,63 @@ const mockApp = {
   QueuePauseNow: async () => { mockState.calls.push({method:"pauseNow"}); },
   QueueStartOne: async () => true,
   FontList: async () => FONTNULL ? null : cloneMock(MOCK_CFG.user_fonts),
-  FontAdd: async () => {
-    mockState.calls.push({method:"font-import"}); await waitMock();
+  FontAdd: async (pickedPath) => {
+    mockState.calls.push({method:"font-import", path: pickedPath}); await waitMock();
     if (mockState.failSaves) throw new Error("模拟字体写入失败");
-    const uf={internal_name:"MockFont",display_name:"Mock Font",file_name:"mock.ttf"};
+    const seq = (MOCK_CFG.user_fonts || []).length;
+    const uf = typeof mockState.nextFont === "function"
+      ? cloneMock(mockState.nextFont(pickedPath, seq))
+      : seq === 0
+        ? {internal_name:"MockFont",display_name:"Mock Font",file_name:"mock.ttf"}
+        : {internal_name:"MockFont" + (seq + 1),display_name:"Mock Font " + (seq + 1),file_name:"mock" + (seq + 1) + ".ttf"};
     MOCK_CFG.user_fonts.push(uf);
     sessionStorage.setItem("literature-settings-mock",JSON.stringify(MOCK_CFG));
     return cloneMock(uf);
   },
-  SetFontPreset: async (preset,uf) => { if (mockState.failSaves) throw new Error("模拟字体保存失败"); await mockApp.UpdateSettings({export:{font_preset:preset,user_font:uf}}); },
-  FontRemove: async (internalName) => {
-    mockState.calls.push({method:"font-remove",internalName}); await waitMock();
-    if (mockState.failSaves) throw new Error("模拟删除字体失败");
+  SetFontPreset: async (preset,uf) => { await mockApp.SetFontPresetForEngine("webview2", preset, uf, ""); },
+  SetFontPresetForEngine: async (engine, preset, uf, expectedFile) => {
+    mockState.calls.push({method:"font-preset", engine, preset, uf, expectedFile});
+    await waitMock();
+    if (mockState.failSaves || mockState.corrupt) throw new Error("模拟字体保存失败");
+    if (preset === "custom" && uf) {
+      const live = (MOCK_CFG.user_fonts || []).find(f => f.internal_name === uf);
+      if (!live) throw new Error("导入字体不存在：" + uf);
+      if (expectedFile && live.file_name !== expectedFile) {
+        throw new Error(`字体 ${uf} 的文件身份已变化（预期 ${expectedFile}，当前 ${live.file_name}）`);
+      }
+    }
+    const patch = engine === "typst"
+      ? {export:{font_preset_typst:preset, user_font_typst:uf}}
+      : {export:{font_preset:preset, user_font:uf}};
+    return await mockApp.UpdateSettings(patch);
+  },
+  CheckTypstStatus: async () => {
+    mockState.calls.push({method:"check-typst"});
+    if (typeof mockState.typstStatus === "function") return cloneMock(await mockState.typstStatus(cloneMock(MOCK_CFG)));
+    return cloneMock(mockState.typstStatus || {ok:true, message:""});
+  },
+  FontRemove: async (internalName) => mockApp.FontRemoveChecked(internalName, ""),
+  FontRemoveChecked: async (internalName, expectedFile) => {
+    mockState.calls.push({method:"font-remove",internalName,expectedFile}); await waitMock();
+    if (mockState.failSaves || mockState.corrupt) throw new Error("模拟删除字体失败");
+    const live = (MOCK_CFG.user_fonts || []).find(f => f.internal_name === internalName);
+    if (!live) throw new Error("未找到字体：" + internalName);
+    if (expectedFile && live.file_name !== expectedFile) {
+      throw new Error(`字体 ${internalName} 的文件身份已变化（预期 ${expectedFile}，当前 ${live.file_name}）`);
+    }
     MOCK_CFG.user_fonts = (MOCK_CFG.user_fonts || []).filter(f => f.internal_name !== internalName);
     if (MOCK_CFG.export.user_font === internalName) {
       MOCK_CFG.export.user_font = "";
       MOCK_CFG.export.font_preset = "lxgw";
     }
+    if (MOCK_CFG.export.user_font_typst === internalName) {
+      MOCK_CFG.export.user_font_typst = "";
+      MOCK_CFG.export.font_preset_typst = "songti";
+    }
     sessionStorage.setItem("literature-settings-mock",JSON.stringify(MOCK_CFG));
     return cloneMock(MOCK_CFG);
   },
-  PickFontFile: async () => "mock.ttf",
+  PickFontFile: async () => typeof mockState.pickFontFile === "function" ? await mockState.pickFontFile() : "mock.ttf",
   PickDirectory: async () => mockState.pickedDir ?? "D:" + _bs + "Demo" + _bs + "CustomLibrary",
   FrontendReady: async () => {mockState.ready=true;},
   FinishSettingsClose: async (discardQueue) => {

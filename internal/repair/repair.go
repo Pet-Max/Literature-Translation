@@ -135,7 +135,7 @@ func normalizeStructureWithStats(md string, st *Stats) string {
 	}
 	text := fenceRe.ReplaceAllStringFunc(md, keep)
 	text = codeSpanRe.ReplaceAllStringFunc(text, keep)
-	text = tablesToMarkdown(text, st)
+	text = tablesToMarkdown(text, st, prot)
 	text = eqToMath(text, st)
 	text = unwrapProseSupSub(text, st)
 	return unfreeze(text, prot)

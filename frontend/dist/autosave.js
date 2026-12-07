@@ -59,13 +59,19 @@ function initSettingsBaseline() {
   sidebarServiceConfig = copySettings({mineru: CFG.mineru, llm: CFG.llm});
   settingsConfirmed = copySettings(CFG);
   settingsConfirmed.glossary_rows = copySettings(CFG.glossary);
+  const curEngine = CFG.export?.engine || "webview2";
   for (const [id, [, path]] of Object.entries(settingsFields)) {
+    // 自研（Typst）下双栏开关强制显示为关并置灰，禁止从 DOM 回写覆盖真实基线。
+    if (id === "cfg-twocolumn" && curEngine === "typst") continue;
     const [group, key] = path.split(".");
     settingsConfirmed[group][key] = settingsFieldValue(id);
   }
-  const font = $("cfg-font").value;
-  settingsConfirmed.export.font_preset = FONT_PRESETS[font] ? font : "custom";
-  settingsConfirmed.export.user_font = FONT_PRESETS[font] ? "" : font;
+  settingsConfirmed.export.two_column = !!CFG.export?.two_column;
+  // 按两个字体槽位分别登记基线，避免把当前下拉误写入 WebView2 槽位。
+  settingsConfirmed.export.font_preset = CFG.export?.font_preset || "lxgw";
+  settingsConfirmed.export.user_font = CFG.export?.user_font || "";
+  settingsConfirmed.export.font_preset_typst = CFG.export?.font_preset_typst || "songti";
+  settingsConfirmed.export.user_font_typst = CFG.export?.user_font_typst || "";
   // 英文/中文底色走色板手动保存（不在 settingsFields 通用绑定里），基线仍需登记以去重
   settingsConfirmed.export.enbg = CFG.export?.enbg || "paper";
   settingsConfirmed.export.zhbg = CFG.export?.zhbg || "paper";
@@ -106,8 +112,17 @@ function renderSidebarStatus() {
   dot.setAttribute("aria-hidden", "true");
   sb.append(dot, document.createTextNode(" " + label));
 }
+function isOutputFontSection(section) {
+  return section === "output-font" || section.startsWith("output-font-");
+}
+function outputSectionLabel(section) {
+  if (section === "output-font-typst") return "Typst 字体";
+  if (section === "output-font-remove") return "删除字体";
+  if (isOutputFontSection(section)) return "字体";
+  return "归档目录";
+}
 function settingsState(section, state, message = "") {
-  const card = section === "output-font" ? "output" : section;
+  const card = isOutputFontSection(section) ? "output" : section;
   const el = $("save-" + card);
   if (!el) return;
   // 若当前卡片内仍有输入法组合输入未上屏，完成态写入不立即弹出「已保存」提示。
@@ -120,21 +135,21 @@ function settingsState(section, state, message = "") {
   else if (state === "fading") settingsStatusTimers.set(section, setTimeout(() => settingsState(section, "idle"), 500));
   let states = [{section, state, message}];
   if (card === "output") {
-    // 字体与归档目录各自独立落盘，但在输出卡片右上角共享同一处状态指示。
+    // 字体（两槽独立键）与归档目录各自独立落盘，在输出卡片右上角共享同一处状态指示。
     outputSaveStates.set(section, states[0]);
     states = [...outputSaveStates.values()];
   }
   let display = ["error", "saving", "saved", "fading"].find(value => states.some(s => s.state === value)) || "idle";
   if (["saved", "fading"].includes(display) && composing) display = "idle";
   const failures = states.filter(s => s.state === "error");
-  const errorText = failures.map(s => (card === "output" ? (s.section === "output-font" ? "字体：" : "归档目录：") : "") + s.message).join("；");
+  const errorText = failures.map(s => (card === "output" ? outputSectionLabel(s.section) + "：" : "") + s.message).join("；");
   el.className = "autosave-state " + display;
   const label = display === "error" ? "! 保存失败：" + errorText : display === "saving" ? "◌ 保存中…" : ["saved", "fading"].includes(display) ? "✓ 已保存" : "";
   if (el.textContent !== label) el.replaceChildren(document.createTextNode(label));
   for (const failure of failures) {
     const b = document.createElement("button"); b.className = "btn ghost-sm";
     b.disabled = settingsRecoveryBlocked || (failure.section === "rules" && ruleWritePending);
-    b.textContent = failures.length > 1 ? (failure.section === "output-font" ? "重试字体" : "重试归档目录") : "重试";
+    b.textContent = failures.length > 1 ? "重试" + outputSectionLabel(failure.section) : "重试";
     b.addEventListener("click", () => { if (b.disabled || settingsRecoveryBlocked || (failure.section === "rules" && ruleWritePending)) return; const j = settingsJobs.get(failure.section); if (j) { j.error = null; j.ready = true; settingsState(failure.section, "saving"); drainSettings(); } });
     el.appendChild(b);
     if (failure.section === "rules" && (ruleEditConflicts.size > 0 || isRuleConflictError(failure.message))) {
@@ -353,10 +368,15 @@ function bindAutosave() {
     const text = el.tagName === "INPUT" && el.type !== "checkbox";
     const update = (immediate = false) => {
       if (!settingsReady || settingsComposing.has(el)) return;
+      // 自研（Typst）下双栏置灰且不参与写盘，避免误把显示态 false 写进配置或补丁。
+      if (id === "cfg-twocolumn" && (el.disabled || (CFG.export?.engine || "webview2") === "typst")) return;
       const value = settingsFieldValue(id);
       const [group, key] = path.split(".");
       CFG[group][key] = value;
       queueSettings(section, { [group]: { [key]: value } }, text && !immediate ? 600 : 0);
+      if (id === "cfg-export-engine" && typeof onExportEngineChanged === "function") {
+        onExportEngineChanged();
+      }
     };
     if (text) {
       el.addEventListener("compositionstart", () => settingsComposing.add(el));
@@ -594,6 +614,7 @@ async function checkConfigRecovery() {
   panel.hidden = state.ready;
   $("config-recovery-message").textContent = state.message || "";
   for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button:not(.info-tip, #btn-fetch-models)')) el.disabled = settingsRecoveryBlocked;
+  if (typeof syncTwoColumnForEngine === "function") syncTwoColumnForEngine();
   syncRuleControls();
   modelPicker.setRecoveryBlocked(settingsRecoveryBlocked);
   panel.querySelector('[data-recover="restore_backup"]').disabled = !state.has_backup;

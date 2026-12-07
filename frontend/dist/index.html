@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'">
 <title>Literature Translation</title>
-<link rel="stylesheet" href="./styles.css?v=1.5.1">
+<link rel="stylesheet" href="./styles.css?v=1.6.0">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">
@@ -93,7 +93,7 @@
     <!-- ============ 视图：设置 ============ -->
     <section class="view" id="view-settings">
       <div class="view-title">设置</div>
-      <div class="view-desc">设置改动自动保存，对后续启动的任务生效；凭据仅保存在本机。</div>
+      <div class="view-desc">设置改动自动保存，仅对之后启动的任务生效，凭据只保存在本机</div>
 
       <div class="set-card" id="config-recovery" role="alert" hidden>
         <h3>配置需要恢复</h3>
@@ -105,11 +105,11 @@
         </div>
       </div>
       <div class="set-card" data-section="service">
-        <h3><span class="card-title-group">服务连接<button type="button" class="info-tip" data-tip="MinerU 解析与翻译模型的凭据和参数。凭据框右侧图标可测试连通性" aria-label="服务连接说明"></button></span></h3>
+        <h3><span class="card-title-group">服务连接<button type="button" class="info-tip" data-tip="配置解析与翻译接口，右侧图标可测连通" aria-label="服务连接说明"></button></span></h3>
         <div class="card-sublink"><a class="mini-link" id="mineru-link" href="https://mineru.net/apiManage/token">前往 MinerU API 管理 ↗</a></div>
         <div class="fgrid">
           <label for="cfg-mineru-token">API Token</label><div class="conn-wrap overflow-field"><input class="in mono has-eye" type="password" id="cfg-mineru-token" placeholder="mineru.net「API 管理」页生成"><button type="button" class="eye-btn" data-toggle-pw="cfg-mineru-token" title="显示/隐藏 Token" aria-label="显示或隐藏 API Token" aria-pressed="false"></button><button class="conn-dot idle" data-conn="mineru" title="测试连接" aria-label="测试 MinerU 连接"><svg class="ecg" viewBox="0 0 20 20" aria-hidden="true"><path d="M1.5 10H5.9L7.5 6.4L10.1 13.9L11.7 10H18.5"/></svg></button></div>
-          <span class="fgrid-label"><label for="cfg-mineru-mode">解析模式</label><button type="button" class="info-tip" data-tip="PDF 使用 MinerU 的默认语言设置" aria-label="解析模式说明"></button></span><div><select class="in f-ctrl-md" id="cfg-mineru-mode">
+          <label for="cfg-mineru-mode">解析模式</label><div><select class="in f-ctrl-md" id="cfg-mineru-mode">
             <option value="vlm">精准解析（VLM，公式表格更准）</option>
             <option value="pipeline">快速解析（pipeline，文本层优先）</option>
           </select></div>
@@ -142,7 +142,7 @@
       </div>
 
       <div class="set-card" data-section="rules">
-        <h3><span class="card-title-group">翻译规则<button type="button" class="info-tip" data-tip="编辑会自动存为草稿，点「应用到新任务」才会影响之后启动的任务" aria-label="翻译规则说明"></button></span></h3>
+        <h3><span class="card-title-group">翻译规则<button type="button" class="info-tip" data-tip="修改自动存为草稿，点「应用到新任务」后对新任务生效" aria-label="翻译规则说明"></button></span></h3>
         <div class="rule-list" id="rule-list"></div>
         <div class="rule-toolbar">
           <button class="btn ghost-sm" id="btn-rule-add">＋ 新建预设</button>
@@ -151,22 +151,24 @@
       </div>
 
       <div class="set-card" data-section="glossary">
-        <h3><span class="card-title-group">术语表<button type="button" class="info-tip" data-tip="原文术语 → 统一译名。随每段翻译指令下发，保证全篇译名一致" aria-label="术语表说明"></button></span></h3>
+        <h3><span class="card-title-group">术语表<button type="button" class="info-tip" data-tip="指定原文对应译名，保持全篇译法统一" aria-label="术语表说明"></button></span></h3>
         <div class="glossary" id="glossary-box"></div>
         <button class="btn ghost-sm g-add" id="g-add" style="margin-top:10px">＋ 添加术语</button>
         <button class="btn ghost-sm" id="g-reset" style="margin-top:10px;margin-left:8px" title="清除全部术语，还原为出厂示例">恢复默认</button>
       </div>
 
       <div class="set-card" data-section="layout">
-        <h3><span class="card-title-group">排版选项<button type="button" class="info-tip" data-tip="译文版面样式、配色与解析损伤修复设置" aria-label="排版选项说明"></button></span></h3>
+        <h3><span class="card-title-group">排版选项<button type="button" class="info-tip" data-tip="控制版面样式与配色，以及损伤修复" aria-label="排版选项说明"></button></span></h3>
         <div class="fgrid">
-          <span class="fgrid-label"><label for="cfg-export-engine">导出方式</label><button type="button" class="info-tip" data-tip="优先用系统自带的 WebView2，结束自动清理进程。仅导出异常时再切本机 Edge 或 Chrome" aria-label="导出方式说明"></button></span><div><select class="in f-ctrl-md" id="cfg-export-engine">
+          <span class="fgrid-label"><label for="cfg-export-engine">导出方式</label><button type="button" class="info-tip" data-tip="WebView2 支持双栏与霞鹜文楷，公式兼容性更强，Typst 更快但仅支持单栏，若公式报错可改用 WebView2，异常时再用兼容模式" aria-label="导出方式说明"></button></span><div><select class="in f-ctrl-md" id="cfg-export-engine">
             <option value="webview2">WebView2（推荐）</option>
+            <option value="typst">Typst</option>
             <option value="legacy">Edge / Chrome 兼容</option>
           </select></div>
         </div>
+        <div id="typst-engine-hint" class="card-hint" role="status" aria-live="polite" hidden></div>
         <div class="zhbg-row">
-          <span class="t-name">中文底色</span><button type="button" class="info-tip" data-tip="页面颜色与文字颜色，正文、标题、目录一起变" aria-label="中文底色说明"></button>
+          <span class="t-name">中文底色</span><button type="button" class="info-tip" data-tip="调整页面与文字颜色，正文标题目录同步生效" aria-label="中文底色说明"></button>
         </div>
         <div class="swatches" id="zhbg-swatches"></div>
         <div class="toggle-row">
@@ -192,7 +194,7 @@
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-twocolumn"><i></i></span>
-          <label for="cfg-twocolumn" class="t-name">双栏排版</label><button type="button" class="info-tip" data-tip="接近期刊观感，公式多时建议关闭" aria-label="双栏排版说明"></button>
+          <label for="cfg-twocolumn" class="t-name">双栏排版</label><button type="button" class="info-tip" data-tip="双栏接近期刊观感，长公式或宽表较多时建议关闭，Typst 模式下自动按单栏导出，切回其他导出方式后恢复" aria-label="双栏排版说明"></button>
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-skiprefs"><i></i></span>
@@ -200,16 +202,16 @@
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-repair"><i></i></span>
-          <label for="cfg-repair" class="t-name">拼写校准</label><button type="button" class="info-tip" data-tip="用原 PDF 词表修复解析损伤（推荐开启）" aria-label="拼写校准说明"></button>
+          <label for="cfg-repair" class="t-name">拼写校准</label><button type="button" class="info-tip" data-tip="用原 PDF 词表修复解析损伤，推荐开启" aria-label="拼写校准说明"></button>
         </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-repair-symbols"><i></i></span>
-          <label for="cfg-repair-symbols" class="t-name">符号修复</label><button type="button" class="info-tip" data-tip="修复 |00⟩、公式箭头等符号级损伤（推荐开启）" aria-label="符号修复说明"></button>
+          <label for="cfg-repair-symbols" class="t-name">符号修复</label><button type="button" class="info-tip" data-tip="修复 |00⟩ 与箭头等符号损伤，推荐开启" aria-label="符号修复说明"></button>
         </div>
       </div>
 
       <div class="set-card" data-section="output">
-        <h3><span class="card-title-group">输出<button type="button" class="info-tip" data-tip="译文 PDF 的正文字体（下方预览）与归档目录" aria-label="输出说明"></button></span></h3>
+        <h3><span class="card-title-group">输出<button type="button" class="info-tip" data-tip="设置正文字体与归档目录，下方可预览" aria-label="输出说明"></button></span></h3>
         <div class="fgrid">
           <label for="cfg-font">正文字体</label><div class="inline-btns">
             <select class="in f-ctrl-md" id="cfg-font"></select>
@@ -223,6 +225,7 @@
           </div>
         </div>
         <div id="font-preview-status" class="card-hint" role="status" aria-live="polite"></div>
+        <div id="font-preview-note" class="card-hint" hidden>预览仅供参考，以 Typst 导出结果为准</div>
         <div class="preview-block" id="font-preview">
           <div class="pv-line">预览：中英文混排 A different language is a different vision of life，公式 <span class="tex" data-tex="f(x)=\sum_{i=1}^{n} w_i x_i+b">f(x)=\sum_{i=1}^{n} w_i x_i+b</span> 与 <span class="tex" data-tex="\frac{\partial u}{\partial t}">\frac{\partial u}{\partial t}</span></div>
           <div class="pv-line b">粗体：中文粗体检验 · <span class="tex" data-tex="A\boldsymbol{x}=\boldsymbol{b},\ \omega=2\pi f">A\boldsymbol{x}=\boldsymbol{b},\ \omega=2\pi f</span></div>
@@ -273,7 +276,7 @@
 </div>
 <div class="ui-tooltip" id="ui-tooltip" role="tooltip" hidden></div>
 <script defer src="/assets/katex/katex.min.js"></script>
-<script src="/main.js?v=1.5.1"></script>
-<script src="/autosave.js?v=1.5.1"></script>
+<script src="/main.js?v=1.6.0"></script>
+<script src="/autosave.js?v=1.6.0"></script>
 </body>
 </html>
