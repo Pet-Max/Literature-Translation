@@ -218,8 +218,6 @@ func stripQuotePrefixDepth(s string, maxDepth int) string {
 	return strings.Join(lines, "\n")
 }
 
-var pairMarkerRe = regexp.MustCompile("(?m)^[ \\t]*(?:" + regexp.QuoteMeta(markdownmeta.BilingualStart) + "|" + regexp.QuoteMeta(markdownmeta.BilingualEnd) + ")[ \\t]*\\r?$")
-
 // freezeMarkdown 单趟扫描 Markdown：跳过完整代码区（0–3 空格缩进围栏、引用块围栏、
 // 4 空格/Tab 缩进代码块、CommonMark 行内反引号），冻结顶层数学公式（$$…$$、$…$、\[…\]、\(…\)）、
 // freezeMarkdown 扫描并冻结行内代码、公式（含 $$…$$、$…$、\[…\]、\(…\) 与独立数学环境）、
@@ -292,15 +290,16 @@ func freezeMarkdownOpts(md string, add, freezeSpan func(string) string, pairKeys
 		listCol := curListCol()
 
 		// 1. 双语范围标记（需处于非缩进代码状态下：既非延续缩进代码，也非相对容器 >=4 缩进）
-		if qDepth == 0 && indentCols <= 3 && !inIndentedCode && !(listCol > 0 && indentCols >= listCol+4) && pairMarkerRe.MatchString(lineNoNL) {
-			marker := strings.TrimSpace(lineNoNL)
-			key := freezeSpan(marker)
-			pairKeys[key] = marker
-			out.WriteString("\n\n" + key + "\n\n")
-			i = nextLine
-			afterBlank = true
-			listColStack = nil
-			continue
+		if qDepth == 0 && indentCols <= 3 && !inIndentedCode && !(listCol > 0 && indentCols >= listCol+4) {
+			if marker := strings.TrimRight(trimmed, " \t"); marker == markdownmeta.BilingualStart || marker == markdownmeta.BilingualEnd {
+				key := freezeSpan(marker)
+				pairKeys[key] = marker
+				out.WriteString("\n\n" + key + "\n\n")
+				i = nextLine
+				afterBlank = true
+				listColStack = nil
+				continue
+			}
 		}
 
 		// 非空行缩进回退到外层列表内容列时逐层弹栈（保留外层列表缩进）

@@ -551,3 +551,65 @@ func TestDocumentStructureAndFenceHardening(t *testing.T) {
 		t.Errorf("CRLF multiline codespan collectPlain = %q, want %q", got, "a b")
 	}
 }
+
+func TestFastPathPlainTextAndCaptionEquivalence(t *testing.T) {
+	doc := Parse("hello $x$", Options{NoCoverTitle: true})
+
+	var b1 strings.Builder
+	doc.collectPlainText(&b1, "", true)
+	if b1.String() != "" {
+		t.Fatalf("empty input = %q, want empty", b1.String())
+	}
+
+	var b2 strings.Builder
+	doc.collectPlainText(&b2, `a \&amp; b &lt; \!`, true)
+	if got, want := b2.String(), `a &amp; b < !`; got != want {
+		t.Fatalf("decoded fast path = %q, want %q", got, want)
+	}
+
+	var b3 strings.Builder
+	doc.collectPlainText(&b3, `a \&amp; b`, false)
+	if got, want := b3.String(), `a \&amp; b`; got != want {
+		t.Fatalf("raw fast path = %q, want %q", got, want)
+	}
+
+	var b4 strings.Builder
+	doc.collectPlainText(&b4, "val ⟦M1⟧ &amp; end", true)
+	if got, want := b4.String(), "val x & end"; got != want {
+		t.Fatalf("placeholder path = %q, want %q", got, want)
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"fig 1: demo", true},
+		{"FIG. 2 overview", true},
+		{"Figure A-1 spectrum", true},
+		{"图 3 结果", true},
+		{"图1 概览", true},
+		{"  figure (a) sub", true},
+		{"see fig 1", false},
+		{"", false},
+	} {
+		if got := IsFigureCaptionText(tc.in); got != tc.want {
+			t.Errorf("IsFigureCaptionText(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"table 1 summary", true},
+		{"TABLE II metrics", true},
+		{"表 2 对比", true},
+		{"表A-1 参数", true},
+		{"see table 1", false},
+		{"", false},
+	} {
+		if got := IsTableCaptionText(tc.in); got != tc.want {
+			t.Errorf("IsTableCaptionText(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}

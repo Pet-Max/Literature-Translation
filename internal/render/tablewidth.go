@@ -3,6 +3,7 @@ package render
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"literature-translation/internal/markdownmeta"
@@ -439,8 +440,11 @@ func precheckMarkdownTableBudget(src []byte) ([]byte, TableAudit) {
 			if !sparseBudget.Take(24 + 2*len(bq1)) {
 				return false
 			}
+			var numBuf [24]byte
 			out.Write(bq1)
-			fmt.Fprintf(&out, "R%d: ", rowIdx)
+			out.WriteByte('R')
+			out.Write(strconv.AppendInt(numBuf[:0], int64(rowIdx), 10))
+			out.WriteString(": ")
 			if len(cells) == 0 {
 				out.WriteString("(empty)")
 			}
@@ -455,7 +459,11 @@ func precheckMarkdownTableBudget(src []byte) ([]byte, TableAudit) {
 				if pos > 0 {
 					out.WriteString(" ; ")
 				}
-				fmt.Fprintf(&out, "C%d%s=%s", c.col, label, c.text)
+				out.WriteByte('C')
+				out.Write(strconv.AppendInt(numBuf[:0], int64(c.col), 10))
+				out.WriteString(label)
+				out.WriteByte('=')
+				out.WriteString(c.text)
 			}
 			return true
 		}

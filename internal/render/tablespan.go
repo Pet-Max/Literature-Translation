@@ -211,7 +211,7 @@ func separateLitTableMetadataComments(src []byte) []byte {
 }
 
 func bytesContainsLitTable(b []byte) bool {
-	return strings.Contains(string(b), "lit-table:")
+	return bytes.Contains(b, []byte("lit-table:"))
 }
 
 func hasListMarkerPrefix(pt string) bool {
@@ -268,7 +268,7 @@ func (d *Document) KeepWithNext(n ast.Node) bool {
 // IsFigureCaptionText 判断一段纯文本是否为显式图注（仅匹配明确的编号图注，不按普通正文猜配）。
 func IsFigureCaptionText(s string) bool {
 	s = strings.TrimSpace(s)
-	if s == "" || utf8.RuneCountInString(s) > 400 {
+	if s == "" || (s[0] != 'f' && s[0] != 'F' && !strings.HasPrefix(s, "图")) || utf8.RuneCountInString(s) > 400 {
 		return false
 	}
 	return figCaptionRe.MatchString(s)
@@ -277,7 +277,7 @@ func IsFigureCaptionText(s string) bool {
 // IsTableCaptionText 判断一段纯文本是否为显式表注（仅匹配明确的编号表注，不按普通正文猜配）。
 func IsTableCaptionText(s string) bool {
 	s = strings.TrimSpace(s)
-	if s == "" || utf8.RuneCountInString(s) > 320 {
+	if s == "" || (s[0] != 't' && s[0] != 'T' && !strings.HasPrefix(s, "表")) || utf8.RuneCountInString(s) > 320 {
 		return false
 	}
 	return tblCaptionRe.MatchString(s)

@@ -721,6 +721,16 @@ func (d *Document) restoreCodeLiteral(s string) string {
 }
 
 func (d *Document) collectPlainText(b *strings.Builder, s string, decodeMD bool) {
+	if s == "" {
+		return
+	}
+	if !strings.Contains(s, "⟦M") {
+		if decodeMD {
+			s = DecodeMarkdownText(s)
+		}
+		b.WriteString(s)
+		return
+	}
 	writePlain := func(chunk string) {
 		if decodeMD {
 			chunk = DecodeMarkdownText(chunk)

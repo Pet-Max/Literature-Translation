@@ -1,6 +1,7 @@
 package render
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"regexp"
@@ -268,8 +269,10 @@ func (d *Document) indexLabels() {
 			return
 		}
 		if _, inner, isSup := UnwrapSupSubSpan(raw); isSup {
-			for _, childSlot := range renderPhRe.FindAllString(inner, -1) {
-				inspectSlot(doc, childSlot, true, pairID, quoteDepth, seenSlots)
+			if strings.Contains(inner, "⟦M") {
+				for _, childSlot := range renderPhRe.FindAllString(inner, -1) {
+					inspectSlot(doc, childSlot, true, pairID, quoteDepth, seenSlots)
+				}
 			}
 			if strings.Contains(inner, `\label`) {
 				for _, sp := range repair.MarkdownSpans(inner) {
@@ -316,8 +319,11 @@ func (d *Document) indexLabels() {
 			return
 		}
 		if t, ok := n.(*ast.Text); ok {
-			for _, slot := range renderPhRe.FindAllString(string(t.Segment.Value(doc.source)), -1) {
-				inspectSlot(doc, slot, false, pairID, quoteDepth, seenSlots)
+			rawBytes := t.Segment.Value(doc.source)
+			if bytes.Contains(rawBytes, []byte("⟦M")) {
+				for _, slot := range renderPhRe.FindAllString(string(rawBytes), -1) {
+					inspectSlot(doc, slot, false, pairID, quoteDepth, seenSlots)
+				}
 			}
 		}
 		childDepth := quoteDepth
