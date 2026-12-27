@@ -77,13 +77,13 @@ const MOCK_CFG = {
     { en: "Schrödinger equation", zh: "薛定谔方程" },
   ],
   export: {
-    engine: "webview2", bilingual: false, toc: false, two_column: false,
+    engine: "webview2", bilingual: false, toc: false, typst_formula_fallback: false, two_column: false,
     font_preset: "lxgw", user_font: "",
     font_preset_typst: "songti", user_font_typst: "",
     output_dir: "",
   },
   translate: { skip_references: true },
-  repair: { spelling: true },
+  repair: { spelling: true, symbols: true },
   user_fonts: [],
 };
 

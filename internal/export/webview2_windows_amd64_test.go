@@ -384,16 +384,12 @@ func TestLegacyOverflowReportsWarning(t *testing.T) {
 	huge := strings.Repeat("x+", 100) + `\mathrm{ENDMATH}`
 	html := render.Build("$$\n"+huge+"\n$$", render.Options{NoCoverTitle: true})
 	out := filepath.Join(dir, "legacy-ov.pdf")
-	var logs []string
-	rep, err := PrintHTML(context.Background(), dir, html, out, "", EngineLegacy, false, func(s string) {
-		logs = append(logs, s)
-	})
-	if err != nil {
-		t.Fatalf("legacy compat route should still produce PDF with warning, got err=%v", err)
+	rep, err := PrintHTML(context.Background(), dir, html, out, "", EngineLegacy, false, nil)
+	if err == nil || !strings.Contains(err.Error(), "拒绝交付裁剪成品") {
+		t.Fatalf("legacy route must reject overflowing PDF instead of publishing clipped output, got err=%v rep=%+v", err, rep)
 	}
-	joined := strings.Join(rep.Warnings, "\n") + "\n" + strings.Join(logs, "\n")
-	if !strings.Contains(joined, "仍溢出") {
-		t.Fatalf("expected legacy overflow warning, got warnings=%v logs=%v", rep.Warnings, logs)
+	if _, statErr := os.Stat(out); statErr == nil {
+		t.Fatalf("legacy route published clipped PDF %s on overflow", out)
 	}
 }
 

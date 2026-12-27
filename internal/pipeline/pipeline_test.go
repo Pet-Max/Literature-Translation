@@ -425,7 +425,28 @@ func TestTranslateMDWithHTMLTableAndResume(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"# 表格测试\n\n| 参数 | 数值 |\n| --- | --- |\n| A | 1 |\n\n结束段落。"}}]}`))
+		// Translate text only. Echo the actual metadata and measurement tokens
+		// instead of guessing the IDs or returning a raw measurement.
+		var req struct {
+			Messages []struct{ Role, Content string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		var text string
+		for _, m := range req.Messages {
+			if m.Role == "user" {
+				text = m.Content
+				break
+			}
+		}
+		if !strings.Contains(text, "| A | ⟦F") || strings.Count(text, "⟦F") != 2 {
+			t.Errorf("expected a frozen number and table metadata, got %q", text)
+		}
+		text = strings.NewReplacer("Markdown Table Test", "表格测试", "Param", "参数", "Val", "数值", "End paragraph.", "结束段落。").Replace(text)
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": text}}}})
 	}))
 	defer srv.Close()
 
@@ -451,6 +472,10 @@ func TestTranslateMDWithHTMLTableAndResume(t *testing.T) {
 	}
 	if !strings.Contains(string(enBytes), "| Param | Val |") {
 		t.Fatalf("归档英文 MD 未完成 HTML 表格规整:\n%s", string(enBytes))
+	}
+	zhBytes, rerr := os.ReadFile(plan.ZhMDPath)
+	if rerr != nil || !strings.Contains(string(zhBytes), "| 参数 | 数值 |") || !strings.Contains(string(zhBytes), "| A | 1 |") || strings.Contains(string(zhBytes), "⟦F") {
+		t.Fatalf("translated cells or measurement changed: %v %s", rerr, zhBytes)
 	}
 	if _, rerr := pl.resumableRun(plan); rerr != nil {
 		t.Fatalf("结构规整后的 TranslateMD 完成后应可断点续导出: %v", rerr)

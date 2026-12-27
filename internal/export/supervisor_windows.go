@@ -45,10 +45,10 @@ func checkExportMemory() error {
 	m.Length = uint32(unsafe.Sizeof(m))
 	ok, _, err := globalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&m)))
 	if ok == 0 {
-		return fmt.Errorf("无法读取系统内存状态: %w", err)
+		return fmt.Errorf("%w: %w", ErrMemoryProbe, err)
 	}
 	if m.AvailPhys < 2<<30 || m.AvailPageFile < 1<<30 {
-		return fmt.Errorf("资源保护中止：可用物理内存 %.2f GiB，可用提交额度 %.2f GiB", float64(m.AvailPhys)/(1<<30), float64(m.AvailPageFile)/(1<<30))
+		return fmt.Errorf("%w：可用物理内存 %.2f GiB，可用提交额度 %.2f GiB", ErrMemoryGuard, float64(m.AvailPhys)/(1<<30), float64(m.AvailPageFile)/(1<<30))
 	}
 	return nil
 }
@@ -149,7 +149,7 @@ func (e *eventOutput) Write(p []byte) (int, error) {
 		}
 		end := i + 1
 		if len(e.pending)+end > 64<<10 {
-			e.protocolErr = errors.New("工人协议单行超出64 KiB")
+			e.protocolErr = fmt.Errorf("%w: 工人协议单行超出64 KiB", ErrWorkerProtocol)
 			e.pending = nil
 			return n, nil
 		}
@@ -160,7 +160,7 @@ func (e *eventOutput) Write(p []byte) (int, error) {
 		}
 		var event workerEvent
 		if err := json.Unmarshal(e.pending, &event); err != nil {
-			e.protocolErr = fmt.Errorf("工人返回无效JSON: %w", err)
+			e.protocolErr = fmt.Errorf("%w: 工人返回无效JSON: %w", ErrWorkerProtocol, err)
 		} else {
 			switch event.Type {
 			case "log":
@@ -168,25 +168,25 @@ func (e *eventOutput) Write(p []byte) (int, error) {
 					event.Level = "info"
 				}
 				if event.Level != "info" && event.Level != "warn" && event.Level != "error" {
-					e.protocolErr = errors.New("工人日志级别无效")
+					e.protocolErr = fmt.Errorf("%w: 工人日志级别无效", ErrWorkerProtocol)
 				} else {
 					logs = append(logs, event)
 				}
 			case "browser-ready":
 				if err := verifyBrowserJob(e.job, event.PID); err != nil {
-					e.protocolErr = err
+					e.protocolErr = fmt.Errorf("%w: %w", ErrWorkerProtocol, err)
 				} else {
 					e.ready.Store(true)
 				}
 			case "result":
 				if e.final != nil {
-					e.protocolErr = errors.New("工人重复返回完成结果")
+					e.protocolErr = fmt.Errorf("%w: 工人重复返回完成结果", ErrWorkerProtocol)
 				} else {
 					copy := event
 					e.final = &copy
 				}
 			default:
-				e.protocolErr = fmt.Errorf("未知工人事件 %q", event.Type)
+				e.protocolErr = fmt.Errorf("%w: 未知工人事件 %q", ErrWorkerProtocol, event.Type)
 			}
 		}
 		e.pending = nil
@@ -194,20 +194,81 @@ func (e *eventOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// selectSupervisorTickCause 按严重度裁决同一监控周期内的停止原因：
-// 资源保护、主动取消/超时与协议异常均不得被 30 秒启动超时覆盖为可重试错误。
-func selectSupervisorTickCause(ctxErr, memErr, protocolErr error, browserStartup, ready bool, elapsed, startupBudget time.Duration) error {
+type memoryCheckResult struct {
+	err   error
+	guard bool
+	probe bool
+}
+
+func classifyExportMemoryError(err error) memoryCheckResult {
+	if err == nil {
+		return memoryCheckResult{}
+	}
+	if errors.Is(err, ErrMemoryGuard) {
+		return memoryCheckResult{err: err, guard: true}
+	}
+	if !errors.Is(err, ErrMemoryProbe) {
+		err = fmt.Errorf("%w: %w", ErrMemoryProbe, err)
+	}
+	return memoryCheckResult{err: err, probe: true}
+}
+
+// selectSupervisorTickCause 在同一次采样内同时锁定错误与原因，不从失败文案猜测。
+// 真低内存优先于父取消，读取失败不能抢占已确认的父取消，也不能成为可重试的启动故障。
+func selectSupervisorTickCause(ctx context.Context, mem memoryCheckResult, protocolErr error, startupExpired bool) (error, string, bool) {
+	ctxErr := ctx.Err()
 	switch {
-	case memErr != nil:
-		return memErr
+	case mem.guard:
+		return mem.err, CancelReasonResourceGuard, false
 	case ctxErr != nil:
-		return ctxErr
+		reason, _, timedOut := CancelReasonFromContext(ctx)
+		return ctxErr, reason, timedOut
+	case mem.probe:
+		return mem.err, CancelReasonInternal, false
 	case protocolErr != nil:
-		return protocolErr
-	case browserStartup && !ready && elapsed > startupBudget:
-		return &browserStartupError{errors.New("WebView2初始化超时（30秒）")}
+		return protocolErr, CancelReasonInternal, false
+	case startupExpired:
+		return &browserStartupError{errors.New("WebView2初始化超时（30秒）")}, CancelReasonTimeout, true
 	default:
-		return nil
+		return nil, CancelReasonNone, false
+	}
+}
+
+// waitSupervisorExit 定义父进程接收工人退出与取消信号时的确定性裁决边界：
+// 接收点若 ctx 已取消/超时（即使 done 与 ctx.Done() 同时就绪），一律按 ctx 权威原因裁决；
+// 接收点若 ctx 未取消，则锁定为非取消的工人结果。这是父进程接收点的裁决规则，
+// 不声称能从异步进程精确还原物理先后顺序。
+func waitSupervisorExit(
+	ctx context.Context,
+	done <-chan error,
+	tickCh <-chan time.Time,
+	checkTick func() (stopErr error, reason string, timedOut bool),
+) (cause, waitErr error, stopReason string, stopTimedOut, rootExited bool) {
+	stopReason = CancelReasonNone
+	for {
+		select {
+		case waitErr = <-done:
+			rootExited = true
+			if ctx.Err() != nil {
+				cause = ctx.Err()
+				stopReason, _, stopTimedOut = CancelReasonFromContext(ctx)
+			}
+			return
+		case <-ctx.Done():
+			cause = ctx.Err()
+			stopReason, _, stopTimedOut = CancelReasonFromContext(ctx)
+			return
+		case <-tickCh:
+			if checkTick == nil {
+				continue
+			}
+			if stopErr, reason, timedOut := checkTick(); stopErr != nil {
+				cause = stopErr
+				stopReason = reason
+				stopTimedOut = timedOut
+				return
+			}
+		}
 	}
 }
 
@@ -216,10 +277,14 @@ func selectSupervisorTickCause(ctxErr, memErr, protocolErr error, browserStartup
 func runOwnedCommand(ctx context.Context, args []string, browserStartup bool, logf func(string), onLog ...func(string, string)) (ExportReport, error) {
 	var report ExportReport
 	if err := ctx.Err(); err != nil {
+		reason, _, timedOut := CancelReasonFromContext(ctx)
+		report.Failure = BuildFailureRecordWithCancel("", "", err, report, reason, timedOut, 0, 0, false, false)
 		return report, err
 	}
-	if err := checkExportMemoryFn(); err != nil {
-		return report, err
+	mem := classifyExportMemoryError(checkExportMemoryFn())
+	if cause, reason, timedOut := selectSupervisorTickCause(ctx, mem, nil, false); cause != nil {
+		report.Failure = BuildFailureRecordWithCancel("", "", cause, report, reason, timedOut, 1, 0, false, false)
+		return report, cause
 	}
 	job, err := newExportJob()
 	if err != nil {
@@ -274,46 +339,27 @@ func runOwnedCommand(ctx context.Context, args []string, browserStartup bool, lo
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	start := time.Now()
-	var cause, waitErr error
-	rootExited := false
-	waiting := true
-	for waiting {
-		select {
-		case waitErr = <-done:
-			waiting = false
-			rootExited = true
-		case <-ctx.Done():
-			cause = ctx.Err()
-			waiting = false
-		case <-ticker.C:
-			events.mu.Lock()
-			protocolErr := events.protocolErr
-			events.mu.Unlock()
-			if stopErr := selectSupervisorTickCause(
-				ctx.Err(),
-				checkExportMemoryFn(),
-				protocolErr,
-				browserStartup,
-				events.ready.Load(),
-				time.Since(start),
-				browserStartupTimeout,
-			); stopErr != nil {
-				cause = stopErr
-				waiting = false
-			}
-		}
-	}
+	cause, waitErr, stopReason, stopTimedOut, rootExited := waitSupervisorExit(ctx, done, ticker.C, func() (error, string, bool) {
+		events.mu.Lock()
+		protocolErr := events.protocolErr
+		events.mu.Unlock()
+		mem := classifyExportMemoryError(checkExportMemoryFn())
+		startupExpired := browserStartup && !events.ready.Load() && time.Since(start) > browserStartupTimeout
+		return selectSupervisorTickCause(ctx, mem, protocolErr, startupExpired)
+	})
 	if cause != nil {
-		_, _ = io.WriteString(stdin, "CANCEL\n")
-		// Low memory must not wait for slow COM shutdown.
-		grace := time.Second
-		if strings.Contains(cause.Error(), "资源保护") {
-			grace = 0
-		}
-		select {
-		case waitErr = <-done:
-			rootExited = true
-		case <-time.After(grace):
+		if !rootExited {
+			_, _ = io.WriteString(stdin, "CANCEL\n")
+			// Low memory must not wait for slow COM shutdown.
+			grace := time.Second
+			if stopReason == CancelReasonResourceGuard && errors.Is(cause, ErrMemoryGuard) {
+				grace = 0
+			}
+			select {
+			case waitErr = <-done:
+				rootExited = true
+			case <-time.After(grace):
+			}
 		}
 		if err := windows.TerminateJobObject(job, 1); err != nil {
 			cause = errors.Join(cause, fmt.Errorf("终止导出进程组: %w", err))
@@ -342,7 +388,9 @@ func runOwnedCommand(ctx context.Context, args []string, browserStartup bool, lo
 		killErr := windows.TerminateJobObject(job, 1)
 		if err = waitEmptyJob(job, 3*time.Second); err != nil {
 			cleanupBlocked.Store(true)
-			return report, errors.Join(cause, ErrCleanup, killErr, err)
+			retErr := errors.Join(cause, ErrCleanup, killErr, err)
+			report.Failure = BuildFailureRecordWithCancel("", "", retErr, report, stopReason, stopTimedOut, 1, 0, false, false)
+			return report, retErr
 		}
 	}
 	if logf != nil {
@@ -350,43 +398,84 @@ func runOwnedCommand(ctx context.Context, args []string, browserStartup bool, lo
 	}
 	if !rootExited {
 		cleanupBlocked.Store(true)
-		return report, errors.Join(cause, ErrCleanup, errors.New("工人Wait未完成"))
+		retErr := errors.Join(cause, ErrCleanup, errors.New("工人Wait未完成"))
+		report.Failure = BuildFailureRecordWithCancel("", "", retErr, report, stopReason, stopTimedOut, 1, 0, false, false)
+		return report, retErr
 	}
 	if cause != nil {
+		// 监督器在确定停机分支的瞬间已锁定权威 stopReason；即使工人抢先回报 result 也不采信工人侧猜测。
+		report.Failure = BuildFailureRecordWithCancel("", "", cause, report, stopReason, stopTimedOut, 1, 0, false, false)
+		if report.Failure.Stage == "unknown" {
+			if browserStartup && !events.ready.Load() {
+				report.Failure.Stage = "startup"
+			} else {
+				report.Failure.Stage = "export"
+			}
+		}
 		return report, cause
 	}
 	events.mu.Lock()
 	defer events.mu.Unlock()
 	if events.protocolErr != nil {
+		report.Failure = BuildFailureRecordWithCancel("", "", events.protocolErr, report, CancelReasonInternal, false, 1, 0, false, false)
 		return report, events.protocolErr
 	}
 	if len(bytes.TrimSpace(events.pending)) > 0 {
-		return report, errors.New("工人协议尾行不完整")
+		err := fmt.Errorf("%w: 工人协议尾行不完整", ErrWorkerProtocol)
+		report.Failure = BuildFailureRecordWithCancel("", "", err, report, CancelReasonInternal, false, 1, 0, false, false)
+		return report, err
 	}
 	if events.final == nil {
-		return report, fmt.Errorf("导出工人未返回结果: %v；%s", waitErr, tailText(stderr.String(), 1000))
+		err := fmt.Errorf("导出工人未返回结果: %v；%s", waitErr, tailText(stderr.String(), 1000))
+		report.Failure = BuildFailureRecordWithCancel("", "", err, report, CancelReasonNone, false, 1, 0, false, false)
+		return report, err
 	}
 	if events.final.Report != nil {
 		report = *events.final.Report
 	}
 	if events.final.Error != "" {
+		// 父进程接收工人退出时 ctx 未取消，按接收点裁决规则锁定权威取消原因为 none，不再受后续延迟取消影响。
+		var retErr error
 		switch events.final.ErrorKind {
 		case "startup":
-			return report, &browserStartupError{errors.New(events.final.Error)}
+			retErr = &browserStartupError{errors.New(events.final.Error)}
 		case "cleanup":
-			return report, fmt.Errorf("%w: %s", ErrCleanup, events.final.Error)
-		}
-		if report.Typst != nil && report.Typst.ErrorCategory != "" {
-			return report, &TypstError{
-				Category:         report.Typst.ErrorCategory,
-				Message:          events.final.Error,
-				AllowManualRetry: report.Typst.AllowManualRetry,
+			retErr = fmt.Errorf("%w: %s", ErrCleanup, events.final.Error)
+		default:
+			if report.Typst != nil && report.Typst.ErrorCategory != "" {
+				retErr = &TypstError{
+					Category:         report.Typst.ErrorCategory,
+					Message:          events.final.Error,
+					AllowManualRetry: report.Typst.AllowManualRetry,
+				}
+			} else {
+				retErr = errors.New(events.final.Error)
 			}
 		}
-		return report, errors.New(events.final.Error)
+		if report.Failure == nil {
+			report.Failure = BuildFailureRecordWithCancel(report.Engine, "", retErr, report, CancelReasonNone, errors.Is(retErr, context.DeadlineExceeded), 1, 0, false, false)
+		} else {
+			// 外层自身未触及取消/超时（cause == nil）：保留内层子监督器锁定的权威原因
+			// （timeout / resource_guard / internal），同时防堵工人侧自猜 user / shutdown / unknown。
+			switch report.Failure.CancelReason {
+			case CancelReasonTimeout:
+				report.Failure.TimedOut = true
+			case CancelReasonResourceGuard, CancelReasonInternal:
+			default:
+				if report.Failure.TimedOut {
+					report.Failure.CancelReason = CancelReasonTimeout
+				} else {
+					report.Failure.CancelReason = CancelReasonNone
+				}
+			}
+			report.Failure.UserCancelled = false
+		}
+		return report, retErr
 	}
 	if waitErr != nil {
-		return report, fmt.Errorf("导出工人异常退出: %w；%s", waitErr, tailText(stderr.String(), 1000))
+		err := fmt.Errorf("导出工人异常退出: %w；%s", waitErr, tailText(stderr.String(), 1000))
+		report.Failure = BuildFailureRecordWithCancel(report.Engine, "", err, report, CancelReasonNone, false, 1, 0, false, false)
+		return report, err
 	}
 	return report, nil
 }
@@ -574,14 +663,82 @@ func exportWorkerBudget(kind string) time.Duration {
 }
 
 func runHTMLWorker(ctx context.Context, html string, req workerRequest, logf func(string)) (report ExportReport, retErr error) {
+	parentCtx := ctx
 	ctx, cancel := context.WithTimeout(ctx, exportWorkerBudget(req.Kind))
 	defer cancel()
+	attempts := 0
 	if req.Kind != "html" {
-		return runWorkerAttempt(ctx, html, req, logf)
+		report, retErr = runWorkerAttempt(ctx, html, req, logf)
+		if retErr == nil || (!errors.Is(retErr, context.Canceled) && !errors.Is(retErr, context.DeadlineExceeded)) {
+			attempts = 1
+		} else if report.Failure != nil && report.Failure.Attempt > 0 {
+			attempts = report.Failure.Attempt
+		}
+	} else {
+		report, retErr = retryBrowserStartup(ctx, 5*time.Second, func(ctx context.Context) (ExportReport, error) {
+			attempts++
+			return runWorkerAttempt(ctx, html, req, logf)
+		}, logf)
 	}
-	return retryBrowserStartup(ctx, 5*time.Second, func(ctx context.Context) (ExportReport, error) {
-		return runWorkerAttempt(ctx, html, req, logf)
-	}, logf)
+	if retErr != nil {
+		taskID := req.Options.TaskID
+		if taskID == "" && report.Failure != nil && report.Failure.TaskID != "" {
+			taskID = report.Failure.TaskID
+		}
+		if report.Failure == nil {
+			// 未经 runOwnedCommand 锁定 Failure 的前置失败（如进入时已取消、输出文件已存在、校验失败或单测替身）：
+			// 仅当 retErr 本身是取消/超时错误时才采集上下文原因，绝不把业务失败事后改写为取消。
+			reason, timedOut := CancelReasonNone, errors.Is(retErr, context.DeadlineExceeded)
+			if errors.Is(retErr, context.Canceled) {
+				reason, _, timedOut = CancelReasonFromContext(parentCtx)
+				if reason == CancelReasonNone {
+					reason = CancelReasonUnknown
+				}
+			} else if timedOut {
+				reason = CancelReasonTimeout
+			}
+			if attempts <= 0 && reason == CancelReasonNone && !timedOut {
+				attempts = 1
+			}
+			report.Failure = BuildFailureRecordWithCancel(req.Options.Engine, taskID, retErr, report, reason, timedOut, attempts, 0, false, false)
+		} else {
+			// 保留监督器在停机瞬间锁定的权威 CancelReason / UserCancelled / TimedOut，绝不用事后 ctx.Err() 覆盖。
+			if taskID != "" {
+				report.Failure.TaskID = taskID
+			}
+			if report.Failure.Engine == "" || report.Failure.Engine == "unknown" {
+				report.Failure.Engine = req.Options.Engine
+			}
+			if req.Kind == "html" {
+				if attempts > 0 {
+					report.Failure.Attempt = attempts
+				}
+			} else if report.Failure.Attempt <= 0 && report.Failure.CancelReason == CancelReasonNone && !report.Failure.TimedOut {
+				if attempts > 0 {
+					report.Failure.Attempt = attempts
+				} else {
+					report.Failure.Attempt = 1
+				}
+			}
+			if strings.TrimSpace(report.Failure.CancelReason) == "" {
+				report.Failure.CancelReason = CancelReasonNone
+			}
+			report.Failure.UserCancelled = report.Failure.CancelReason == CancelReasonUser
+			report.Failure.Cleanup = cleanupStatus(retErr, report.CleanupIncomplete)
+		}
+		// 摘要所有权由显式 SuppressFailureSummaryLog 决定：
+		// - 经由 pipeline 或工人进程内部调用时置 true，由最外层协调器唯一输出一次；
+		// - 直接调用 export.PrintMarkdown / PrintHTML（无论是否传 OnLog）时在此唯一输出一次。
+		if !req.Options.SuppressFailureSummaryLog {
+			line := report.Failure.LogLine()
+			if req.Options.OnLog != nil {
+				req.Options.OnLog("error", line)
+			} else if logf != nil {
+				logf(line)
+			}
+		}
+	}
+	return report, retErr
 }
 
 var runOwnedCommandFn = runOwnedCommand
@@ -657,17 +814,26 @@ func runWorkerAttempt(ctx context.Context, html string, req workerRequest, logf 
 		return report, err
 	}
 	report, err = runOwnedCommandFn(ctx, []string{workerFlag, path}, req.Kind == "html" && req.Options.Engine == EngineWebView2, logf, req.Options.OnLog)
+	if err == nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
+	}
 	if err != nil {
 		_ = os.Remove(req.OutPDF)
 		if req.Options.Engine == EngineTypst {
 			var te *TypstError
 			if !errors.As(err, &te) {
-				allowRetry := !errors.Is(err, context.Canceled) && !errors.Is(err, ErrCleanup) && !strings.Contains(err.Error(), "资源保护")
+				allowRetry := !errors.Is(err, context.Canceled) &&
+					!errors.Is(err, ErrCleanup) &&
+					!errors.Is(err, ErrMemoryGuard) &&
+					!errors.Is(err, ErrMemoryProbe) &&
+					!errors.Is(err, ErrWorkerProtocol)
 				cat := "compile_crash_or_bad_pdf"
-				if errors.Is(err, context.DeadlineExceeded) {
-					cat = "compile_timeout"
-				} else if !allowRetry {
+				if !allowRetry {
 					cat = "canceled_or_guard"
+				} else if errors.Is(err, context.DeadlineExceeded) {
+					cat = "compile_timeout"
 				}
 				if report.Typst == nil {
 					report.Typst = &TypstReport{}

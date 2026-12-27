@@ -451,8 +451,11 @@ func TestTypstManualRetryPreconditions(t *testing.T) {
 	if ok, _ := CanRetryTypstWithWebView2(context.Background(), false, errors.Join(retryable, ErrCleanup), func() error { return nil }, true); ok {
 		t.Fatal("ErrCleanup must block retry")
 	}
-	if ok, _ := CanRetryTypstWithWebView2(context.Background(), false, errors.New("资源保护中止"), func() error { return nil }, true); ok {
+	if ok, _ := CanRetryTypstWithWebView2(context.Background(), false, ErrMemoryGuard, func() error { return nil }, true); ok {
 		t.Fatal("memory guard must block retry")
+	}
+	if ok, why := CanRetryTypstWithWebView2(context.Background(), false, ErrMemoryProbe, func() error { return nil }, true); ok || strings.Contains(why, "内存不足") {
+		t.Fatalf("memory probe must block retry without implying low memory: ok=%v why=%q", ok, why)
 	}
 	if ok, _ := CanRetryTypstWithWebView2(context.Background(), false, retryable, func() error { return errors.New("changed") }, true); ok {
 		t.Fatal("failed input validation must block retry")
@@ -1177,5 +1180,100 @@ func TestTypstWorkerInputGuardsAndFontBridgeDeadline(t *testing.T) {
 	}
 	if !sawDeadline {
 		t.Fatalf("prepareTypstFontBridge must derive a bounded deadline from context.Background()")
+	}
+}
+
+func TestTypstCompileTimeoutPreservesDocumentDiagnostics(t *testing.T) {
+	origVerify := typstVerifyFn
+	origRun := typstRunCmdFn
+	origTo := typstCompileTo
+	t.Cleanup(func() {
+		typstVerifyFn = origVerify
+		typstRunCmdFn = origRun
+		typstCompileTo = origTo
+	})
+
+	tmp := t.TempDir()
+	fakeBin := filepath.Join(tmp, "typst.exe")
+	_ = os.WriteFile(fakeBin, []byte("stub"), 0o600)
+	t.Setenv("LIT_TYPST_BIN", fakeBin)
+	typstVerifyFn = func(context.Context, string) error { return nil }
+	typstCompileTo = 50 * time.Millisecond
+
+	mdFile := filepath.Join(tmp, "timeout_diag.md")
+	// 覆盖：raw_html_omitted + unresolved_reference + table_degraded + missing_glyphs(𠀀) + 容器内宽表请求横页
+	terms := strings.Repeat("x+", 40) + "x"
+	mdBody := "# 超时诊断\n\n" +
+		"文本 x<script>alert(1)</script>y 与引用 \\ref{missing_eq} 与生僻字 𠀀。\n\n" +
+		"| A | B |\n| --- | --- |\n| 1 | 2 | 3 |\n\n" +
+		"> | C | D |\n> | --- | --- |\n> | 1 | $$" + terms + "$$ |\n"
+	if err := os.WriteFile(mdFile, []byte(mdBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outPDF := filepath.Join(tmp, "out.pdf")
+	ts := int64(1700000000)
+	opts := MarkdownOptions{Engine: EngineTypst, Typst: &TypstOptions{FontPreset: "songti", CreationTimestamp: &ts}}
+	if customOpts, ok := stageArialTypstOpts(t, &ts); ok {
+		opts = customOpts
+	}
+
+	compilePass := 0
+	var warns []string
+	typstRunCmdFn = func(cCtx context.Context, _ string, args []string, _ []string, _ string) typstCmdResult {
+		if len(args) == 0 {
+			return typstCmdResult{}
+		}
+		switch args[0] {
+		case "fonts":
+			return typstCmdResult{stdout: "Arial\nTimes New Roman\nSimSun\n"}
+		case "compile":
+			compilePass++
+			if compilePass == 1 {
+				// 第 1 轮先触发容器内第 2 张宽表（索引 1）的受控横页断言，促使进入第 2 轮并记录 LandscapeUnsupported。
+				inTyp := args[len(args)-2]
+				srcBytes, _ := os.ReadFile(inTyp)
+				lineNo := 1
+				for i, ln := range strings.Split(string(srcBytes), "\n") {
+					if strings.Contains(ln, `panic("LIT-TBL-NEED-LANDSCAPE:`) {
+						lineNo = i + 1
+						break
+					}
+				}
+				return typstCmdResult{
+					stderr: fmt.Sprintf("%s:%d:1: error: panicked with: LIT-TBL-NEED-LANDSCAPE:1\n", inTyp, lineNo),
+					err:    errors.New("exit status 1"),
+				}
+			}
+			// 第 2 轮模拟编译超时。
+			<-cCtx.Done()
+			return typstCmdResult{err: cCtx.Err()}
+		}
+		return typstCmdResult{}
+	}
+
+	rep, err := runTypstMarkdownWorker(context.Background(), workerRequest{
+		Kind: "markdown", Input: mdFile, WorkDir: tmp, OutPDF: outPDF, Root: t.TempDir(),
+		Options: opts,
+	}, nil, func(w string) { warns = append(warns, w) }, func(string) {})
+	var te *TypstError
+	if !errors.As(err, &te) || te.Category != "compile_timeout" {
+		t.Fatalf("expected compile_timeout, got rep=%+v err=%#v", rep, err)
+	}
+	hasDiag := func(code string) bool {
+		for _, d := range rep.Diagnostics {
+			if d.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+	for _, code := range []string{"raw_html_omitted", "unresolved_reference", "table_degraded", "typst_landscape_container_unsupported"} {
+		if !hasDiag(code) {
+			t.Fatalf("compile timeout lost diagnostic %q: got=%+v", code, rep.Diagnostics)
+		}
+	}
+	if rep.Typst != nil && rep.Typst.MissingGlyphCount > 0 && !hasDiag("missing_glyphs") {
+		t.Fatalf("compile timeout lost missing_glyphs diagnostic (count=%d): got=%+v", rep.Typst.MissingGlyphCount, rep.Diagnostics)
 	}
 }

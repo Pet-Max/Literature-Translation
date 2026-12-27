@@ -816,11 +816,11 @@ func replaceInitTestSourceOnce(t *testing.T, source, old, replacement string) st
 func testWebView2InitializationFailures(t *testing.T) {
 	t.Helper()
 	for _, tc := range []struct {
-		stage        string
-		wantContain  string
-		trace        string // alive/env/ctrl/wv2/wv2_7/env6/hasNav/hasRes
-		maxElapsed   time.Duration
-		wantRetries  bool
+		stage       string
+		wantContain string
+		trace       string // alive/env/ctrl/wv2/wv2_7/env6/hasNav/hasRes
+		maxElapsed  time.Duration
+		wantRetries bool
 	}{
 		{"env-sync", "win32=5 不重试", "0/false/false/false/false/false/false/false", 10 * time.Second, false},
 		{"env-async", "HRESULT=0x8007139F 不重试", "0/false/false/false/false/false/false/false", 10 * time.Second, false},
@@ -911,4 +911,30 @@ func testWebView2InitializationFailures(t *testing.T) {
 			t.Fatalf("恢复导出未生成有效 PDF: st=%v err=%v", st, err)
 		}
 	})
+}
+
+func TestWV2InitErrorFailureRecordMapping(t *testing.T) {
+	nonRetryable := &wv2InitError{
+		Stage:     "com_init",
+		Source:    "hresult",
+		Code:      0x80010106,
+		Retryable: false,
+		Cause:     errors.New("RPC_E_CHANGED_MODE"),
+	}
+	rec := BuildFailureRecordWithCancel(EngineWebView2, "task-init-nr", nonRetryable, ExportReport{Engine: EngineWebView2}, CancelReasonNone, false, 1, 0, false, false)
+	if rec.Stage != "com_init" || rec.ProcessKind != "browser" || rec.ErrorSource != "WebView2.Init" || rec.ErrorCode != "hresult=0x80010106" {
+		t.Fatalf("不可重试初始化失败字段未映射: %+v", rec)
+	}
+
+	retryable := &browserStartupError{&wv2InitError{
+		Stage:     "env_async",
+		Source:    "win32",
+		Code:      170,
+		Retryable: true,
+		Cause:     windows.ERROR_BUSY,
+	}}
+	recRetry := BuildFailureRecordWithCancel(EngineWebView2, "task-init-r", retryable, ExportReport{Engine: EngineWebView2}, CancelReasonNone, false, 3, 0, false, false)
+	if recRetry.Stage != "startup" || recRetry.ProcessKind != "browser" || recRetry.ErrorSource != "BrowserStartup" || recRetry.ErrorCode != "startup_failed" {
+		t.Fatalf("可重试启动故障应保留 BrowserStartup 契约: %+v", recRetry)
+	}
 }

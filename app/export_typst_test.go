@@ -104,7 +104,7 @@ func TestWailsBindingsConsistency(t *testing.T) {
 	}
 
 	for _, field := range []string{
-		"font_preset_typst", "user_font_typst",
+		"font_preset_typst", "user_font_typst", "typst_formula_fallback",
 		"export_engine", "export_report", "export_options",
 		"can_retry_webview2", "retry_webview2_why",
 		"retried_to_task_id", "retry_from_task_id",

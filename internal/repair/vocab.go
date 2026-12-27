@@ -2,7 +2,6 @@
 package repair
 
 import (
-	"fmt"
 	"regexp"
 	"strings"
 )
@@ -67,24 +66,11 @@ var accentRe = regexp.MustCompile(`[¨´` + "`" + `ˆ˜ˇ˘˝¯][A-Za-zı]`)
 // 合成 Markdown 正文中的分离重音符，防止把行内反引号代码（如 `env`）或三反引号代码块
 // 等技术文档代码片段误改写成 è/à。
 func composeMarkdownAccents(md string, st *Stats) string {
-	prot := map[string]string{}
-	n := 0
-	keep := func(s string) string {
-		if strings.ContainsRune(s, 0) {
-			return s
-		}
-		n++
-		key := fmt.Sprintf("\x00A%d\x00", n)
-		prot[key] = s
-		return key
+	if !accentRe.MatchString(md) {
+		return md
 	}
-	text := fenceRe.ReplaceAllStringFunc(md, keep)
-	text = codeSpanRe.ReplaceAllStringFunc(text, keep)
-	text = urlRe.ReplaceAllStringFunc(text, keep)
-	text = dispRe.ReplaceAllStringFunc(text, keep)
-	text = inlineRe.ReplaceAllStringFunc(text, keep)
-	text = composeAccents(text, st)
-	return unfreeze(text, prot)
+	text, prot := freeze(md, true)
+	return unfreeze(composeAccents(text, st), prot)
 }
 
 // composeAccents 把文本中的分离重音符合成预组合字符。"H¨anggi" 是

@@ -539,7 +539,7 @@ func TestAddWithLangPendingModeSwitchAndPersist(t *testing.T) {
 // 去重返回现有任务且不再重复异步抽样写日志。
 func TestQueueAddPDFSkipsAlreadyInspected(t *testing.T) {
 	a := newTestApp()
-	zhPDF := filepath.Join("..", "samples", "example-document-cn.pdf")
+	zhPDF := filepath.Join("..", "docs", "example-document-cn.pdf")
 	// 直接经队列预置已完成预检的等待任务，避免首轮异步预检竞态干扰日志计数
 	queued, err := a.queue.AddWithLang("pdf", zhPDF, "auto", "zh")
 	if err != nil {

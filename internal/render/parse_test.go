@@ -460,7 +460,7 @@ func TestMarkdownBoundaryAndTeXIsolation(t *testing.T) {
 	if tblStats.RawHTMLOmitted != 0 {
 		t.Errorf("encoded HTML tag omitted as raw HTML (%d):\n%s", tblStats.RawHTMLOmitted, tblHTML)
 	}
-	if !strings.Contains(tblHTML, `<th>&amp;lt;</th>`) || !strings.Contains(tblHTML, `<th>&lt;b&gt;X&lt;/b&gt;</th>`) {
+	if !strings.Contains(tblHTML, `<td>&amp;lt;</td>`) || !strings.Contains(tblHTML, `<td>&lt;b&gt;X&lt;/b&gt;</td>`) {
 		t.Errorf("double entity decode detected:\nnorm=%q\nhtml=%s", tblNorm, tblHTML)
 	}
 

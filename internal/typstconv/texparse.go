@@ -14,7 +14,7 @@ type FormulaKind uint8
 const (
 	FormulaConverted   FormulaKind = iota // 正常转换
 	FormulaRed                            // 内嵌 KaTeX 会拒绝，导出继续，公式按源码显示
-	FormulaUnsupported                    // 自研不支持或无法判定，整份失败
+	FormulaUnsupported                    // 自研不支持或无法判定，默认整份失败，可显式选择保留源码
 )
 
 // FormulaError 是一条公式被归到 FormulaRed 或 FormulaUnsupported 的原因。Pos 是出错记号在 TeX 源里的字节偏移。
@@ -37,16 +37,16 @@ type FormulaRow struct {
 
 // FormulaResult 是一条公式的转换结果。
 type FormulaResult struct {
-	Kind   FormulaKind
-	Code   string       // FormulaConverted：公式的 Typst 数学写法，不含外层的 $
-	Tag    string       // FormulaConverted：\tag{…} 的内容，Typst 代码层的表达式（\tag 套了括号）；没有则为空
-	Star   bool         // FormulaConverted：\tag 是带星号的写法，内容没有套括号
+	Kind    FormulaKind
+	Code    string       // FormulaConverted：公式的 Typst 数学写法，不含外层的 $
+	Tag     string       // FormulaConverted：\tag{…} 的内容，Typst 代码层的表达式（\tag 套了括号）；没有则为空
+	Star    bool         // FormulaConverted：\tag 是带星号的写法，内容没有套括号
 	Env     string       // FormulaConverted：整条行间公式就是一个自带编号的环境时，环境的名字
 	Rows    []FormulaRow // FormulaConverted：此时它的各行
 	Hlines  [][]bool     // FormulaConverted：自带编号环境各行边界的横线列表（len = len(Rows)+1，false 实线 / true 虚线）
 	PairGap bool         // FormulaConverted：自带编号的 align/alignat{0} 环境各列对之间需保留 1em 间距
 	Pos     int          // FormulaRed / FormulaUnsupported：出错记号的位置
-	Reason string       // FormulaRed / FormulaUnsupported：原因
+	Reason  string       // FormulaRed / FormulaUnsupported：原因
 }
 
 type texMode uint8
@@ -179,31 +179,31 @@ type formulaRedState struct {
 }
 
 type texParser struct {
-	toks       []token
-	i          int
-	display    bool
-	mode       texMode
-	style      texStyle
-	font       string  // 当前数学字体：\mathbf 一类命令和 \bf 一类开关设置的，到组末恢复
-	titalic    bool    // 文本模式下当前是不是斜体：\emph 靠它切换
-	tcal       bool    // 文本模式下当前是否处于 \cal 花体开关作用域
-	sizeScale  float64 // 当前字号开关相对基准字号的绝对倍数（默认 1.0），避免连续字号开关叠乘
-	env        int     // 环境嵌套层数
-	multiRow   bool    // 当前环境可以有多行：其中 \cr 是换行的另一种写法
-	noCr       int     // 不把 \cr 当普通换行的位置数（参数、上下标这类）
-	groups     int     // 花括号组嵌套层数
-	left       int     // \left … \right 嵌套层数
-	tag        texTagState
-	rowNo      bool // 自带编号的环境里当前这一行写过 \nonumber
+	toks        []token
+	i           int
+	display     bool
+	mode        texMode
+	style       texStyle
+	font        string  // 当前数学字体：\mathbf 一类命令和 \bf 一类开关设置的，到组末恢复
+	titalic     bool    // 文本模式下当前是不是斜体：\emph 靠它切换
+	tcal        bool    // 文本模式下当前是否处于 \cal 花体开关作用域
+	sizeScale   float64 // 当前字号开关相对基准字号的绝对倍数（默认 1.0），避免连续字号开关叠乘
+	env         int     // 环境嵌套层数
+	multiRow    bool    // 当前环境可以有多行：其中 \cr 是换行的另一种写法
+	noCr        int     // 不把 \cr 当普通换行的位置数（参数、上下标这类）
+	groups      int     // 花括号组嵌套层数
+	left        int     // \left … \right 嵌套层数
+	tag         texTagState
+	rowNo       bool // 自带编号的环境里当前这一行写过 \nonumber
 	autoPos     int  // 第一个自带编号的环境的 \begin 记号在源里的位置；-1 表示没有
 	autoEnd     int  // 第一个自带编号的环境的 \end{...} 之后的记号下标；-1 表示没有
 	autoRows    []FormulaRow
 	autoHlines  [][]bool
 	autoName    string
 	autoPairGap bool
-	redState   *formulaRedState // 跨 subParse/reparse 共享的首个 FormulaRed 错误记录，避免值拷贝恢复丢失
-	run        texTextRun
-	nested     byte // 文本模式里嵌着的公式的结束记号：'$' 或 ')'; 0 表示不在这种位置
+	redState    *formulaRedState // 跨 subParse/reparse 共享的首个 FormulaRed 错误记录，避免值拷贝恢复丢失
+	run         texTextRun
+	nested      byte // 文本模式里嵌着的公式的结束记号：'$' 或 ')'; 0 表示不在这种位置
 }
 
 // Formula 判断一条公式的归类；为 FormulaConverted 时给出 Typst 数学写法。tex 是清洗后的 TeX 源

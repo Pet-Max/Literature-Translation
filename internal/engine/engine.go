@@ -23,7 +23,7 @@ import (
 	"time"
 	"unicode"
 
-	"literature-translation/internal/markdownmeta"
+	"literature-translation/internal/repair"
 )
 
 // Event 翻译进度事件，由引擎直接发送。
@@ -101,11 +101,24 @@ var (
 	refSectionNumLineRe = regexp.MustCompile(`^(?:\[\d{1,3}(?:\.\d{1,3})?\]|\d{1,3}\.)\s`)
 )
 
-// hasBlockProtectedSpan 判断块内是否含整块保护区段（代码围栏、行间公式、表格或图片），
-// 含保护区块的段不应被参考文献甄别器跳过。
+// hasBlockProtectedSpan 判断块内是否含整块保护区段（围栏/缩进代码块、行间公式、HTML 表格或图片），
+// 含保护区块的段不应被参考文献甄别器跳过；普通行内反引号代码片段不阻止参考文献识别。
 func hasBlockProtectedSpan(chunk string) bool {
-	for _, pat := range freezePatterns {
-		if pat.MatchString(chunk) {
+	for _, r := range regions(chunk) {
+		seg := chunk[r.start:r.end]
+		switch {
+		case r.priority == 0:
+			// repair.CodeSpan 同时涵盖围栏代码块、缩进代码块与行内反引号；
+			// 仅将围栏代码块与多行/行首缩进代码块视为整块保护，放行行内反引号。
+			if strings.HasPrefix(seg, "```") || strings.HasPrefix(seg, "~~~") || strings.Contains(seg, "\n") {
+				return true
+			}
+			if (r.start == 0 || chunk[r.start-1] == '\n') && (strings.HasPrefix(seg, "    ") || strings.HasPrefix(seg, "\t")) {
+				return true
+			}
+		case r.priority < 5:
+			return true
+		case r.priority == 5 && strings.HasPrefix(seg, "!["):
 			return true
 		}
 	}
@@ -285,6 +298,7 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 	if strings.TrimSpace(text) == "" {
 		return nil, fmt.Errorf("payload 需要 md_text 或 md_path")
 	}
+	text = repair.StripLeadingBOM(text)
 
 	logf := func(format string, a ...any) {
 		if opts.Logf != nil {
@@ -333,8 +347,15 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 		return nil, err
 	}
 	reused := 0
+	reusable := make([]bool, total)
 	for i := 0; i < total; i++ {
 		if progress.Reusable(i, chunks[i]) {
+			prev, _ := progress.Done(i)
+			if !validRestoredTable(chunks[i], prev) {
+				logf("第 %d 段断点表格校验失败，将重新翻译", i+1)
+				continue
+			}
+			reusable[i] = true
 			reused++
 		}
 	}
@@ -428,6 +449,9 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 				break
 			}
 			reasons := Validate(frozen.Text, resp)
+			if len(reasons) == 0 && strings.Contains(chunks[i], "|") && !validRestoredTable(chunks[i], Unfreeze(resp, frozen.Mapping)) {
+				reasons = append(reasons, "表格结构被改动：请保留各单元格原始数据、所有标记及其位置")
+			}
 			if len(reasons) == 0 {
 				if attempt > 1 {
 					logf("第 %d 段第 %d 次尝试通过", i+1, attempt)
@@ -474,7 +498,7 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 			mu.Unlock()
 			return
 		}
-		if progress.Reusable(i, chunk) {
+		if reusable[i] {
 			zh, _ := progress.Done(i)
 			mu.Lock()
 			results[i] = zh
@@ -482,7 +506,7 @@ func TranslateContext(ctx context.Context, opts TranslateOptions) (*TranslateRes
 			mu.Unlock()
 			return
 		}
-		frozen := Freeze(chunk, 1)
+		frozen := freezeForTranslation(chunk)
 		zh, ok := attemptSegment(i, frozen, qualityAttempts)
 		if !ok {
 			// 最终失败：保留原文占位，标记转人工
@@ -565,7 +589,7 @@ dispatch:
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			frozen := Freeze(chunks[i], 1)
+			frozen := freezeForTranslation(chunks[i])
 			zh, ok := attemptSegment(i, frozen, sweepAttempts)
 			if !ok {
 				continue
@@ -604,27 +628,16 @@ dispatch:
 		return nil, fmt.Errorf("所有应翻正文均未翻译成功，未生成新译文")
 	}
 
-	// 组装：完成段用译文，失败段保留英文原文
-	parts := make([]string, 0, total)
+	// 组装：完成段用译文，失败段保留英文原文，分片超长表在此无损合并
+	transSlice := make([]string, total)
+	okSlice := make([]bool, total)
+	mu.Lock()
 	for i := 0; i < total; i++ {
-		mu.Lock()
-		zh := results[i]
-		mu.Unlock()
-		if opts.Bilingual && !refFlags[i] && okSet[i] {
-			// 文献段与最终失败段（均保留英文原文）不再附加引用块，避免同段英文出现两遍
-			orig := strings.TrimSpace(chunks[i])
-			zhBlock := strings.TrimSpace(zh)
-			lines := strings.Split(orig, "\n")
-			quoted := make([]string, len(lines))
-			for j, ln := range lines {
-				quoted[j] = "> " + ln
-			}
-			parts = append(parts, markdownmeta.BilingualPair(zhBlock, strings.Join(quoted, "\n")))
-		} else {
-			parts = append(parts, strings.TrimSpace(zh))
-		}
+		transSlice[i] = results[i]
+		okSlice[i] = okSet[i]
 	}
-	finalMD := strings.Join(parts, "\n\n") + "\n"
+	mu.Unlock()
+	finalMD := assembleTranslatedChunks(chunks, transSlice, refFlags, okSlice, opts.Bilingual) + "\n"
 
 	if dir := filepath.Dir(absPath(opts.OutPath)); dir != "" {
 		_ = os.MkdirAll(dir, 0o755)

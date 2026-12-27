@@ -30,13 +30,14 @@ type SettingsPatch struct {
 		Concurrency *int    `json:"concurrency"`
 	} `json:"llm,omitempty"`
 	Export *struct {
-		Engine    *string `json:"engine"`
-		Bilingual *bool   `json:"bilingual"`
-		EnBg      *string `json:"enbg"`
-		ZhBg      *string `json:"zhbg"`
-		TOC       *bool   `json:"toc"`
-		TwoColumn *bool   `json:"two_column"`
-		OutputDir *string `json:"output_dir"`
+		Engine               *string `json:"engine"`
+		Bilingual            *bool   `json:"bilingual"`
+		EnBg                 *string `json:"enbg"`
+		ZhBg                 *string `json:"zhbg"`
+		TOC                  *bool   `json:"toc"`
+		TypstFormulaFallback *bool   `json:"typst_formula_fallback"`
+		TwoColumn            *bool   `json:"two_column"`
+		OutputDir            *string `json:"output_dir"`
 	} `json:"export,omitempty"`
 	Translate *struct {
 		SkipReferences *bool `json:"skip_references"`

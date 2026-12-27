@@ -1778,7 +1778,7 @@ console.log("\n[23] UI 精修与交互增强回归");
   ok("设置页表单标签全部左对齐且单行不折行", alignCheck.allLeft && alignCheck.singleLine, JSON.stringify(alignCheck));
   ok("前往 MinerU API 管理链接文本及位置正确", alignCheck.linkBelowTitle && alignCheck.linkText.includes("前往 MinerU API 管理"), JSON.stringify(alignCheck));
   ok("并发段数选项文案层次完整", JSON.stringify(alignCheck.concOptions) === JSON.stringify(["1（最稳）", "3（推荐）", "5（高速）", "8（极速 · 易限流）"]), JSON.stringify(alignCheck.concOptions));
-  ok("15 枚 (i) 说明图标均有图形且提示文案无多余标点", alignCheck.tipCount === 15 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
+  ok("16 枚 (i) 说明图标均有图形且提示文案无多余标点", alignCheck.tipCount === 16 && alignCheck.allHaveSvg && alignCheck.tipsPunctValid, JSON.stringify(alignCheck));
 
   const firstTipBtn = p.locator('.set-card[data-section="service"] h3 .info-tip');
   await firstTipBtn.evaluate((btn) => {
@@ -2779,6 +2779,12 @@ console.log("\n[Typst] 自研（Typst）设置与手动重导交互");
   await p.selectOption("#cfg-export-engine", "typst");
   await p.evaluate(() => flushSettings());
   await until(() => p.locator("#typst-engine-hint").isVisible());
+  const fallback = p.locator("#cfg-typst-formula-fallback");
+  ok("Typst 公式默认严格", await fallback.isVisible() && !(await fallback.isChecked()));
+  await fallback.check();
+  await until(() => p.evaluate(() => MOCK_CFG.export.typst_formula_fallback === true));
+  await fallback.uncheck();
+  await until(() => p.evaluate(() => MOCK_CFG.export.typst_formula_fallback === false));
   const typstOpts = await p.locator("#cfg-font option").evaluateAll((opts) => opts.map((o) => o.value));
   const twoColTip = (await p.locator('[aria-label="双栏排版说明"]').getAttribute("data-tip")) || "";
   ok("typst 下双栏强制关且置灰、说明已并入信息图标、不改写配置与基线",
@@ -2803,6 +2809,7 @@ console.log("\n[Typst] 自研（Typst）设置与手动重导交互");
   await until(() => p.evaluate(() => typeof window.__resolvePick === "function"));
   await p.selectOption("#cfg-export-engine", "webview2");
   await p.evaluate(() => flushSettings());
+  ok("浏览器模式隐藏 Typst 专属公式设置", await fallback.isHidden());
   ok("切回 webview2 后恢复双栏勾选与独立 heiti 槽位，隐藏 typst 提示",
     await p.locator("#cfg-twocolumn").isChecked() &&
     !(await p.locator("#cfg-twocolumn").isDisabled()) &&
@@ -2871,10 +2878,14 @@ console.log("\n[Typst] 自研（Typst）设置与手动重导交互");
         retry_webview2_why: "当前系统缺少可用的 WebView2 Runtime",
       },
     );
+    MOCK_TASKS.push({ ...MOCK_TASKS[0], id: "TYPST_DONE_SRC", code: "S003", status: "完成", err: "", can_retry_webview2: false,
+      export_report: { engine: "typst", typst: { formula_fallbacks: 3 } } });
     window.__cfgBeforeRetry = JSON.stringify(MOCK_CFG);
     renderQueue();
   });
   await until(() => p.locator("#task-TYPST_FAIL_OK").count().then((n) => n === 1));
+  ok("完成卡片标明保留源码的公式数", (await p.locator("#task-TYPST_DONE_SRC").innerText()).includes("3 条公式未排版，已用红色保留源码"));
+  await p.evaluate(() => { MOCK_TASKS.pop(); renderQueue(); });
   const disBtn = p.locator("#task-TYPST_FAIL_DIS button", { hasText: "用 WebView2 重新导出" });
   ok("不可重导卡片显示置灰按钮并携带原因 title",
     await disBtn.count() === 1 && await disBtn.isDisabled() &&
@@ -3006,7 +3017,258 @@ console.log("\n[Typst] 自研（Typst）设置与手动重导交互");
       fontDelCheck.webKept && fontDelCheck.flushOk,
     JSON.stringify(fontDelCheck));
 
+  // 8) 导出状态展示一致性：三引擎普通红字、源码保留、混合子集不重复加总、统计未知、旧任务、0 错误与失败态
+  await p.click('.nav-item[data-view="tasks"]');
+  await until(() => p.locator("#view-tasks").evaluate((el) => el.classList.contains("active")));
+  await p.evaluate(() => {
+    const base = {
+      kind: "export", mode: "export", source_lang: "zh",
+      source_path: "D:\\Demo\\Library\\P22_zh.md", work_dir: "D:\\Demo\\Library\\P22",
+      out_pdf: "D:\\Demo\\Library\\P22\\P22_zh.pdf", zh_md: "D:\\Demo\\Library\\P22\\P22_zh.md",
+      done: 1, total: 1, failed: 0, refs_kept: 0, err: "",
+    };
+    const p22Tasks = [
+      { ...base, id: "P22_TYPST_OK", code: "P01", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 0, formula_errors_known: true, typst: { formula_fallbacks: 0 } } },
+      { ...base, id: "P22_WV2_OK", code: "P02", status: "完成", stage: "完成", export_engine: "webview2",
+        export_report: { engine: "webview2", formula_errors: 0, formula_errors_known: true } },
+      { ...base, id: "P22_LEG_OK", code: "P03", status: "完成", stage: "完成", export_engine: "legacy",
+        export_report: { engine: "legacy", formula_errors: 0, formula_errors_known: true } },
+      { ...base, id: "P22_TYPST_RED", code: "P04", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 2, formula_errors_known: true, typst: { formula_fallbacks: 0 } } },
+      { ...base, id: "P22_WV2_RED", code: "P05", status: "完成", stage: "完成", export_engine: "webview2",
+        export_report: { engine: "webview2", formula_errors: 2, formula_errors_known: true } },
+      { ...base, id: "P22_LEG_RED", code: "P06", status: "完成", stage: "完成", export_engine: "legacy",
+        export_report: { engine: "legacy", formula_errors: 1, formula_errors_known: true } },
+      { ...base, id: "P22_TYPST_MIX", code: "P07", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 5, formula_errors_known: true, typst: { formula_fallbacks: 3 } } },
+      { ...base, id: "P22_TYPST_FBONLY", code: "P08", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 3, formula_errors_known: true, typst: { formula_fallbacks: 3 } } },
+      { ...base, id: "P22_WV2_UNK", code: "P09", status: "完成", stage: "完成", export_engine: "webview2",
+        export_report: { engine: "webview2", formula_errors: 0, formula_errors_known: false } },
+      { ...base, id: "P22_LEG_UNK", code: "P10", status: "完成", stage: "完成", export_engine: "legacy",
+        export_report: { engine: "legacy", formula_errors: 0, formula_errors_known: false } },
+      { ...base, id: "P22_TYPST_UNK", code: "P11", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 0, formula_errors_known: false } },
+      { ...base, id: "P22_OLD_NOREPORT", code: "P12", status: "完成", stage: "完成" },
+      { ...base, id: "P22_FAIL", code: "P13", status: "失败", stage: "排版中", out_pdf: "", err: "排版失败测试",
+        export_engine: "typst", export_report: { engine: "typst", formula_errors: 2, formula_errors_known: false } },
+      { ...base, id: "P22_REFONLY", code: "P14", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 0, formula_errors_known: true,
+          scientific: { unresolved_references: 1 },
+          diagnostics: [{ code: "unresolved_reference", severity: "warning", count: 1, summary: "1 处引用、0 处标签无法唯一匹配显式编号，未猜测编号" }] } },
+      { ...base, id: "P22_SPARSE", code: "P15", status: "完成", stage: "完成", export_engine: "webview2",
+        export_report: { engine: "webview2", formula_errors: 0, formula_errors_known: true,
+          diagnostics: [{ code: "table_degraded", severity: "warning", count: 1, summary: "表格超预算已降级为稀疏行保留" }] } },
+      { ...base, id: "P22_LAND_INFO", code: "P16", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 0, formula_errors_known: true,
+          diagnostics: [{ code: "table_landscape", severity: "info", count: 1, summary: "1 张宽表已局部切换为横向宽页" }] } },
+      ...["typst", "webview2", "legacy"].map((engine, i) => ({ ...base, id: "R4_" + engine, code: "R4" + i, status: "完成", stage: "完成", export_engine: engine,
+        export_report: { engine, formula_errors: 0, formula_errors_known: true, diagnostics: [
+          { code: "table_math_small", severity: "warning", count: 3, summary: "表内公式字号偏小，请复核可读性" },
+          { code: "table_math_size_unknown", severity: "warning", count: 1, summary: "未能确认表内公式字号，请复核可读性" }] } })),
+      { ...base, id: "P22_RAWHTML", code: "P17", status: "完成", stage: "完成", export_engine: "typst",
+        export_report: { engine: "typst", formula_errors: 0, formula_errors_known: true,
+          diagnostics: [{ code: "raw_html_omitted", severity: "warning", count: 1, summary: "原始 HTML 安全过滤 1 处，请核对正文完整性" }] } },
+    ];
+    MOCK_TASKS.splice(0, MOCK_TASKS.length, ...p22Tasks);
+    renderQueue();
+  });
+  await until(() => p.locator("#task-P22_RAWHTML").count().then((n) => n === 1));
+  const p22State = await p.evaluate(() => {
+    const inspect = (id) => {
+      const card = document.querySelector(`#task-${id}`);
+      const chip = card?.querySelector(".status-chip");
+      const warn = Array.from(card?.querySelectorAll(".warn-note") || []).map((el) => el.textContent || "").join(" | ");
+      const fail = card?.querySelector(".fail-note")?.textContent || "";
+      return {
+        chipText: chip?.textContent || "",
+        isOk: Boolean(chip?.classList.contains("ok")),
+        isWarn: Boolean(chip?.classList.contains("warn")),
+        isBad: Boolean(chip?.classList.contains("bad")),
+        warn,
+        fail,
+      };
+    };
+    return {
+      typstOk: inspect("P22_TYPST_OK"),
+      wv2Ok: inspect("P22_WV2_OK"),
+      legOk: inspect("P22_LEG_OK"),
+      typstRed: inspect("P22_TYPST_RED"),
+      wv2Red: inspect("P22_WV2_RED"),
+      legRed: inspect("P22_LEG_RED"),
+      typstMix: inspect("P22_TYPST_MIX"),
+      typstFbOnly: inspect("P22_TYPST_FBONLY"),
+      wv2Unk: inspect("P22_WV2_UNK"),
+      legUnk: inspect("P22_LEG_UNK"),
+      typstUnk: inspect("P22_TYPST_UNK"),
+      oldNoRep: inspect("P22_OLD_NOREPORT"),
+      failCard: inspect("P22_FAIL"),
+      refOnly: inspect("P22_REFONLY"),
+      sparse: inspect("P22_SPARSE"),
+      landInfo: inspect("P22_LAND_INFO"),
+      rawHtml: inspect("P22_RAWHTML"),
+      sizes: ["typst", "webview2", "legacy"].map(engine => inspect("R4_" + engine)),
+    };
+  });
+  ok("三引擎表内小字与测量未知叠加只标记内容风险", p22State.sizes.every(s =>
+    s.isWarn && !s.isOk && s.chipText === "完成（含内容风险）" && s.warn.includes("3 处表内公式字号偏小") && s.warn.includes("1 处未能确认表内公式字号")), JSON.stringify(p22State.sizes));
+  ok("三引擎 0 错误且统计已知均显示正常绿色完成且无告警",
+    [p22State.typstOk, p22State.wv2Ok, p22State.legOk].every((s) => s.chipText === "完成" && s.isOk && s.warn === ""),
+    JSON.stringify([p22State.typstOk, p22State.wv2Ok, p22State.legOk]));
+  ok("三引擎普通红字公式错误不得显示绿色成功，须给橙色警示与数量",
+    [p22State.typstRed, p22State.wv2Red, p22State.legRed].every((s) => !s.isOk && s.isWarn && s.chipText === "完成（有公式错误）" && s.warn.includes("公式显示错误提示")),
+    JSON.stringify([p22State.typstRed, p22State.wv2Red, p22State.legRed]));
+  ok("混合红字+保留源码把回退数按子集展示，不重复加总（5含3而非8）",
+    !p22State.typstMix.isOk && p22State.typstMix.isWarn &&
+    p22State.typstMix.warn.includes("5 条公式存在错误（其中 3 条未排版，已用红色保留源码）") &&
+    !p22State.typstMix.warn.includes("8 条"),
+    JSON.stringify(p22State.typstMix));
+  ok("纯源码回退（3含3）非绿色并明确标注保留源码数",
+    !p22State.typstFbOnly.isOk && p22State.typstFbOnly.isWarn &&
+    p22State.typstFbOnly.warn.includes("3 条公式未排版，已用红色保留源码"),
+    JSON.stringify(p22State.typstFbOnly));
+  ok("三引擎统计未知不得显示绿色成功，须标明统计未知",
+    [p22State.wv2Unk, p22State.legUnk, p22State.typstUnk].every((s) => !s.isOk && s.isWarn && s.chipText === "完成（统计未知）" && s.warn.includes("未能获取完整公式错误统计")),
+    JSON.stringify([p22State.wv2Unk, p22State.legUnk, p22State.typstUnk]));
+  ok("历史旧任务无 export_report 保持兼容不报错，失败任务显式红色失败且不混入完成告警",
+    p22State.oldNoRep.chipText === "完成" && p22State.oldNoRep.warn === "" &&
+    p22State.failCard.isBad && p22State.failCard.chipText === "失败" && p22State.failCard.warn === "" && p22State.failCard.fail.includes("排版失败测试"),
+    JSON.stringify({ oldNoRep: p22State.oldNoRep, failCard: p22State.failCard }));
+  ok("未解析引用/表格降级/原始HTML过滤须呈橙色含内容风险，正常局部横页(info)保持绿色完成",
+    [p22State.refOnly, p22State.sparse, p22State.rawHtml].every((s) => !s.isOk && s.isWarn && s.chipText === "完成（含内容风险）" && s.warn !== "") &&
+    p22State.landInfo.isOk && !p22State.landInfo.isWarn && p22State.landInfo.chipText === "完成" && p22State.landInfo.warn === "",
+    JSON.stringify({ refOnly: p22State.refOnly, sparse: p22State.sparse, rawHtml: p22State.rawHtml, landInfo: p22State.landInfo }));
+
   ok("Typst 设置与手动重导交互回归无运行时错误", errors.length === 0, errors.join(" | "));
+  await p.close();
+}
+
+// Real KaTeX + print styles: a tag is out of flow but must reserve a lane.
+{
+  const p = await browser.newPage({ viewport: { width: 850, height: 850 } });
+  const renderRoot = new URL("../internal/render/", import.meta.url);
+  const css = fs.readFileSync(new URL("render.go", renderRoot), "utf8").split("const css = \x60")[1].split("\x60")[0];
+  const html = String.raw`<!doctype html><meta charset=utf-8>
+    <link rel=stylesheet href="/assets/katex/katex.min.css"><style>${css}</style>
+    <article class="content"><h2 id="wide-section">Results Section</h2><p id="wide-caption" class="lit-keep-next">Table 4. Dense formula comparison</p>
+    <table><thead><tr><th>ID</th><th>Value</th><th>Marker</th></tr></thead>
+    <tbody><tr><td>EE</td><td><span class="ktx-disp" data-tex="\begin{align}x&amp;=12\tag{12}\\y&amp;=34\tag{34}\end{align}"></span></td><td>RIGHT123</td></tr>
+    <tr><td>FF</td><td colspan="2"><span class="ktx-disp" data-tex="x=2\tag{21}"></span></td></tr></tbody></table></article>
+    <script src="/assets/katex/katex.min.js"></script><script src="/assets/katex/render.js"></script>`;
+  await p.route("**/*", route => {
+    const name = new URL(route.request().url()).pathname;
+    if (name === "/") return route.fulfill({ contentType: "text/html; charset=utf-8", body: html });
+    if (!/^\/assets\/katex\/(fonts\/)?[\w.-]+$/.test(name)) return route.abort();
+    return route.fulfill({ body: fs.readFileSync(new URL(name.slice(1), renderRoot)),
+      contentType: name.endsWith(".js") ? "application/javascript" : name.endsWith(".css") ? "text/css" : "font/woff2" });
+  });
+  await p.emulateMedia({ media: "print" });
+  await p.goto("http://localhost/");
+  await p.waitForFunction(() => window.__ktxDone && document.fonts.status === "loaded");
+  const result = await p.evaluate(() => {
+    const list = Array.from(document.querySelectorAll(".ktx-disp"));
+    const measure = () => {
+      prepareForPrint();
+      return list.map(el => {
+        const g = measureDisplayGeometry(el);
+        return { ratio: parseFloat(getComputedStyle(el).fontSize) / parseFloat(getComputedStyle(el.closest("td")).fontSize),
+          gap: g.tagLeft - g.bodyRight, over: formulaOverflowPx(el) };
+      });
+    };
+    const first = measure(), second = measure(), report = collectRenderReport();
+    list[0].style.fontSize = "6px";
+    delete list[1].dataset.naturalFs;
+    return { first, second, errors: report.errors, normal: report.tableMath, simulated: collectRenderReport().tableMath };
+  });
+  ok("多行编号和跨列短式保持自然字号、重复准备不累缩", result.errors.length === 0 &&
+    result.first.length === 2 && result.first.every(x => x.ratio >= 0.95 && x.gap >= 7.9 && x.over <= 2) &&
+    JSON.stringify(result.first) === JSON.stringify(result.second), JSON.stringify(result));
+  ok("多行小字只计一次，丢失自然尺寸不当成零风险", result.normal.small === 0 && result.normal.unknown === 0 &&
+    result.simulated.small === 1 && result.simulated.unknown === 1, JSON.stringify(result));
+  const crowded = await p.evaluate(async () => {
+    const table = document.querySelector("table");
+    table.tBodies[0].deleteRow(1);
+    const eq = document.createElement("span");
+    eq.className = "ktx-disp";
+    const line = Array(34).fill("x").join("+");
+    eq.dataset.tex = "\\begin{align}z&=" + line + "\\tag{71}\\\\u&=" + line + "\\tag{72}\\end{align}";
+    table.tBodies[0].rows[0].cells[1].replaceChildren(eq);
+    prepareForPrint();
+    await document.fonts.ready;
+    const read = () => {
+      prepareForPrint();
+      const g = measureDisplayGeometry(eq);
+      const marker = table.tBodies[0].rows[0].cells[2];
+      const range = document.createRange();
+      range.selectNodeContents(marker);
+      return { lines: range.getClientRects().length, over: formulaOverflowPx(eq), gap: g.tagLeft - g.bodyRight,
+        marker: range.getBoundingClientRect().left, edge: eq.getBoundingClientRect().right,
+        tracks: table.querySelectorAll("colgroup[data-lit-fit]").length, report: collectRenderReport().tableMath,
+        tableLandscape: collectRenderReport().tableLandscape, tableWidth: table.getBoundingClientRect().width,
+        contentWidth: document.querySelector(".content").getBoundingClientRect().width,
+        formulaSize: parseFloat(getComputedStyle(eq).fontSize),
+        intro: Array.from(document.querySelectorAll(".lit-table-wide-intro"), el => [el.id, getComputedStyle(el).page]) };
+    };
+    const first = read(), second = read();
+    const h2 = document.createElement("h2"); h2.id = "wide-uncaptioned-section"; h2.textContent = "Uncaptioned section";
+    const h3 = document.createElement("h3"); h3.id = "wide-uncaptioned-subsection"; h3.textContent = "Uncaptioned subsection";
+    const nextTable = table.cloneNode(true);
+    nextTable.removeAttribute("id"); nextTable.removeAttribute("style"); nextTable.className = "";
+    nextTable.querySelectorAll("colgroup").forEach(col => col.remove());
+    nextTable.querySelectorAll(".ktx-disp").forEach(el => el.removeAttribute("style"));
+    table.after(h2, h3, nextTable);
+    prepareForPrint();
+    const uncaptioned = { page: getComputedStyle(h2).page, intro: [h2, h3].map(el => el.classList.contains("lit-table-wide-intro") && getComputedStyle(el).page),
+      tableLandscape: collectRenderReport().tableLandscape };
+    const quote = document.createElement("blockquote"); quote.id = "wide-quote";
+    const quoteHeading = document.createElement("h2"); quoteHeading.textContent = "Quoted table";
+    const quoteCaption = document.createElement("p"); quoteCaption.className = "lit-keep-next"; quoteCaption.textContent = "Table 8. Quoted formula";
+    const quoteTable = nextTable.cloneNode(true); quoteTable.removeAttribute("id"); quoteTable.removeAttribute("style"); quoteTable.className = "";
+    quoteTable.querySelectorAll("colgroup").forEach(col => col.remove());
+    quoteTable.querySelectorAll(".ktx-disp").forEach(el => el.removeAttribute("style"));
+    quote.append(quoteHeading, quoteCaption, quoteTable); document.querySelector(".content").appendChild(quote);
+    prepareForPrint();
+    const quoted = { page: getComputedStyle(quoteHeading).page, background: getComputedStyle(quote).backgroundColor,
+      landscape: collectRenderReport().tableLandscape };
+    return { first, second, uncaptioned, quoted };
+  });
+  ok("超宽带编号公式保留相邻短标识，重复准备后仍为单行", crowded.first.lines === 1 &&
+    crowded.first.marker > crowded.first.edge && crowded.first.gap >= 6 && crowded.first.over <= 2 && crowded.first.tracks === 1 &&
+    crowded.first.report.small === 0 && crowded.first.tableLandscape === 1 &&
+    crowded.first.tableWidth >= crowded.first.contentWidth + 200 && crowded.first.formulaSize >= 10 &&
+    JSON.stringify(crowded.first.intro) === JSON.stringify([["wide-section", "lit-table-wide"], ["wide-caption", "lit-table-wide"]]) &&
+    JSON.stringify(crowded.first) === JSON.stringify(crowded.second) && crowded.uncaptioned.page === "lit-table-wide" &&
+    JSON.stringify(crowded.uncaptioned.intro) === JSON.stringify(["lit-table-wide", "lit-table-wide"]) && crowded.uncaptioned.tableLandscape === 2 &&
+    crowded.quoted.page === "lit-table-wide" && crowded.quoted.background === "rgba(0, 0, 0, 0)" && crowded.quoted.landscape === 3, JSON.stringify(crowded));
+  // 横页表格要相对正文栏左右对称地越出。用表格自身 em 推算负边距会随容器字号变化，
+  // 引用块、列表里的表格因此偏出页边距，成品里边框或首列被裁。
+  const alignment = await p.evaluate(() => {
+    const clone = (src) => {
+      const t = src.cloneNode(true);
+      t.removeAttribute("id"); t.removeAttribute("style"); t.className = "";
+      t.querySelectorAll("colgroup").forEach(col => col.remove());
+      t.querySelectorAll(".ktx-disp").forEach(el => el.removeAttribute("style"));
+      return t;
+    };
+    const item = document.createElement("li");
+    item.append(clone(document.querySelector("#wide-quote table")));
+    const list = document.createElement("ol"); list.append(item);
+    document.querySelector(".content").appendChild(list);
+    const clip = document.querySelector(".content").getBoundingClientRect();
+    const read = () => Array.from(document.querySelectorAll("table.lit-table-wide-page"), t => {
+      const r = t.getBoundingClientRect();
+      return [Math.round(r.left - clip.left), Math.round(clip.right - r.right)];
+    });
+    prepareForPrint();
+    const first = read();
+    prepareForPrint();
+    return { first, second: read(), landscape: collectRenderReport().tableLandscape };
+  });
+  ok("横页表格在顶层、引用块、列表内都相对正文栏对称越出，重复准备结果不变",
+    alignment.landscape === 4 && alignment.first.length === 4 &&
+    alignment.first.every(([left, right]) => left < 0 && right < 0 && Math.abs(left - right) <= 1) &&
+    JSON.stringify(alignment.first) === JSON.stringify(alignment.second), JSON.stringify(alignment));
   await p.close();
 }
 

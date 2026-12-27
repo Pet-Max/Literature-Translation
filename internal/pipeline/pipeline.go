@@ -5,11 +5,13 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"literature-translation/internal/config"
@@ -54,22 +56,23 @@ func (p *Pipeline) stage(name string) {
 // EffectiveExportOptions 记录某次导出实际生效的引擎、完整字体选择、目录、配色、单双栏与输入输出路径。
 // 不包含任何 API Key 或 Token，可安全持久化在队列任务记录中供失败后「用 WebView2 重新导出」复用。
 type EffectiveExportOptions struct {
-	Engine          string `json:"engine"`
-	FontPreset      string `json:"font_preset"`
-	FontCSS         string `json:"font_css"`                 // WebView2 基础字体栈（Typst custom 时为 Times New Roman, SimSun, serif）
-	UserFont        string `json:"user_font,omitempty"`      // 导入字体内部名
-	UserFontFile    string `json:"user_font_file,omitempty"` // 导入字体物理文件名（身份核对依据）
-	UserFontDisplay string `json:"user_font_display,omitempty"`
-	TOC             bool   `json:"toc"`
-	TwoColumn       bool   `json:"two_column"` // 实际生效的单双栏状态（Typst 恒为 false）
-	EnBg            string `json:"enbg"`
-	ZhBg            string `json:"zhbg"`
-	SourceMD        string `json:"source_md,omitempty"`
-	SourceMDHash    string `json:"source_md_hash,omitempty"`
-	RenderDir       string `json:"render_dir,omitempty"`
-	OutPDF          string `json:"out_pdf,omitempty"`
-	OutputDir       string `json:"output_dir,omitempty"`
-	Title           string `json:"title,omitempty"`
+	Engine               string `json:"engine"`
+	FontPreset           string `json:"font_preset"`
+	FontCSS              string `json:"font_css"`                 // WebView2 基础字体栈（Typst custom 时为 Times New Roman, SimSun, serif）
+	UserFont             string `json:"user_font,omitempty"`      // 导入字体内部名
+	UserFontFile         string `json:"user_font_file,omitempty"` // 导入字体物理文件名（身份核对依据）
+	UserFontDisplay      string `json:"user_font_display,omitempty"`
+	TOC                  bool   `json:"toc"`
+	TypstFormulaFallback bool   `json:"typst_formula_fallback,omitempty"`
+	TwoColumn            bool   `json:"two_column"` // 实际生效的单双栏状态（Typst 恒为 false）
+	EnBg                 string `json:"enbg"`
+	ZhBg                 string `json:"zhbg"`
+	SourceMD             string `json:"source_md,omitempty"`
+	SourceMDHash         string `json:"source_md_hash,omitempty"`
+	RenderDir            string `json:"render_dir,omitempty"`
+	OutPDF               string `json:"out_pdf,omitempty"`
+	OutputDir            string `json:"output_dir,omitempty"`
+	Title                string `json:"title,omitempty"`
 }
 
 // Pipeline 核心编排器。Cfg 为当前任务的独立快照，执行期间保持不变。
@@ -87,6 +90,9 @@ type Pipeline struct {
 	LastExportOptions *EffectiveExportOptions
 	// CleanupIncomplete 标记本次导出的暂存目录清理是否出现异常（清理异常优先阻断重导）。
 	CleanupIncomplete bool
+	// TaskID 由 GUI 传入任务 ID；CLI 或无外部任务 ID 时由导出阶段自动生成不含路径信息的随机 ID。
+	TaskID string
+
 	// 单文件解析与批量解析（探针窗口/片）的测试注入钩子：nil 走真实
 	// MinerU 客户端；测试注入假实现（直接产出结果目录，不打网络）。
 	// parseBatch 为宽容模式（条目级失败不中止批次，逐条目回报），探针
@@ -94,7 +100,7 @@ type Pipeline struct {
 	// GUI 任务流的 taskPipeline() 会复制基础管线并替换 Cfg（基础管线
 	// 创建时 Cfg 为 nil、由 PrepareTask 填充）——若用捕获 cfg 的闭包，
 	// 任务里拿到的就是 nil，实机曾触发（invalid memory address）。
-	// 测试注入打印器以模拟打印过程中输入变化或写盘失败。
+	// printMarkdownFn 为测试注入打印器以模拟打印过程中输入变化或写盘失败。
 	printMarkdownFn func(context.Context, string, string, string, export.MarkdownOptions, func(string)) (export.ExportReport, error)
 	parseOneFn      func(ctx context.Context, pdfPath, workDir string, onState func(string)) (*mineru.Result, error)
 	parseBatchFn    func(ctx context.Context, pdfPaths []string, workDir string, onState func(idx int, state string)) ([]*mineru.Result, []error, error)
@@ -321,6 +327,9 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 					Spelling: cfg.Repair.Spelling,
 					Symbols:  cfg.Repair.Symbols,
 				})
+				if reject := p.checkTableInput(st); reject != nil {
+					return nil, reject
+				}
 				if err != nil {
 					p.warnf("拼写校准失败（继续用未校准文本）：%v", err)
 				} else {
@@ -334,6 +343,9 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 		if !repairedFull {
 			if rawMD, rerr := os.ReadFile(res.MDPath); rerr == nil {
 				norm, nst := repair.NormalizeStructure(string(rawMD))
+				if rejErr := p.checkTableInput(nst); rejErr != nil {
+					return nil, rejErr
+				}
 				if norm != string(rawMD) {
 					backupRaw()
 					if werr := os.WriteFile(res.MDPath, []byte(norm), 0o644); werr != nil {
@@ -464,6 +476,9 @@ func (p *Pipeline) Recalibrate(ctx context.Context, mdPath, pdfPath string) (*re
 		}
 	}
 	st, err := repair.Apply(mdPath, srcText, repair.Options{Spelling: true, Symbols: true})
+	if reject := p.checkTableInput(st); reject != nil {
+		return nil, reject
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -487,7 +502,11 @@ func (p *Pipeline) TranslateMD(ctx context.Context, mdPath, outPDFOverride strin
 	// 规整结果写入另一个文件：SourceHash 核对原始快照，InputHash 核对实际待译输入。
 	translateInput := input.Path
 	if rawMD, rerr := os.ReadFile(input.Path); rerr == nil {
-		if norm, _ := repair.NormalizeStructure(string(rawMD)); norm != string(rawMD) {
+		norm, nst := repair.NormalizeStructure(string(rawMD))
+		if rejErr := p.checkTableInput(nst); rejErr != nil {
+			return nil, rejErr
+		}
+		if norm != string(rawMD) {
 			normPath := filepath.Join(input.dir, ".normalized-"+filepath.Base(input.Path))
 			if werr := os.WriteFile(normPath, []byte(norm), 0o644); werr == nil {
 				translateInput = normPath
@@ -582,7 +601,20 @@ func (p *Pipeline) ExportMD(ctx context.Context, mdPath, outPDF string, toc, two
 	if err != nil {
 		return "", err
 	}
-	result, err := p.export(ctx, zhTarget{MDPath: input.Path, Dir: input.dir,
+	exportInput := input.Path
+	if rawMD, rerr := os.ReadFile(input.Path); rerr == nil {
+		norm, nst := repair.NormalizeStructure(string(rawMD))
+		if rejErr := p.checkTableInput(nst); rejErr != nil {
+			return "", rejErr
+		}
+		if norm != string(rawMD) {
+			normPath := filepath.Join(input.dir, ".normalized-"+filepath.Base(mdPath))
+			if werr := os.WriteFile(normPath, []byte(norm), 0o644); werr == nil {
+				exportInput = normPath
+			}
+		}
+	}
+	result, err := p.export(ctx, zhTarget{MDPath: exportInput, Dir: input.dir,
 		Title: strings.TrimSuffix(filepath.Base(mdPath), filepath.Ext(mdPath))}, outPDF, useTOC, useTwo, input.check)
 	if err != nil {
 		return "", err
@@ -607,7 +639,11 @@ func (p *Pipeline) ExportMDPlan(ctx context.Context, mdPath string, plan *Archiv
 	defer input.Close()
 	exportInput := input.Path
 	if rawMD, rerr := os.ReadFile(input.Path); rerr == nil {
-		if norm, _ := repair.NormalizeStructure(string(rawMD)); norm != string(rawMD) {
+		norm, nst := repair.NormalizeStructure(string(rawMD))
+		if rejErr := p.checkTableInput(nst); rejErr != nil {
+			return nil, rejErr
+		}
+		if norm != string(rawMD) {
 			normPath := filepath.Join(input.dir, ".normalized-"+base)
 			if werr := os.WriteFile(normPath, []byte(norm), 0o644); werr == nil {
 				exportInput = normPath
@@ -790,11 +826,7 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 	}
 	p.stage("排版中")
 	cfg := p.Cfg
-	reqEngine := cfg.Export.Engine
-	if p.OverrideExport != nil && p.OverrideExport.Engine != "" {
-		reqEngine = p.OverrideExport.Engine
-	}
-	engineName, err := export.ResolveEngine(reqEngine)
+	engineName, err := p.requestedEngine()
 	if err != nil {
 		return "", err
 	}
@@ -809,20 +841,34 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 	if err != nil {
 		return "", err
 	}
-	defer func() {
+	stagingCleaned := false
+	cleanupStaging := func() {
+		if stagingCleaned {
+			return
+		}
+		stagingCleaned = true
 		if rmErr := os.RemoveAll(stagingDir); rmErr != nil {
 			p.CleanupIncomplete = true
 			p.warnf("本次PDF暂存目录未清理：%s（%v）", stagingDir, rmErr)
 		}
-	}()
+	}
+	defer cleanupStaging()
 	staged := filepath.Join(stagingDir, "result.pdf")
+	taskID := strings.TrimSpace(p.TaskID)
+	if taskID == "" {
+		taskID = export.NewTaskID()
+	}
+	var warnMu sync.Mutex
 	seenWarnings := map[string]bool{}
 	forward := func(level, message string) {
 		if level == "warn" {
+			warnMu.Lock()
 			if seenWarnings[message] {
+				warnMu.Unlock()
 				return
 			}
 			seenWarnings[message] = true
+			warnMu.Unlock()
 			p.warnf("%s", message)
 		} else if level == "error" {
 			if p.CB.Log != nil {
@@ -908,6 +954,15 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 			effOpts.UserFontDisplay = sel.UserFontInfo.DisplayName
 		}
 	}
+	if typOpts != nil {
+		typOpts.FormulaFallback = cfg.Export.TypstFormulaFallback
+		if p.OverrideExport != nil {
+			typOpts.FormulaFallback = p.OverrideExport.TypstFormulaFallback
+		}
+		effOpts.TypstFormulaFallback = typOpts.FormulaFallback
+	} else {
+		effOpts.TypstFormulaFallback = false
+	}
 	if h, herr := fileHash(t.MDPath); herr == nil {
 		effOpts.SourceMDHash = h
 	}
@@ -915,26 +970,96 @@ func (p *Pipeline) export(ctx context.Context, t zhTarget, outPDF string, useTOC
 	p.LastExportOptions = &effCopy
 
 	report, err := printer(ctx, t.MDPath, t.Dir, staged, export.MarkdownOptions{
-		Engine: engineName, UserFontsDir: fontsDir, Typst: typOpts, OnLog: forward,
-		Render: render.Options{Title: t.Title, FontCSS: fullCSS, UserFontCSS: ufCSS, EnBg: enBg, ZhBg: zhBg, TOC: useTOC, TwoColumn: useTwo},
+		Engine: engineName, TaskID: taskID, UserFontsDir: fontsDir, Typst: typOpts, OnLog: forward,
+		SuppressFailureSummaryLog: true,
+		Render:                    render.Options{Title: t.Title, FontCSS: fullCSS, UserFontCSS: ufCSS, EnBg: enBg, ZhBg: zhBg, TOC: useTOC, TwoColumn: useTwo},
 	}, func(s string) { p.logf("%s", s) })
+	// 暂存 PDF 状态严格以实际发布流程为准：仅当导出工人正常完成并交付暂存成品后才视为已产生，
+	// 失败路径中未通过完印校验或已回收的半成品不记为 staged_pdf=true。
+	stagedCreated := err == nil
 	repCopy := report
 	p.LastExportReport = &repCopy
 	p.CleanupIncomplete = p.CleanupIncomplete || report.CleanupIncomplete
 	for _, message := range report.Warnings {
 		forward("warn", message)
 	}
+	recordFailure := func(failErr error, stageOverride, sourceOverride string, published bool) {
+		cleanupStaging()
+		if repCopy.Failure == nil {
+			// 仅当本次失败错误自身为取消或超时时，才采集当前 ctx 的显式取消原因；
+			// 非取消/非超时错误（如资源变更、磁盘失败、引擎失败）绝不被事后取消倒灌为 user_cancelled。
+			reason, timedOut := export.CancelReasonNone, errors.Is(failErr, context.DeadlineExceeded)
+			if errors.Is(failErr, context.Canceled) {
+				reason, _, timedOut = export.CancelReasonFromContext(ctx)
+				if reason == export.CancelReasonNone {
+					reason = export.CancelReasonUnknown
+				}
+			} else if timedOut {
+				reason = export.CancelReasonTimeout
+			}
+			repCopy.Failure = export.BuildFailureRecordWithCancel(engineName, taskID, failErr, repCopy, reason, timedOut, 1, 0, stagedCreated, published)
+		} else {
+			// 保留监督器在停机瞬间已锁定的权威 CancelReason / UserCancelled / TimedOut，绝不事后反推覆写。
+			if strings.TrimSpace(repCopy.Failure.CancelReason) == "" {
+				repCopy.Failure.CancelReason = export.CancelReasonNone
+			}
+			repCopy.Failure.UserCancelled = repCopy.Failure.CancelReason == export.CancelReasonUser
+		}
+		repCopy.Failure.TaskID = taskID
+		if repCopy.Failure.Engine == "" || repCopy.Failure.Engine == "unknown" {
+			repCopy.Failure.Engine = engineName
+		}
+		if stageOverride != "" {
+			repCopy.Failure.Stage = stageOverride
+		}
+		if sourceOverride != "" {
+			repCopy.Failure.ErrorSource = sourceOverride
+		}
+		repCopy.Failure.StagedPDF = stagedCreated
+		repCopy.Failure.Published = published
+		switch {
+		case errors.Is(failErr, export.ErrCleanup):
+			repCopy.Failure.Cleanup = "process_residual"
+		case p.CleanupIncomplete:
+			repCopy.Failure.Cleanup = "dir_warning"
+		default:
+			repCopy.Failure.Cleanup = "ok"
+		}
+		repCopy.CleanupIncomplete = p.CleanupIncomplete
+		p.LastExportReport = &repCopy
+		forward("error", repCopy.Failure.LogLine())
+	}
 	if err != nil {
+		recordFailure(err, "", "", false)
 		return "", err
 	}
 	if !report.FormulaErrorsKnown {
-		forward("warn", "导出器未返回完整公式错误统计，请检查成品")
+		if report.FormulaErrors > 0 {
+			forward("warn", fmt.Sprintf("已检测到 %d 条公式显示错误提示，且导出器未返回完整公式错误统计，请检查原稿和成品", report.FormulaErrors))
+		} else {
+			forward("warn", "导出器未返回完整公式错误统计，请检查成品")
+		}
 	} else if report.FormulaErrors > 0 {
-		p.warnf("导出完成，但有%d条公式显示错误提示，请检查原稿和成品", report.FormulaErrors)
+		if report.Typst != nil && report.Typst.FormulaFallbacks > 0 {
+			fb := report.Typst.FormulaFallbacks
+			if fb > report.FormulaErrors {
+				fb = report.FormulaErrors
+			}
+			p.warnf("导出完成，但有%d条公式显示错误提示（其中%d条保留源码），请检查原稿和成品", report.FormulaErrors, fb)
+		} else {
+			p.warnf("导出完成，但有%d条公式显示错误提示，请检查原稿和成品", report.FormulaErrors)
+		}
 	}
 	finalPath, err := publishPDF(ctx, staged, outPDF, validate)
 	if err != nil {
+		recordFailure(err, "publish", "Pipeline.Publish", false)
 		return "", err
+	}
+	cleanupStaging()
+	if p.CleanupIncomplete && p.LastExportReport != nil {
+		cp := *p.LastExportReport
+		cp.CleanupIncomplete = true
+		p.LastExportReport = &cp
 	}
 	p.logf("✓ 成品：%s", finalPath)
 	if finalPath != outPDF {
@@ -996,4 +1121,39 @@ func sanitize(name string) string {
 	r := strings.NewReplacer(`\`, "_", "/", "_", ":", "_", "*", "_", "?", "_",
 		`"`, "_", "<", "_", ">", "_", "|", "_", " ", "_")
 	return r.Replace(name)
+}
+
+func (p *Pipeline) requestedEngine() (string, error) {
+	var name string
+	if p.Cfg != nil {
+		name = p.Cfg.Export.Engine
+	}
+	if p.OverrideExport != nil && p.OverrideExport.Engine != "" {
+		name = p.OverrideExport.Engine
+	}
+	return export.ResolveEngine(name)
+}
+
+func (p *Pipeline) checkTableInput(st repair.Stats) error {
+	if len(st.RejectedTables) == 0 {
+		return nil
+	}
+	// No worker ran. Do not inherit retry settings from a prior export, and
+	// never let an invalid engine override mask the original content failure.
+	engine, _ := p.requestedEngine()
+	p.LastExportOptions = nil
+	p.LastExportReport = &export.ExportReport{Engine: engine}
+	if engine == export.EngineTypst {
+		p.LastExportReport.Typst = &export.TypstReport{ErrorCategory: "entry_rejected"}
+	}
+	err := p.LastExportReport.CheckTableInput(st)
+	taskID := strings.TrimSpace(p.TaskID)
+	if taskID == "" {
+		taskID = export.NewTaskID()
+	}
+	p.LastExportReport.Failure = export.BuildFailureRecordWithCancel(engine, taskID, err, *p.LastExportReport, export.CancelReasonNone, false, 1, 0, false, false)
+	if p.CB.Log != nil {
+		p.CB.Log("error", p.LastExportReport.Failure.LogLine())
+	}
+	return err
 }

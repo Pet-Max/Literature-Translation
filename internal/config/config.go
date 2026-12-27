@@ -196,18 +196,19 @@ type UserFont struct {
 
 // Export 导出选项。
 type Export struct {
-	Engine          string `json:"engine,omitempty"`            // 空/webview2=WebView2 分段导出（默认），typst=内置自研导出，legacy=原浏览器兼容路线；不静默回退
-	Bilingual       bool   `json:"bilingual"`                   // 译文段后附原文（引用块）
-	EnBg            string `json:"enbg"`                        // 英文引用块配色预设键：paper|cool|teal|warm|none，空=paper（默认米白）
-	ZhBg            string `json:"zhbg"`                        // 中文正文纸色/墨色预设键：paper|cream|cool|teal|warm，空=paper（默认白底黑字）
-	TOC             bool   `json:"toc"`                         // 按标题层级生成目录
-	TwoColumn       bool   `json:"two_column"`                  // 双栏排版（WebView2/兼容路线生效，自研路线恒按单栏导出且不修改本字段）
-	FontPreset      string `json:"font_preset"`                 // WebView2/浏览器槽位：lxgw | songti | heiti | custom（导入字体）
-	Font            string `json:"font"`                        // WebView2/浏览器正文字体栈（中西文配对，含跨平台回退；custom 时作基础栈）
-	UserFont        string `json:"user_font"`                   // WebView2/浏览器选中的用户字体内部名，空=不用
-	FontPresetTypst string `json:"font_preset_typst,omitempty"` // 自研（Typst）槽位：songti（默认）| heiti | custom
-	UserFontTypst   string `json:"user_font_typst,omitempty"`   // 自研选中的用户字体内部名，空=不用
-	OutputDir       string `json:"output_dir"`                  // 归档根目录；GUI 留空由配置归一化为默认归档目录，CLI 无归档模式回退源文件同目录
+	Engine               string `json:"engine,omitempty"`            // 空/webview2=WebView2 分段导出（默认），typst=内置自研导出，legacy=原浏览器兼容路线；不静默回退
+	Bilingual            bool   `json:"bilingual"`                   // 译文段后附原文（引用块）
+	EnBg                 string `json:"enbg"`                        // 英文引用块配色预设键：paper|cool|teal|warm|none，空=paper（默认米白）
+	ZhBg                 string `json:"zhbg"`                        // 中文正文纸色/墨色预设键：paper|cream|cool|teal|warm，空=paper（默认白底黑字）
+	TOC                  bool   `json:"toc"`                         // 按标题层级生成目录
+	TypstFormulaFallback bool   `json:"typst_formula_fallback"`      // 仅对 Typst 不支持的单条公式保留源码，默认中止。
+	TwoColumn            bool   `json:"two_column"`                  // 双栏排版（WebView2/兼容路线生效，自研路线恒按单栏导出且不修改本字段）
+	FontPreset           string `json:"font_preset"`                 // WebView2/浏览器槽位：lxgw | songti | heiti | custom（导入字体）
+	Font                 string `json:"font"`                        // WebView2/浏览器正文字体栈（中西文配对，含跨平台回退；custom 时作基础栈）
+	UserFont             string `json:"user_font"`                   // WebView2/浏览器选中的用户字体内部名，空=不用
+	FontPresetTypst      string `json:"font_preset_typst,omitempty"` // 自研（Typst）槽位：songti（默认）| heiti | custom
+	UserFontTypst        string `json:"user_font_typst,omitempty"`   // 自研选中的用户字体内部名，空=不用
+	OutputDir            string `json:"output_dir"`                  // 归档根目录；GUI 留空由配置归一化为默认归档目录，CLI 无归档模式回退源文件同目录
 }
 
 // FontPresetDef 描述一条正文字体预设的权威定义（两条导出路线共用）。
@@ -240,14 +241,14 @@ var typstCustomFallbackFamilies = []string{"Times New Roman", "SimSun"}
 var fontPresets = []FontPresetDef{
 	{
 		Key:           "lxgw",
-		Label:         "霞鹜文楷（内嵌 · 译文风）",
+		Label:         "霞鹜文楷",
 		CSSStack:      `"Times New Roman", "LXGW WenKai", "Microsoft YaHei", serif`,
 		AllowWebView2: true,
 		AllowTypst:    false,
 	},
 	{
 		Key:           "songti",
-		Label:         "宋体 · 刊物排版风（系统）",
+		Label:         "宋体",
 		CSSStack:      `"Times New Roman", "SimSun", "Songti SC", "STSong", serif`,
 		TypstFamilies: []string{"Times New Roman", "SimSun"},
 		AllowWebView2: true,
@@ -255,7 +256,7 @@ var fontPresets = []FontPresetDef{
 	},
 	{
 		Key:           "heiti",
-		Label:         "黑体 · 屏读风（系统）",
+		Label:         "黑体",
 		CSSStack:      `"Arial", "SimHei", "Heiti SC", sans-serif`,
 		TypstFamilies: []string{"Arial", "SimHei"},
 		AllowWebView2: true,
@@ -512,7 +513,6 @@ func (c *Config) FindUserFont(internal string) *UserFont {
 	return nil
 }
 
-// Path 返回配置文件绝对路径。
 // DataDirName 本应用的用户数据目录名（%APPDATA% 下）。
 const DataDirName = "Literature Translation"
 
@@ -540,6 +540,7 @@ func DataDir() (string, error) {
 	return dir, nil
 }
 
+// Path 返回配置文件绝对路径。
 func Path() (string, error) {
 	dir, err := DataDir()
 	if err != nil {

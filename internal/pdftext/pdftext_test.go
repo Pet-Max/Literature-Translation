@@ -10,7 +10,7 @@ import (
 )
 
 func TestInspectPDFSamples(t *testing.T) {
-	samplesDir := filepath.Join("..", "..", "samples")
+	samplesDir := filepath.Join("..", "..", "docs")
 	for _, name := range []string{"example-document-en.pdf", "example-document-cn.pdf"} {
 		path := filepath.Join(samplesDir, name)
 		pages, sample, err := InspectPDF(path)

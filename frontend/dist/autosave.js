@@ -24,6 +24,7 @@ const settingsFields = {
   "cfg-llm-url": ["service", "llm.base_url"], "cfg-llm-key": ["service", "llm.api_key"],
   "cfg-llm-model": ["service", "llm.model"], "cfg-llm-conc": ["service", "llm.concurrency"],
   "cfg-bilingual": ["layout", "export.bilingual"], "cfg-toc": ["layout", "export.toc"],
+  "cfg-typst-formula-fallback": ["layout", "export.typst_formula_fallback"],
   "cfg-twocolumn": ["layout", "export.two_column"], "cfg-skiprefs": ["layout", "translate.skip_references"],
   "cfg-repair": ["layout", "repair.spelling"], "cfg-repair-symbols": ["layout", "repair.symbols"],
   "cfg-outdir": ["output", "export.output_dir"],

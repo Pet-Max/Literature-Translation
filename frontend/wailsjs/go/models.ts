@@ -3,7 +3,6 @@ export namespace app {
 	export class ConnectionResult {
 	    status: string;
 	    message: string;
-	    model_count?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new ConnectionResult(source);
@@ -13,7 +12,6 @@ export namespace app {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.status = source["status"];
 	        this.message = source["message"];
-	        this.model_count = source["model_count"];
 	    }
 	}
 	export class LogLine {
@@ -107,7 +105,7 @@ export namespace app {
 	    mineru?: any;
 	    // Go type: struct { BaseURL *string "json:\"base_url\""; APIKey *string "json:\"api_key\""; Model *string "json:\"model\""; Concurrency *int "json:\"concurrency\"" }
 	    llm?: any;
-	    // Go type: struct { Engine *string "json:\"engine\""; Bilingual *bool "json:\"bilingual\""; EnBg *string "json:\"enbg\""; ZhBg *string "json:\"zhbg\""; TOC *bool "json:\"toc\""; TwoColumn *bool "json:\"two_column\""; OutputDir *string "json:\"output_dir\"" }
+	    // Go type: struct { Engine *string "json:\"engine\""; Bilingual *bool "json:\"bilingual\""; EnBg *string "json:\"enbg\""; ZhBg *string "json:\"zhbg\""; TOC *bool "json:\"toc\""; TypstFormulaFallback *bool "json:\"typst_formula_fallback\""; TwoColumn *bool "json:\"two_column\""; OutputDir *string "json:\"output_dir\"" }
 	    export?: any;
 	    // Go type: struct { SkipReferences *bool "json:\"skip_references\"" }
 	    translate?: any;
@@ -341,6 +339,7 @@ export namespace config {
 	    enbg: string;
 	    zhbg: string;
 	    toc: boolean;
+	    typst_formula_fallback?: boolean;
 	    two_column: boolean;
 	    font_preset: string;
 	    font: string;
@@ -360,6 +359,7 @@ export namespace config {
 	        this.enbg = source["enbg"];
 	        this.zhbg = source["zhbg"];
 	        this.toc = source["toc"];
+	        this.typst_formula_fallback = source["typst_formula_fallback"];
 	        this.two_column = source["two_column"];
 	        this.font_preset = source["font_preset"];
 	        this.font = source["font"];

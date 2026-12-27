@@ -59,13 +59,17 @@ func Build(md string, opt Options) string {
 	return html
 }
 
-// BuildStats 排版构建的清洗统计：Fixes 为规则命中明细（次数口径），
-// Affected 为命中过至少一条规则的公式数（公式口径），RawHTMLOmitted 为
-// 被 goldmark 默认安全配置省略（替换为 <!-- raw HTML omitted -->）的原始 HTML 数量。
+// BuildStats 排版构建的完整统计：Scientific/RestrictedFormulas 为科学命令与受限命令审计，
+// TableAudit/FigureWarnings 为表格与图文防拆散告警，Fixes/Affected 为 TeX 窄清洗命中明细与公式数，
+// RawHTMLOmitted 为被 goldmark 默认安全配置省略的原始 HTML 数量。
 type BuildStats struct {
-	Fixes          TexFixStats
-	Affected       int
-	RawHTMLOmitted int
+	Scientific         ScientificAudit
+	RestrictedFormulas int
+	TableAudit         TableAudit
+	FigureWarnings     []string
+	Fixes              TexFixStats
+	Affected           int
+	RawHTMLOmitted     int
 }
 
 // BuildWithStats 同 Build，但额外返回 TeX 清洗统计。
@@ -84,7 +88,7 @@ func BuildWithStats(md string, opt Options) (string, BuildStats) {
 		titleMeta = html.EscapeString(doc.Title)
 		coverHTML = titleMeta
 	}
-	stats := BuildStats{Fixes: doc.fx.stats, Affected: doc.fx.affected, RawHTMLOmitted: strings.Count(body, "<!-- raw HTML omitted -->") + coverRawOmitted}
+	stats := BuildStats{Scientific: doc.ScientificAudit(), RestrictedFormulas: doc.RestrictedFormulas(), TableAudit: doc.TableAudit, FigureWarnings: doc.FigureWarnings, Fixes: doc.fx.stats, Affected: doc.fx.affected, RawHTMLOmitted: strings.Count(body, "<!-- raw HTML omitted -->") + coverRawOmitted}
 	toc := ""
 	if opt.TOC {
 		toc = buildTOC(body)
@@ -264,6 +268,8 @@ blockquote p { margin:.25em 0; }
 img { max-width:100%; display:block; margin:1em auto; }
 @media print {
   img { max-height:8.8in; width:auto; height:auto; object-fit:contain; break-inside:avoid; }
+  .lit-keep-next { break-after:avoid; page-break-after:avoid; break-inside:avoid; page-break-inside:avoid; }
+  tr { break-inside:avoid; page-break-inside:avoid; }
   blockquote > :first-child { margin-top:0; }
   blockquote > :last-child { margin-bottom:0; }
 }
@@ -273,6 +279,11 @@ th { background:#f1f2ec; }
 thead { display:table-header-group; }
 .content { overflow-wrap:anywhere; }
 pre, pre code { overflow-wrap:normal; }
+.tbl-math:not(.tbl-wrap) th, .tbl-math:not(.tbl-wrap) td { overflow-wrap:normal; }
+/* 横页宽表以正文栏为基准对称越出；10.23in 与 export/pdf.go @page lit-table-wide 可用宽度（11.69in - 2*0.70in = 10.29in）对齐并留 0.06in 余量；具体偏移由 render.js 实测后写入行内样式 */
+.tbl-math.lit-table-wide-page { box-sizing:border-box; width:10.23in; max-width:none; margin-left:calc((44rem - 10.23in) / 2); margin-right:0; }
+.tbl-compact th, .tbl-compact td { padding-inline:.4em; }
+.tbl-dense th, .tbl-dense td { padding-inline:.25em; }
 .tbl-fit { font-size:.72em; }
 .tbl-fit th, .tbl-fit td { padding:.15em .25em; }
 pre {
@@ -292,14 +303,25 @@ sup, sub { line-height:0; }
 .ktx-disp-tag-left,
 .ktx-disp-tag-left .katex-display,
 .ktx-disp-tag-left .katex-display > .katex { text-align:left; }
-.ktx-span-all { column-span:all; -webkit-column-span:all; }
+.ktx-span-all,
+.lit-table-wide-page,
+.lit-table-wide-intro { column-span:all; -webkit-column-span:all; }
+.content.lit-wide-host { columns:auto; }
 blockquote.ktx-bq-split { margin:.3em 0; }
 @media print {
   /* 必须位于 .ktx-disp 基础规则之后（同优先级），且同时放开 X/Y 避免 CSS 折算为 auto/auto */
   .ktx-disp { overflow:visible; padding:0; }
+  /* 浏览器导出器在表内公式过小后给表格单独申请横向页。命名页会在前后恢复默认竖页。 */
+  .lit-table-wide-page {
+    page: lit-table-wide;
+    break-after: page;
+    page-break-after: always;
+  }
+  .lit-table-wide-intro { page: lit-table-wide; break-after:avoid; break-inside:avoid; page-break-after:avoid; page-break-inside:avoid; }
+  .lit-table-wide-quote { background:transparent; }
 }
 .katex { font-size:1.06em; }
-.formula-error { color:#b42318; white-space:pre-wrap; }
+.formula-error { color:#b42318; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
 .katex-display { margin:0; }
 a { color:var(--teal); }
 hr { border:none; border-top:1px solid var(--line); margin:1.6em 0; }

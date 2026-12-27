@@ -446,11 +446,13 @@ func (q *TaskQueue) Retry(id string) (Task, error) {
 		// 严禁退回当前全局配置或重新触发解析/翻译。
 		ovCopy := *t.RetryOverride
 		ovCopy.Engine = export.EngineWebView2
+		ovCopy.TypstFormulaFallback = false
 		t.RetryOverride = &ovCopy
 		t.RetryOnlyExport = true
 		t.ResumeExport = t.isTranslation()
 		t.ResumeNote = ""
 		t.PauseStage = ""
+		t.PauseRequested = false
 		t.Status = StatusPending
 		t.Stage = "重新排队（WebView2 重导）"
 		t.Err = ""
@@ -471,6 +473,7 @@ func (q *TaskQueue) Retry(id string) (Task, error) {
 			(t.isTranslation() && strings.HasPrefix(t.Stage, string(StatusRendering)))
 		t.ResumeNote = "" // 上次尝试的降级原因不再适用于新一轮尝试
 		t.PauseStage = ""
+		t.PauseRequested = false
 		t.Status = StatusPending
 		t.Stage = "重新排队"
 		t.Err = ""

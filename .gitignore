@@ -30,6 +30,8 @@ test-results/
 *.test
 *.out
 *.prof
+*.cover
+coverage.html
 *.log
 *.tmp
 __pycache__/
@@ -51,10 +53,17 @@ go.work.sum
 
 # ============ 本地文档（仅本机留存，不入库） ============
 /[Cc][Hh][Aa][Nn][Gg][Ee][Ll][Oo][Gg].[Mm][Dd]
-/[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
-/[Aa][Gg][Ee][Nn][Tt].[Mm][Dd]
-/[Cc][Ll][Aa][Uu][Dd][Ee].[Mm][Dd]
-/[Cc][Ll][Aa][Uu][Dd][Ee].[Ll][Oo][Cc][Aa][Ll].[Mm][Dd]
+/[Dd][Ee][Ss][Ii][Gg][Nn].[Mm][Dd]
+/[Ss][Pp][Ee][Cc].[Mm][Dd]
+/[Ff][Ii][Dd][Ee][Ll][Ii][Tt][Yy].[Mm][Dd]
+/docs/[Cc][Hh][Aa][Nn][Gg][Ee][Ll][Oo][Gg].[Mm][Dd]
+/docs/[Dd][Ee][Ss][Ii][Gg][Nn].[Mm][Dd]
+/docs/[Ss][Pp][Ee][Cc].[Mm][Dd]
+/docs/[Ff][Ii][Dd][Ee][Ll][Ii][Tt][Yy].[Mm][Dd]
+[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
+[Aa][Gg][Ee][Nn][Tt].[Mm][Dd]
+[Cc][Ll][Aa][Uu][Dd][Ee].[Mm][Dd]
+[Cc][Ll][Aa][Uu][Dd][Ee].[Ll][Oo][Cc][Aa][Ll].[Mm][Dd]
 
 # ============ 操作系统与编辑器杂物 ============
 Thumbs.db
@@ -80,9 +89,16 @@ Literature Library/
 .queue-*
 .copy-*
 .run-*
+.normalized-*
 .lit-print-*/
 .parse-*/
 .probe-*/
+result-*/
+typst-work/
+typst-cache/
+typst-fonts/
+typst-pkg/
+typst-tmp/
 *.progress.jsonl
 *.progress-*.jsonl
 *.md.run.json
@@ -90,6 +106,10 @@ Literature Library/
 # ============ 本机私有资料（文献、证书、手工打包等，不入库） ============
 # 自定义归档放在仓库外或此目录下，避免提交原文和译文。
 /.local/
+
+# ============ 根目录临时调试截图与测试 PDF（不误伤 images/ 与 docs/） ============
+/*.png
+/*.pdf
 
 # ============ 根目录本机密钥与凭据容器（测试证书放在明确的测试目录） ============
 /*.[Pp][Ee][Mm]

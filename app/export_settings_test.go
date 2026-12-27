@@ -31,3 +31,26 @@ func TestExportEngineSelectionIsValidatedAndSaved(t *testing.T) {
 		t.Fatal("invalid patch changed configuration")
 	}
 }
+
+func TestTypstFormulaFallbackSetting(t *testing.T) {
+	a := settingsApp(t)
+	if a.GetConfig().Export.TypstFormulaFallback {
+		t.Fatal("strict must be the default")
+	}
+	for _, tc := range []struct {
+		patch string
+		want  bool
+	}{
+		{`{"export":{"engine":"typst","typst_formula_fallback":true}}`, true},
+		{`{"export":{"engine":"webview2"}}`, true},
+		{`{"export":{"typst_formula_fallback":false}}`, false},
+	} {
+		if _, err := a.UpdateSettings(patchJSON(t, tc.patch)); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := config.Load()
+		if err != nil || cfg.Export.TypstFormulaFallback != tc.want || a.GetConfig().Export.TypstFormulaFallback != tc.want {
+			t.Fatalf("fallback setting: %s %v", tc.patch, err)
+		}
+	}
+}

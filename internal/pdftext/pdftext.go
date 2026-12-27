@@ -14,6 +14,7 @@
 package pdftext
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"unicode"
 
 	"github.com/klippa-app/go-pdfium"
+	"github.com/klippa-app/go-pdfium/enums"
 	"github.com/klippa-app/go-pdfium/references"
 	"github.com/klippa-app/go-pdfium/requests"
 	"github.com/klippa-app/go-pdfium/webassembly"
@@ -245,4 +247,82 @@ func ExtractPages(pdfPath string) ([]string, error) {
 		return nil
 	})
 	return pages, err
+}
+
+// Rect 是成品 PDF 里的矩形，单位 pt，原点在页面左上角。
+type Rect struct {
+	Left   float32
+	Top    float32
+	Right  float32
+	Bottom float32
+}
+
+// PageGeometry 是一页成品的实际几何：阅读器显示的宽高、旋转角，
+// 以及顶层 PATH 图形对象（含填充块与线条边框，不递归嵌套 Form XObject）的外接矩形。
+type PageGeometry struct {
+	Width    float32
+	Height   float32
+	Rotation int
+	Fills    []Rect
+}
+
+// InspectGeometry 逐页读取成品的纸面尺寸与顶层 PATH 路径图形的外接矩形范围。
+// 目前只处理未旋转的页面；遇到带旋转的页直接返回错误，不给出未经核对的坐标。
+func InspectGeometry(pdfPath string) ([]PageGeometry, error) {
+	var pages []PageGeometry
+	err := withDocument(pdfPath, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error {
+		pages = make([]PageGeometry, pageCount)
+		for i := 0; i < pageCount; i++ {
+			g, err := pageGeometry(instance, doc, i)
+			if err != nil {
+				return err
+			}
+			pages[i] = g
+		}
+		return nil
+	})
+	return pages, err
+}
+
+func pageGeometry(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, idx int) (PageGeometry, error) {
+	var g PageGeometry
+	size, err := instance.FPDF_GetPageSizeByIndexF(&requests.FPDF_GetPageSizeByIndexF{Document: doc, Index: idx})
+	if err != nil {
+		return g, err
+	}
+	page, err := instance.FPDF_LoadPage(&requests.FPDF_LoadPage{Document: doc, Index: idx})
+	if err != nil {
+		return g, err
+	}
+	defer instance.FPDF_ClosePage(&requests.FPDF_ClosePage{Page: page.Page})
+	byRef := requests.Page{ByReference: &page.Page}
+	rot, err := instance.FPDFPage_GetRotation(&requests.FPDFPage_GetRotation{Page: byRef})
+	if err != nil {
+		return g, err
+	}
+	g.Width, g.Height, g.Rotation = size.Size.Width, size.Size.Height, int(rot.PageRotation)
+	if g.Rotation != 0 {
+		return g, fmt.Errorf("第 %d 页带旋转（%d°），暂不读取其几何", idx+1, g.Rotation*90)
+	}
+	objects, err := instance.FPDFPage_CountObjects(&requests.FPDFPage_CountObjects{Page: byRef})
+	if err != nil {
+		return g, err
+	}
+	for i := 0; i < objects.Count; i++ {
+		obj, err := instance.FPDFPage_GetObject(&requests.FPDFPage_GetObject{Page: byRef, Index: i})
+		if err != nil {
+			return g, err
+		}
+		kind, err := instance.FPDFPageObj_GetType(&requests.FPDFPageObj_GetType{PageObject: obj.PageObject})
+		if err != nil || kind.Type != enums.FPDF_PAGEOBJ_PATH {
+			continue
+		}
+		b, err := instance.FPDFPageObj_GetBounds(&requests.FPDFPageObj_GetBounds{PageObject: obj.PageObject})
+		if err != nil {
+			continue
+		}
+		// pdfium 的原点在左下角，换成左上角原点。
+		g.Fills = append(g.Fills, Rect{Left: b.Left, Top: g.Height - b.Top, Right: b.Right, Bottom: g.Height - b.Bottom})
+	}
+	return g, nil
 }

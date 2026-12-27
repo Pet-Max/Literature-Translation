@@ -26,13 +26,17 @@ type ImageResolved struct {
 
 // DocOptions 控制 Markdown 文档到 Typst 源码的转换。
 type DocOptions struct {
-	Render           render.Options
-	FontPreset       string // "songti" | "heiti" | "custom"
-	CustomFontFamily string
-	CustomFontPath   string
-	FontStack        *FontStack
-	StrokeWidth      string
-	ResolveImage     func(src string) (ImageResolved, error)
+	FormulaFallback      bool // 仅在单条公式解析失败时标记并保留原始源码。
+	Render               render.Options
+	FontPreset           string // "songti" | "heiti" | "custom"
+	CustomFontFamily     string
+	CustomFontPath       string
+	FontStack            *FontStack
+	StrokeWidth          string
+	LandscapeTables      map[int]bool
+	PreferReadableTables bool // 仅支持局部横页重试的导出器开启。
+	CellMathRawFallback  map[int]bool
+	ResolveImage         func(src string) (ImageResolved, error)
 }
 
 // ConvertError 表示文档转换因自研不支持或无法判定的构造而整体中止。
@@ -60,33 +64,40 @@ func (e *ConvertError) Unwrap() error { return e.Cause }
 
 // ConvertStats 记录一次文档转换的全部核对统计。
 type ConvertStats struct {
-	InputBytes           int                `json:"input_bytes"`
-	OutputBytes          int                `json:"output_bytes"`
-	TexFixes             render.TexFixStats `json:"tex_fixes,omitempty"`
-	TexAffected          int                `json:"tex_affected"`
-	RawHTMLOmitted       int                `json:"raw_html_omitted"`
-	DisplayFormulas      int                `json:"display_formulas"`
-	InlineFormulas       int                `json:"inline_formulas"`
-	TaggedFormulas       int                `json:"tagged_formulas"`
-	AutoNumberedFormulas int                `json:"auto_numbered_formulas"`
-	FormulaErrors        int                `json:"formula_errors"`
-	FormulaErrorsKnown   bool               `json:"formula_errors_known"`
-	Tables               int                `json:"tables"`
-	CodeBlocks           int                `json:"code_blocks"`
-	Images               int                `json:"images"`
-	NetworkImagesSkipped int                `json:"network_images_skipped"`
-	DataImages           int                `json:"data_images"`
-	MarkersSkipped       int                `json:"markers_skipped"`
-	BoldStrokedRuns      int                `json:"bold_stroked_runs"`
-	BoldStrokedChars     int                `json:"bold_stroked_chars"`
-	BoldTrueRuns         int                `json:"bold_true_runs"`
-	BoldUncoveredChars   int                `json:"bold_uncovered_chars"`
-	MissingGlyphCount    int                `json:"missing_glyph_count,omitempty"`
-	MissingGlyphSamples  []string           `json:"missing_glyph_samples,omitempty"`
-	FontDecisions        []FontDecision     `json:"font_decisions,omitempty"`
-	SpanCheckTotal       int                `json:"span_check_total"`
-	SpanCheckAccounted   int                `json:"span_check_accounted"`
-	Warnings             []string           `json:"warnings,omitempty"`
+	Scientific            render.ScientificAudit `json:"scientific"`
+	RestrictedFormulas    int                    `json:"restricted_formulas,omitempty"`
+	FormulaFallbacks      int                    `json:"formula_fallbacks"` // FormulaErrors 的子集
+	InputBytes            int                    `json:"input_bytes"`
+	OutputBytes           int                    `json:"output_bytes"`
+	TexFixes              render.TexFixStats     `json:"tex_fixes,omitempty"`
+	TexAffected           int                    `json:"tex_affected"`
+	RawHTMLOmitted        int                    `json:"raw_html_omitted"`
+	DisplayFormulas       int                    `json:"display_formulas"`
+	InlineFormulas        int                    `json:"inline_formulas"`
+	TaggedFormulas        int                    `json:"tagged_formulas"`
+	AutoNumberedFormulas  int                    `json:"auto_numbered_formulas"`
+	FormulaErrors         int                    `json:"formula_errors"`
+	FormulaErrorsKnown    bool                   `json:"formula_errors_known"`
+	TableMath             int                    `json:"table_math,omitempty"`
+	Tables                int                    `json:"tables"`
+	CodeBlocks            int                    `json:"code_blocks"`
+	Images                int                    `json:"images"`
+	NetworkImagesSkipped  int                    `json:"network_images_skipped"`
+	DataImages            int                    `json:"data_images"`
+	MarkersSkipped        int                    `json:"markers_skipped"`
+	BoldStrokedRuns       int                    `json:"bold_stroked_runs"`
+	BoldStrokedChars      int                    `json:"bold_stroked_chars"`
+	BoldTrueRuns          int                    `json:"bold_true_runs"`
+	BoldUncoveredChars    int                    `json:"bold_uncovered_chars"`
+	MissingGlyphCount     int                    `json:"missing_glyph_count,omitempty"`
+	MissingGlyphSamples   []string               `json:"missing_glyph_samples,omitempty"`
+	FontDecisions         []FontDecision         `json:"font_decisions,omitempty"`
+	SpanCheckTotal        int                    `json:"span_check_total"`
+	SpanCheckAccounted    int                    `json:"span_check_accounted"`
+	TableIncomplete       bool                   `json:"table_incomplete,omitempty"`
+	FigureWarnings        []string               `json:"figure_warnings,omitempty"`
+	TableDegradedWarnings []string               `json:"table_degraded_warnings,omitempty"`
+	Warnings              []string               `json:"warnings,omitempty"`
 }
 
 // DocResult 是一次文档转换的产出。
@@ -94,11 +105,20 @@ type DocResult struct {
 	Typst       string
 	Stats       ConvertStats
 	HelperLines map[string][2]int
+	// LandscapeUnsupported 列出命中 LandscapeTables、却位于引用块或列表等容器内的表编号
+	// （与 LandscapeTables 同一套从 0 起的编号，升序）。局部横页靠 #page 实现，而 Typst 不允许
+	// 把页面配置嵌在容器里，这些表只能留在竖页按窄页宽度排版；导出层据此给出明确告警，
+	// 不让它们冒充“已切换横向宽页”，也不静默缩小。
+	LandscapeUnsupported []int
+	// ContainerTables 按升序列出位于引用块、列表等容器内的表编号。
+	ContainerTables []int
+	// CellMathTable 按表内公式编号（Typst 源码里 fitcellmath 的 mid）给出所在表的编号，
+	// 长度等于 Stats.TableMath。导出层用它把 Typst 报出的“字号偏小”公式归回所在的表。
+	CellMathTable []int
 }
 
 // Convert 使用共用前端 render.Parse 解析 Markdown，并把文档树转换成完整的 Typst 源码。
-func Convert(md string, opt DocOptions) (DocResult, error) {
-	var res DocResult
+func Convert(md string, opt DocOptions) (res DocResult, err error) {
 	res.Stats.InputBytes = len(md)
 	res.Stats.FormulaErrorsKnown = true
 
@@ -115,6 +135,23 @@ func Convert(md string, opt DocOptions) (DocResult, error) {
 	}
 
 	doc := render.Parse(md, opt.Render)
+	res.Stats.FigureWarnings = doc.FigureWarnings
+	res.Stats.Warnings = append(res.Stats.Warnings, doc.FigureWarnings...)
+	// A strict failure must also report the objects visited before the stop.
+	defer func() {
+		res.Stats.Scientific = doc.ScientificAudit()
+		res.Stats.RestrictedFormulas = doc.RestrictedFormulas()
+		res.Stats.Warnings = append(res.Stats.Warnings, res.Stats.Scientific.Warnings()...)
+		res.Stats.TexFixes, res.Stats.TexAffected = doc.TeXStats()
+	}()
+	for _, w := range doc.TableAudit.AllWarnings() {
+		if doc.TableAudit.Incomplete {
+			res.Stats.TableIncomplete = true
+			return res, fmt.Errorf("%s", doc.TableAudit.Warning())
+		}
+		res.Stats.TableDegradedWarnings = append(res.Stats.TableDegradedWarnings, w)
+		res.Stats.Warnings = append(res.Stats.Warnings, w)
+	}
 	ctx := &docCtx{
 		doc:          doc,
 		src:          doc.Source(),
@@ -126,14 +163,22 @@ func Convert(md string, opt DocOptions) (DocResult, error) {
 		markersSeen:  make(map[string]bool),
 		resolveImage: opt.ResolveImage,
 	}
+	// 共用前端在解析后删除了原始 HTML 的脚本/样式正文，其中的冻结占位符不会再出现在正文里。
+	// 先把它们核销，后面的逐段核对才不会把这些片段当成“静默遗漏”而中止导出。
+	for key := range doc.OmittedSpans() {
+		ctx.markOmittedPlaceholders(key)
+	}
 
 	var coverTyp, coverPlain string
 	if !opt.Render.NoCoverTitle && doc.Title != "" {
 		if doc.HasCoverH1() {
 			var err error
-			coverTyp, coverPlain, err = ctx.renderCoverH1(doc.Title)
+			coverTyp, coverPlain, err = ctx.renderCoverH1()
 			if err != nil {
 				return res, err
+			}
+			if coverPlain == "" {
+				coverPlain = strings.TrimSpace(opt.Render.Title)
 			}
 		} else {
 			coverPlain = doc.Title
@@ -144,11 +189,16 @@ func Convert(md string, opt DocOptions) (DocResult, error) {
 	}
 
 	var body strings.Builder
-	if err := ctx.emitBlocks(&body, doc.Tree(), ""); err != nil {
-		return res, err
+	emitErr := ctx.emitBlocks(&body, doc.Tree(), "")
+	res.LandscapeUnsupported = ctx.landscapeUnsupported
+	res.ContainerTables = ctx.containerTables
+	res.CellMathTable = ctx.cellMathTable
+	if emitErr != nil {
+		return res, emitErr
 	}
 
 	// 核对每一个冻结占位符是否均已明确归属，不得静默遗漏。
+	res.Stats.TableMath = ctx.cellMathID
 	res.Stats.SpanCheckTotal = doc.SpanCount()
 	res.Stats.SpanCheckAccounted = len(ctx.accounted)
 	if res.Stats.SpanCheckAccounted != res.Stats.SpanCheckTotal {
@@ -158,18 +208,27 @@ func Convert(md string, opt DocOptions) (DocResult, error) {
 		}
 	}
 
-	if fixes, affected := doc.TeXStats(); len(fixes) > 0 || affected > 0 {
-		if res.Stats.TexFixes == nil {
-			res.Stats.TexFixes = render.TexFixStats{}
-		}
-		for k, v := range fixes {
-			res.Stats.TexFixes[k] += v
-		}
-		res.Stats.TexAffected += affected
-	}
-
 	var out strings.Builder
 	out.WriteString(ctx.preamble(coverPlain))
+	if ctx.aligned {
+		out.WriteString(sharedAlignment)
+	}
+	if res.Stats.FormulaFallbacks > 0 {
+		// Literal text, never evaluated as Typst. Allow long tokens to wrap in narrow cells.
+		out.WriteString(`
+#let formulasource(src) = text(fill: rgb("#b42318"), size: 0.88em)[
+  #strong[【公式未排版 · 原始源码】]#src.split("\n").map(line => line.clusters().map(c => box(text(c))).join()).join(linebreak())
+]
+`)
+	}
+	if res.Stats.FormulaErrors > res.Stats.FormulaFallbacks {
+		// FormulaRed 必须保留用户原始冻结公式（含定界符），非可执行文本且允许长串折行。
+		out.WriteString(`
+#let formulaerror(src) = text(fill: rgb("#b42318"), size: 0.88em)[
+  #strong[公式渲染失败：]#src.split("\n").map(line => line.clusters().map(c => box(text(c))).join()).join(linebreak())
+]
+`)
+	}
 	if coverTyp != "" {
 		out.WriteString("#align(center)[#block(below: 0.9em)[#text(size: 1.55em, weight: \"bold\")[" + coverTyp + "]]]\n\n")
 	}
@@ -194,6 +253,7 @@ func normalizeTypstPreset(p string) string {
 }
 
 type docCtx struct {
+	aligned      bool
 	doc          *render.Document
 	src          []byte
 	opt          DocOptions
@@ -204,14 +264,32 @@ type docCtx struct {
 	markersSeen  map[string]bool
 	resolveImage func(src string) (ImageResolved, error)
 
-	eqSeq    int
-	inBold   bool
-	inHeader bool
-	boldBuf  []boldRun
+	eqSeq            int
+	inBold           bool
+	inHeader         bool
+	inTable          bool
+	curTableID       int
+	curTableFlipped  bool
+	curTableCanWiden bool
+	inLandscapePage  bool
+	// landscapeUnsupported 记录请求了局部横页却在容器内、切不了横页的表编号。
+	landscapeUnsupported []int
+	// containerTables 记录位于引用块、列表等容器内的表编号；cellMathTable 按表内公式编号
+	// （fitcellmath 的 mid）给出所在表的编号。
+	containerTables []int
+	cellMathTable   []int
+	curCellCol      int
+	curCellColspan  int
+	tableCount      int
+	cellMathID      int
+	boldBuf         []boldRun
+	cellSample      *strings.Builder
+	cellPlain       *strings.Builder
+	cellHasMath     bool
 }
 
-func (c *docCtx) renderCoverH1(raw string) (typ string, plain string, err error) {
-	subDoc := render.Parse("# "+raw, render.Options{NoCoverTitle: true})
+func (c *docCtx) renderCoverH1() (typ string, plain string, err error) {
+	subDoc := c.doc.CoverDocument()
 	subCtx := &docCtx{
 		doc:          subDoc,
 		src:          subDoc.Source(),
@@ -223,6 +301,11 @@ func (c *docCtx) renderCoverH1(raw string) (typ string, plain string, err error)
 		markersSeen:  make(map[string]bool),
 		resolveImage: c.resolveImage,
 	}
+	// 封面一级标题里的行内 script/style 等原始文本正文同样会被共用前端删除，
+	// 先核销其中的冻结占位符，避免封面标题因公式/代码被省略而触发未处理片段拒导。
+	for key := range subDoc.OmittedSpans() {
+		subCtx.markOmittedPlaceholders(key)
+	}
 	var typBuf, plainBuf strings.Builder
 	for n := subDoc.Tree().FirstChild(); n != nil; n = n.NextSibling() {
 		if err := subCtx.emitInlineOnly(&typBuf, n); err != nil {
@@ -231,25 +314,19 @@ func (c *docCtx) renderCoverH1(raw string) (typ string, plain string, err error)
 		subCtx.collectPlain(&plainBuf, n)
 	}
 	subCtx.flushBold(&typBuf)
+	c.aligned = c.aligned || subCtx.aligned
 	if len(subCtx.accounted) != subDoc.SpanCount() {
 		return "", "", &ConvertError{
 			Kind:   FormulaUnsupported,
 			Reason: "封面标题存在未处理的冻结片段",
 		}
 	}
-	if fixes, affected := subDoc.TeXStats(); len(fixes) > 0 || affected > 0 {
-		if c.stats.TexFixes == nil {
-			c.stats.TexFixes = render.TexFixStats{}
-		}
-		for k, v := range fixes {
-			c.stats.TexFixes[k] += v
-		}
-		c.stats.TexAffected += affected
-	}
+
 	return strings.TrimSpace(typBuf.String()), strings.TrimSpace(plainBuf.String()), nil
 }
 
-// preamble 生成 Typst 文档前导配置（页面尺寸、字体栈、数学字体及四个受控溢出保护宏）。
+// preamble 生成 Typst 文档前导配置（页面尺寸、字体栈、数学字体及六个受控溢出保护宏：
+// fitdisp、fitcode、fitimg、fitcellmath、fittbl、autotbl）。
 func (c *docCtx) preamble(docTitle string) string {
 	pageFill, zhInk := zhColors(c.opt.Render.ZhBg)
 	enFill, enInk := enColors(c.opt.Render.EnBg)
@@ -376,6 +453,26 @@ func (c *docCtx) preamble(docTitle string) string {
     align(center, block(breakable: false, scale(x: s * 100%%, y: s * 100%%, reflow: true)[#img]))
   }
 })
+#let fitcellmath(body, maxw, tbl: 0, mid: 0, flipped: false, goal: 0.0, frac-inline: false) = context {
+  let base = text.size
+  let w = measure(body).width
+  if maxw == none or maxw <= 0pt or w <= maxw {
+    body
+  } else {
+    let ratio = maxw / w
+    if ratio * base < 4.5pt or (not flipped and ratio < goal) {
+      if not flipped {
+        panic("LIT-TBL-NEED-LANDSCAPE:" + str(tbl))
+      } else {
+        panic("LIT-TBL-MATH-OVERFLOW:" + str(tbl) + ":" + str(mid))
+      }
+    } else {
+      let effective = ratio * base * (if frac-inline { 0.7 } else { 1.0 })
+      let wm = if ratio < 0.70 or effective < 6pt { [#metadata(mid)<lit-small-cell>] } else { none }
+      [#wm#scale(x: ratio * 100%%, y: ratio * 100%%, reflow: true)[#body]]
+    }
+  }
+}
 #let fittbl(cols, body) = layout(avail => {
   if cols > 0 and avail.width / cols < 18pt {
     panic("LIT-TBL-OVERFLOW")
@@ -389,6 +486,72 @@ func (c *docCtx) preamble(docTitle string) string {
     it
   }
   body
+})
+#let autotbl(cols, pad, samples, bodyFn) = layout(avail => {
+  if cols > 0 and avail.width / cols < 18pt {
+    return fittbl(cols, [])
+  }
+  let ideal = range(cols).map(_ => 20pt)
+  let math-cols = range(cols).map(_ => false)
+  let data-min = range(cols).map(_ => 0pt)
+  for s in samples {
+    let rawW = measure(s.body).width
+    // Allow for the box-per-cluster break fallback and border rounding.
+    let cw = (if s.wrap { calc.min(rawW, 180pt) } else { rawW }) + 1.5pt
+    if s.cs == 1 and s.col < cols {
+      if s.math { math-cols.at(s.col) = true }
+      if s.keep { data-min.at(s.col) = calc.max(data-min.at(s.col), cw) }
+      ideal.at(s.col) = calc.max(ideal.at(s.col), cw)
+    } else if s.cs > 1 and s.col + s.cs <= cols {
+      let covered = range(s.col, s.col + s.cs)
+      let curSum = covered.map(j => ideal.at(j)).sum() + 6pt * (s.cs - 1)
+      if cw > curSum {
+        let add = (cw - curSum) / s.cs
+        for j in covered {
+          ideal.at(j) = ideal.at(j) + add
+          if s.math { math-cols.at(j) = true }
+        }
+      }
+    }
+  }
+  // Inset and measured widths must always use the same chosen padding.
+  let room = (avail.width - ideal.sum()) / cols
+  let pad = if room >= pad { pad } else { calc.max(room, 6pt) }
+  let ideal = ideal.map(w => w + pad)
+  let total = ideal.sum()
+  let tracks = if total <= avail.width {
+    let extra = (avail.width - total) / cols
+    ideal.map(w => w + extra)
+  } else {
+    let avg = avail.width / cols
+    let floors = range(cols).map(j => {
+      let min-text = calc.max(20pt + pad, avg * 0.45, data-min.at(j) + pad)
+      calc.min(ideal.at(j), if math-cols.at(j) { avg } else { min-text })
+    })
+    let floorSum = floors.sum()
+    if floorSum >= avail.width {
+      floors.map(f => f * (avail.width / floorSum))
+    } else {
+      let rem = avail.width - floorSum
+      let needs = range(cols).map(j => (ideal.at(j) - floors.at(j)) * (if math-cols.at(j) { 2.5 } else { 1.0 }))
+      // Cap each preferred track at its natural width, then share unspent space.
+      let needSum = needs.sum()
+      let first = if needSum <= 0pt {
+        floors
+      } else {
+        range(cols).map(j => calc.min(ideal.at(j), floors.at(j) + rem * (needs.at(j) / needSum)))
+      }
+      let left = avail.width - first.sum()
+      let unmet = total - first.sum()
+      if unmet <= 0pt or left <= 0pt {
+        first
+      } else {
+        range(cols).map(j => first.at(j) + left * ((ideal.at(j) - first.at(j)) / unmet))
+      }
+    }
+  }
+  let cellw(c, cs: 1) = calc.max(4pt, range(c, calc.min(cols, c + cs)).map(j => tracks.at(j)).sum() - pad)
+  fittbl(cols, bodyFn(tracks, cellw, pad / 2))
 })
 
 `, typstString(docTitle), pageFillRule, fontTuple, zhInk, mathTuple, c.strokeW, enFillRule, enInk)
@@ -455,12 +618,90 @@ func enColors(key string) (fill, ink string) {
 }
 
 func (c *docCtx) emitBlocks(b *strings.Builder, node ast.Node, indent string) error {
-	for ch := node.FirstChild(); ch != nil; ch = ch.NextSibling() {
-		if err := c.emitBlock(b, ch, indent); err != nil {
+	for ch := node.FirstChild(); ch != nil; {
+		n := c.landscapeIntro(ch)
+		if n == 0 {
+			next := ch.NextSibling()
+			if err := c.emitBlock(b, ch, indent); err != nil {
+				return err
+			}
+			ch = next
+			continue
+		}
+		// 标题与表注跟表格排在同一张横向页上，不留在前一张纵页与表格分离。
+		b.WriteString(indent + "#page(flipped: true)[\n")
+		sib := ch
+		for i := 0; i < n; i++ {
+			next := sib.NextSibling()
+			if err := c.emitBlock(b, sib, indent+"  "); err != nil {
+				return err
+			}
+			sib = next
+		}
+		c.inLandscapePage = true
+		err := c.emitTable(b, sib.(*extast.Table), indent+"  ")
+		c.inLandscapePage = false
+		if err != nil {
 			return err
 		}
+		b.WriteString(indent + "]\n\n")
+		ch = sib.NextSibling()
 	}
 	return nil
+}
+
+// landscapeIntro 返回从 from 起、应随下一张横页表格一起排到横向页的前导块数量。
+// 规则与浏览器路线一致：紧邻表格的防拆散表注段，加上其前的连续标题；表格不切横页时为 0。
+// 其间没有别的表格，所以下一张表的编号就是 c.tableCount。
+func (c *docCtx) landscapeIntro(from ast.Node) int {
+	// 引导块只为顶层表格服务：横页块不能嵌在引用块、列表等容器里（见 emitTable），
+	// 容器内的标题和表注照常留在原位，不跟着表格找横页块。
+	if _, topLevel := from.Parent().(*ast.Document); !topLevel {
+		return 0
+	}
+	n, sawCaption := 0, false
+	for s := from; s != nil; s = s.NextSibling() {
+		switch v := s.(type) {
+		case *extast.Table:
+			if c.opt.LandscapeTables[c.tableCount] {
+				return n
+			}
+			return 0
+		case *ast.Heading:
+			if sawCaption {
+				return 0
+			}
+			n++
+		case *ast.Paragraph:
+			if sawCaption || !c.doc.KeepWithNext(v) {
+				return 0
+			}
+			sawCaption, n = true, n+1
+		case *ast.HTMLBlock:
+			if !c.isHTMLComment(v) {
+				return 0
+			}
+			// 纯注释块不产生版面，不隔断标题与表格；计入引导块，照常经 emitBlock 核销。
+			n++
+		default:
+			return 0
+		}
+	}
+	return 0
+}
+
+// isHTMLComment 判断 HTML 块是否只是一条注释（不输出任何版面内容）。
+func (c *docCtx) isHTMLComment(v *ast.HTMLBlock) bool {
+	var text strings.Builder
+	for i := 0; i < v.Lines().Len(); i++ {
+		seg := v.Lines().At(i)
+		text.Write(seg.Value(c.src))
+	}
+	if v.HasClosure() {
+		text.Write(v.ClosureLine.Value(c.src))
+	}
+	trimmed := strings.TrimSpace(text.String())
+	return strings.HasPrefix(trimmed, "<!--") && strings.HasSuffix(trimmed, "-->") && !strings.Contains(strings.TrimSuffix(strings.TrimPrefix(trimmed, "<!--"), "-->"), "-->")
 }
 
 func (c *docCtx) emitBlock(b *strings.Builder, n ast.Node, indent string) error {
@@ -473,6 +714,25 @@ func (c *docCtx) emitBlock(b *strings.Builder, n ast.Node, indent string) error 
 		c.flushBold(&line)
 		b.WriteString(indent + "#heading(level: " + strconv.Itoa(v.Level) + ")[" + strings.TrimSpace(line.String()) + "]\n\n")
 	case *ast.Paragraph:
+		if c.doc.KeepWithNext(v) {
+			var inner strings.Builder
+			if handled, err := c.tryEmitStandaloneSpan(&inner, v, indent); err != nil {
+				return err
+			} else if !handled {
+				var line strings.Builder
+				if err := c.emitInlineChildren(&line, v); err != nil {
+					return err
+				}
+				c.flushBold(&line)
+				if txt := strings.TrimSpace(line.String()); txt != "" {
+					inner.WriteString(indent + txt + "\n")
+				}
+			}
+			if content := strings.TrimSpace(inner.String()); content != "" {
+				b.WriteString(indent + "#block(width: 100%, sticky: true)[\n" + strings.TrimRight(inner.String(), "\n") + "\n" + indent + "]\n\n")
+			}
+			return nil
+		}
 		if handled, err := c.tryEmitStandaloneSpan(b, v, indent); err != nil || handled {
 			return err
 		}
@@ -580,6 +840,9 @@ func (c *docCtx) emitBlock(b *strings.Builder, n ast.Node, indent string) error 
 			seg := v.Lines().At(i)
 			c.markOmittedPlaceholders(string(seg.Value(c.src)))
 		}
+		if v.HasClosure() {
+			c.markOmittedPlaceholders(string(v.ClosureLine.Value(c.src)))
+		}
 	case *ast.LinkReferenceDefinition:
 		// 未引用或带标题的链接引用定义本身不向正文输出，显式核销其中的冻结占位符，防止 SpanCheck 误报。
 		c.markOmittedPlaceholders(string(v.Label))
@@ -639,9 +902,10 @@ func (c *docCtx) emitCodeBlock(b *strings.Builder, indent, lang, code string) {
 	c.stats.CodeBlocks++
 	if lang == "" {
 		b.WriteString(indent + "#fitcode(raw(block: true, " + typstStringPreserveLF(code) + "))\n\n")
-		return
+	} else {
+		b.WriteString(indent + "#fitcode(raw(block: true, lang: " + typstString(lang) + ", " + typstStringPreserveLF(code) + "))\n\n")
 	}
-	b.WriteString(indent + "#fitcode(raw(block: true, lang: " + typstString(lang) + ", " + typstStringPreserveLF(code) + "))\n\n")
+	c.writeSampleBox()
 }
 
 func typstStringPreserveLF(s string) string {
@@ -672,50 +936,107 @@ func typstStringPreserveLF(s string) string {
 
 func (c *docCtx) emitTable(b *strings.Builder, tbl *extast.Table, indent string) error {
 	c.stats.Tables++
-	var header []string
-	var bodyRows [][]string
+	plan := c.doc.TablePlan(tbl)
+	headerRows := 1
+	if plan != nil {
+		headerRows = plan.HeaderRows
+	}
+	var rawRows []ast.Node
 	maxCols := 0
-
 	for r := tbl.FirstChild(); r != nil; r = r.NextSibling() {
 		switch rowNode := r.(type) {
-		case *extast.TableHeader:
-			c.inHeader = true
+		case *extast.TableHeader, *extast.TableRow:
+			rawRows = append(rawRows, rowNode)
+			colCount := 0
 			for cell := rowNode.FirstChild(); cell != nil; cell = cell.NextSibling() {
-				var cb strings.Builder
-				if err := c.emitInlineChildren(&cb, cell); err != nil {
-					c.inHeader = false
-					return err
-				}
-				c.flushBold(&cb)
-				header = append(header, strings.TrimSpace(cb.String()))
+				colCount++
 			}
-			c.inHeader = false
-			if len(header) > maxCols {
-				maxCols = len(header)
+			if colCount > maxCols {
+				maxCols = colCount
 			}
-		case *extast.TableRow:
-			var rowCells []string
-			for cell := rowNode.FirstChild(); cell != nil; cell = cell.NextSibling() {
-				var cb strings.Builder
-				if err := c.emitInlineChildren(&cb, cell); err != nil {
-					return err
-				}
-				c.flushBold(&cb)
-				rowCells = append(rowCells, strings.TrimSpace(cb.String()))
-			}
-			c.markExtraTableRowCols(rowNode.Pos(), len(tbl.Alignments))
-			if len(rowCells) > maxCols {
-				maxCols = len(rowCells)
-			}
-			bodyRows = append(bodyRows, rowCells)
 		}
 	}
-	if maxCols == 0 {
+	if maxCols == 0 || len(rawRows) == 0 {
 		return nil
 	}
 
-	// 计算定宽列比例，防止宽表横向溢出页面并避免对整表做 scale。
-	colSpec := tableColumnWidths(maxCols, header, bodyRows)
+	tblID := c.tableCount
+	c.tableCount++
+	flipped := c.opt.LandscapeTables != nil && c.opt.LandscapeTables[tblID]
+	_, topLevel := tbl.Parent().(*ast.Document)
+
+	covered, anchors := buildTypstSpanLookup(len(rawRows), maxCols, plan)
+	allRows := make([][]typstCellData, len(rawRows))
+	c.inTable = true
+	c.curTableID = tblID
+	// flipped 只表示“局部横页已请求过，不要再要”：表内公式低于 4.5pt 时按 LIT-TBL-MATH-OVERFLOW
+	// 处理（开启「异常公式标红继续导出」时据此退回源码），而不是再次请求横页。它不等于表格真的排进了横页块。
+	c.curTableFlipped = flipped
+	c.curTableCanWiden = topLevel && c.opt.PreferReadableTables && !flipped
+	if !topLevel {
+		c.containerTables = append(c.containerTables, tblID)
+	}
+	if flipped && !topLevel {
+		// 局部横页靠 #page(flipped: true) 实现，Typst 不允许把页面配置嵌在引用块、列表等容器里
+		// （报 page configuration is not allowed inside of containers）。容器内的表即使请求了横页
+		// 也只能留在竖页、按容器内的窄页宽度排版；记下编号交给导出层明示，而不是编译失败。
+		c.landscapeUnsupported = append(c.landscapeUnsupported, tblID)
+	}
+	defer func() {
+		c.inTable = false
+		c.curTableFlipped = false
+		c.curTableCanWiden = false
+		c.inHeader = false
+		c.cellSample = nil
+		c.cellPlain = nil
+		c.cellHasMath = false
+	}()
+	mathStart := c.cellMathID
+	for rowIdx, rowNode := range rawRows {
+		isHdr := headerRows > 0 && rowIdx < headerRows
+		c.inHeader = isHdr
+		var rowCells []typstCellData
+		colIdx := 0
+		for cell := rowNode.FirstChild(); cell != nil; cell = cell.NextSibling() {
+			if colIdx < maxCols && covered[rowIdx][colIdx] && (anchors[[2]int{rowIdx, colIdx}] == render.TableSpan{}) {
+				c.markNodePlaceholdersOmitted(cell)
+				rowCells = append(rowCells, typstCellData{})
+				colIdx++
+				continue
+			}
+			c.curCellCol = colIdx
+			c.curCellColspan = 1
+			if sp, ok := anchors[[2]int{rowIdx, colIdx}]; ok && sp.ColSpan > 1 {
+				c.curCellColspan = sp.ColSpan
+			}
+			var cb, sb, pb strings.Builder
+			c.cellSample = &sb
+			c.cellPlain = &pb
+			c.cellHasMath = false
+			err := c.emitInlineChildren(&cb, cell)
+			c.flushBold(&cb)
+			c.cellSample = nil
+			c.cellPlain = nil
+			if err != nil {
+				return err
+			}
+			rowCells = append(rowCells, typstCellData{
+				body:       strings.TrimSpace(cb.String()),
+				sampleBody: strings.TrimSpace(sb.String()),
+				hasMath:    c.cellHasMath,
+				plainWidth: visibleUnits(strings.TrimSpace(pb.String())),
+			})
+			colIdx++
+		}
+		c.inHeader = false
+		allRows[rowIdx] = rowCells
+	}
+	// 表内公式编号在发射单元格时连续分配，这一段全部属于当前表。导出层据此把 Typst 报出的
+	// “字号偏小”公式归回所在的表，再结合表是否在容器内，判断是不是容器里切不了横页的宽表。
+	for mid := mathStart; mid < c.cellMathID; mid++ {
+		c.cellMathTable = append(c.cellMathTable, tblID)
+	}
+
 	alignList := make([]string, maxCols)
 	for i := 0; i < maxCols; i++ {
 		al := extast.AlignNone
@@ -733,57 +1054,262 @@ func (c *docCtx) emitTable(b *strings.Builder, tbl *extast.Table, indent string)
 	}
 
 	cellFont := "0.95em"
-	cellInset := "(x: 9pt, y: 4.5pt)"
+	cellInset := "(x: insetX, y: 4.5pt)"
+	cellPad := "18pt"
 	if maxCols >= 7 {
-		cellFont = "0.72em"
-		cellInset = "(x: 3pt, y: 2.5pt)"
+		cellFont = []string{"0.88em", "0.84em", "0.80em", "0.76em", "0.72em"}[min(maxCols-7, 4)]
+		cellInset = "(x: insetX, y: 2.5pt)"
+		cellPad = "6pt"
 	}
 
-	b.WriteString(indent + "#block(width: 100%, above: 1em, below: 1em)[#set text(size: " + cellFont + ")\n")
-	b.WriteString(indent + "  #fittbl(" + strconv.Itoa(maxCols) + ", table(\n")
-	b.WriteString(indent + "    columns: (" + strings.Join(colSpec, ", ") + "),\n")
-	b.WriteString(indent + "    align: (" + strings.Join(alignList, ", ") + "),\n")
-	b.WriteString(indent + "    stroke: 0.5pt + rgb(\"#d8dad2\"),\n")
-	b.WriteString(indent + "    fill: (x, y) => if y == 0 { rgb(\"#f1f2ec\") },\n")
-	b.WriteString(indent + "    inset: " + cellInset + ",\n")
-	if len(header) > 0 {
-		for len(header) < maxCols {
-			header = append(header, "")
+	samples := buildTypstTableSamples(maxCols, allRows, headerRows, anchors, covered)
+	blockIndent := indent
+	// 只有顶层表能排进横页块：容器内请求了横页的表没有可进的横页块（landscapeIntro 同样只认顶层）。
+	if flipped && topLevel && !c.inLandscapePage {
+		b.WriteString(indent + "#page(flipped: true)[\n")
+		blockIndent = indent + "  "
+	}
+	b.WriteString(blockIndent + "#block(width: 100%, above: 1em, below: 1em)[#set text(size: " + cellFont + ")\n")
+	b.WriteString(blockIndent + "  #autotbl(" + strconv.Itoa(maxCols) + ", " + cellPad + ", (\n")
+	for _, sm := range samples {
+		wrapStr := "false"
+		if sm.wrap {
+			wrapStr = "true"
 		}
-		b.WriteString(indent + "    table.header(")
-		for _, cell := range header {
-			if cell == "" {
-				b.WriteString("[], ")
+		b.WriteString(blockIndent + "    (col: " + strconv.Itoa(sm.col) + ", cs: " + strconv.Itoa(sm.cs) + ", wrap: " + wrapStr + ", math: " + strconv.FormatBool(sm.math) + ", keep: " + strconv.FormatBool(sm.keep) + ", body: [" + sm.body + "]),\n")
+	}
+	b.WriteString(blockIndent + "  ), (cols, cellw, insetX) => table(\n")
+	b.WriteString(blockIndent + "    columns: cols,\n")
+	b.WriteString(blockIndent + "    align: (" + strings.Join(alignList, ", ") + "),\n")
+	b.WriteString(blockIndent + "    stroke: 0.5pt + rgb(\"#d8dad2\"),\n")
+	if headerRows > 0 {
+		b.WriteString(blockIndent + "    fill: (x, y) => if y < " + strconv.Itoa(headerRows) + " { rgb(\"#f1f2ec\") },\n")
+	}
+	b.WriteString(blockIndent + "    inset: " + cellInset + ",\n")
+
+	formatCell := func(r, col int, content string, strongHdr bool) string {
+		if covered[r][col] && (anchors[[2]int{r, col}] == render.TableSpan{}) {
+			return ""
+		}
+		inner := "[]"
+		if content != "" {
+			if strongHdr {
+				inner = "[#strong[" + content + "]]"
 			} else {
-				b.WriteString("[#strong[" + cell + "]], ")
+				inner = "[" + content + "]"
 			}
 		}
-		b.WriteString("),\n")
-	}
-	for _, row := range bodyRows {
-		for len(row) < maxCols {
-			row = append(row, "")
+		if sp, ok := anchors[[2]int{r, col}]; ok && (sp.RowSpan > 1 || sp.ColSpan > 1) {
+			var args []string
+			if sp.ColSpan > 1 {
+				args = append(args, "colspan: "+strconv.Itoa(sp.ColSpan))
+			}
+			if sp.RowSpan > 1 {
+				args = append(args, "rowspan: "+strconv.Itoa(sp.RowSpan))
+			}
+			return "table.cell(" + strings.Join(args, ", ") + ")" + inner
 		}
-		b.WriteString(indent + "    ")
-		for _, cell := range row {
-			b.WriteString("[" + cell + "], ")
+		return inner
+	}
+
+	if headerRows > 0 && headerRows <= len(allRows) {
+		b.WriteString(blockIndent + "    table.header(\n")
+		for r := 0; r < headerRows; r++ {
+			b.WriteString(blockIndent + "      ")
+			row := allRows[r]
+			for col := 0; col < maxCols; col++ {
+				cell := ""
+				if col < len(row) {
+					cell = row[col].body
+				}
+				if out := formatCell(r, col, cell, true); out != "" {
+					b.WriteString(out + ", ")
+				}
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString(blockIndent + "    ),\n")
+	}
+	bodyStart := headerRows
+	if bodyStart < 0 || bodyStart > len(allRows) {
+		bodyStart = 0
+	}
+	for r := bodyStart; r < len(allRows); r++ {
+		row := allRows[r]
+		b.WriteString(blockIndent + "    ")
+		for col := 0; col < maxCols; col++ {
+			cell := ""
+			if col < len(row) {
+				cell = row[col].body
+			}
+			if out := formatCell(r, col, cell, false); out != "" {
+				b.WriteString(out + ", ")
+			}
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString(indent + "  ))\n")
-	b.WriteString(indent + "]\n\n")
+	b.WriteString(blockIndent + "  ))\n")
+	b.WriteString(blockIndent + "]\n\n")
+	if flipped && topLevel && !c.inLandscapePage {
+		b.WriteString(indent + "]\n\n")
+	}
 	return nil
 }
 
-var (
-	typstMarkupStripRe = regexp.MustCompile(`#(?:bstroke|strong)\[|#\{emph\[|#link\("[^"]*"\)\[|\]`)
-	typstRawWrapRe     = regexp.MustCompile(`#raw\("([^"]*)"\)`)
-)
+type typstTableSample struct {
+	col  int
+	cs   int
+	wrap bool
+	math bool
+	keep bool
+	body string
+}
 
-func visibleCellWidth(cell string) int {
-	clean := typstRawWrapRe.ReplaceAllString(cell, "$1")
-	clean = typstMarkupStripRe.ReplaceAllString(clean, "")
-	clean = strings.TrimSpace(clean)
+// typstCellData 在单遍构建表格单元格时同步产出正式排版内容与采样安全测量样本，
+// 避免对已序列化的 Typst 文本做二次字符串重写而把用户字面内容解释为代码调用。
+type typstCellData struct {
+	body       string
+	sampleBody string
+	hasMath    bool
+	plainWidth int
+}
+
+func (c *docCtx) writeSample(s string) {
+	if c.cellSample != nil {
+		c.cellSample.WriteString(s)
+	}
+}
+
+func (c *docCtx) writeSamplePlain(s string) {
+	if c.cellPlain != nil {
+		c.cellPlain.WriteString(s)
+	}
+}
+
+func (c *docCtx) writeSampleBox() {
+	if c.cellSample != nil {
+		c.cellSample.WriteString("#box(width: 48pt)")
+	}
+	if c.cellPlain != nil {
+		c.cellPlain.WriteString("#box(width: 48pt)")
+	}
+}
+
+func buildTypstTableSamples(maxCols int, allRows [][]typstCellData, headerRows int, anchors map[[2]int]render.TableSpan, covered [][]bool) []typstTableSample {
+	type cand struct {
+		score  int
+		sample typstTableSample
+	}
+	// Bound measurement by column count, not row count. Keep a header, a short
+	// atomic value, prose and two maths independently: long notes must not
+	// evict the only formula, nor may two equations evict a column heading.
+	bestSingle := make([][5]cand, maxCols)
+	bestSpan := make(map[[2]int]cand)
+	var spanOrder [][2]int
+
+	for r, row := range allRows {
+		isHdr := r < headerRows
+		for col := 0; col < len(row) && col < maxCols; col++ {
+			if covered[r][col] && (anchors[[2]int{r, col}] == render.TableSpan{}) {
+				continue
+			}
+			cd := row[col]
+			safe := cd.sampleBody
+			if safe == "" {
+				continue
+			}
+			if isHdr {
+				safe = "#strong[" + safe + "]"
+			}
+			hasMath := cd.hasMath
+			plainLen := cd.plainWidth
+			wrap := !hasMath && !isHdr && plainLen > 28
+			score := plainLen
+			if hasMath {
+				score += 40
+			}
+			cs := 1
+			if sp, ok := anchors[[2]int{r, col}]; ok && sp.ColSpan > 1 {
+				cs = sp.ColSpan
+			}
+			sm := typstTableSample{col: col, cs: cs, wrap: wrap, math: hasMath, keep: !hasMath && !isHdr && plainLen <= 14, body: safe}
+			item := cand{score: score, sample: sm}
+			if cs > 1 {
+				k := [2]int{col, cs}
+				old, exists := bestSpan[k]
+				if !exists {
+					spanOrder = append(spanOrder, k)
+				}
+				if !exists || (hasMath && !old.sample.math) || (hasMath == old.sample.math && score > old.score) {
+					bestSpan[k] = item
+				}
+				continue
+			}
+			list := &bestSingle[col]
+			slot := 0
+			switch {
+			case hasMath:
+				slot = 3
+				if list[3].score > list[4].score {
+					slot = 4
+				}
+			case isHdr:
+				slot = 1
+			case sm.keep:
+				slot = 2
+			}
+			if list[slot].sample.body == "" || score > list[slot].score {
+				list[slot] = item
+			}
+		}
+	}
+	var out []typstTableSample
+	for _, list := range bestSingle {
+		for _, cd := range list {
+			if cd.sample.body != "" {
+				out = append(out, cd.sample)
+			}
+		}
+	}
+	// Independent budget for spans even when ordinary tracks used all slots.
+	spanLimit := len(out) + 48
+	for _, math := range []bool{true, false} {
+		for _, key := range spanOrder {
+			if s := bestSpan[key].sample; s.math == math {
+				out = append(out, s)
+				if len(out) >= spanLimit {
+					return out
+				}
+			}
+		}
+	}
+	return out
+}
+
+func buildTypstSpanLookup(rows, cols int, plan *render.TablePlan) ([][]bool, map[[2]int]render.TableSpan) {
+	covered := make([][]bool, rows)
+	for i := range covered {
+		covered[i] = make([]bool, cols)
+	}
+	anchors := make(map[[2]int]render.TableSpan)
+	if plan == nil {
+		return covered, anchors
+	}
+	for _, sp := range plan.Spans {
+		if sp.Row < 0 || sp.Col < 0 || sp.Row+sp.RowSpan > rows || sp.Col+sp.ColSpan > cols {
+			continue
+		}
+		anchors[[2]int{sp.Row, sp.Col}] = sp
+		for rr := sp.Row; rr < sp.Row+sp.RowSpan; rr++ {
+			for cc := sp.Col; cc < sp.Col+sp.ColSpan; cc++ {
+				covered[rr][cc] = true
+			}
+		}
+	}
+	return covered, anchors
+}
+
+func visibleUnits(clean string) int {
 	units := 0
 	for _, r := range clean {
 		if r >= 0x2E80 {
@@ -793,33 +1319,6 @@ func visibleCellWidth(cell string) int {
 		}
 	}
 	return units
-}
-
-func tableColumnWidths(maxCols int, header []string, bodyRows [][]string) []string {
-	weights := make([]int, maxCols)
-	for i := range weights {
-		weights[i] = 8
-	}
-	measureRow := func(row []string, pad int) {
-		for i := 0; i < len(row) && i < maxCols; i++ {
-			w := visibleCellWidth(row[i]) + pad
-			if w > 36 {
-				w = 36
-			}
-			if w > weights[i] {
-				weights[i] = w
-			}
-		}
-	}
-	measureRow(header, 2)
-	for _, r := range bodyRows {
-		measureRow(r, 0)
-	}
-	out := make([]string, maxCols)
-	for i, w := range weights {
-		out[i] = strconv.Itoa(w) + "fr"
-	}
-	return out
 }
 
 func (c *docCtx) emitInlineOnly(b *strings.Builder, n ast.Node) error {
@@ -850,6 +1349,8 @@ func (c *docCtx) emitInline(b *strings.Builder, n ast.Node) error {
 		if v.HardLineBreak() {
 			c.flushBold(b)
 			b.WriteString(" \\\n")
+			c.writeSample(" \\\n")
+			c.writeSamplePlain("\n")
 		} else if v.SoftLineBreak() {
 			c.pushTextOrWrite(b, "\n")
 		}
@@ -859,7 +1360,11 @@ func (c *docCtx) emitInline(b *strings.Builder, n ast.Node) error {
 		}
 	case *ast.CodeSpan:
 		c.flushBold(b)
-		b.WriteString(`#raw(` + typstString(c.restoreCodePlaceholders(c.codeSpanText(v))) + `)`)
+		rawTxt := c.restoreCodePlaceholders(c.codeSpanText(v))
+		rendered := `#raw(` + typstString(rawTxt) + `)`
+		b.WriteString(rendered)
+		c.writeSample(rendered)
+		c.writeSamplePlain(rawTxt)
 	case *ast.Emphasis:
 		if v.Level == 2 {
 			if c.inBold || c.inHeader {
@@ -872,35 +1377,41 @@ func (c *docCtx) emitInline(b *strings.Builder, n ast.Node) error {
 			return err
 		}
 		c.flushBold(b)
-		var inner strings.Builder
-		if err := c.emitInlineChildren(&inner, v); err != nil {
+		inner, innerSample, err := c.emitInlineGroup(v)
+		if err != nil {
 			return err
 		}
-		c.flushBold(&inner)
-		b.WriteString("#{emph[" + inner.String() + "]}")
+		b.WriteString("#{emph[" + inner + "]}")
+		c.writeSample("#{emph[" + innerSample + "]}")
 	case *ast.Link:
 		c.flushBold(b)
-		var inner strings.Builder
-		if err := c.emitInlineChildren(&inner, v); err != nil {
+		inner, innerSample, err := c.emitInlineGroup(v)
+		if err != nil {
 			return err
 		}
-		c.flushBold(&inner)
 		c.markOmittedPlaceholders(string(v.Title))
 		dest := c.restoreCodePlaceholders(string(v.Destination))
 		if !isSafeLinkDest(dest) {
-			b.WriteString(inner.String())
+			b.WriteString(inner)
+			c.writeSample(innerSample)
 			return nil
 		}
-		b.WriteString(`#link(` + typstString(dest) + `)[` + inner.String() + `]`)
+		b.WriteString(`#link(` + typstString(dest) + `)[` + inner + `]`)
+		c.writeSample(`#link(` + typstString(dest) + `)[` + innerSample + `]`)
 	case *ast.AutoLink:
 		c.flushBold(b)
 		url := c.restoreCodePlaceholders(string(v.URL(c.src)))
 		label := c.restoreCodePlaceholders(string(v.Label(c.src)))
+		escLabel := escapeTypstMarkup(label)
+		c.writeSamplePlain(label)
 		if !isSafeLinkDest(url) {
-			b.WriteString(escapeTypstMarkup(label))
+			b.WriteString(escLabel)
+			c.writeSample(escLabel)
 			return nil
 		}
-		b.WriteString(`#link(` + typstString(url) + `)[` + escapeTypstMarkup(label) + `]`)
+		rendered := `#link(` + typstString(url) + `)[` + escLabel + `]`
+		b.WriteString(rendered)
+		c.writeSample(rendered)
 	case *ast.Image:
 		c.flushBold(b)
 		c.markNodePlaceholdersOmitted(v)
@@ -930,6 +1441,18 @@ func isSafeLinkDest(dest string) bool {
 	return true
 }
 
+func (c *docCtx) emitInlineGroup(n ast.Node) (body, sample string, err error) {
+	var inner, innerSample strings.Builder
+	prevSample := c.cellSample
+	if prevSample != nil {
+		c.cellSample = &innerSample
+	}
+	err = c.emitInlineChildren(&inner, n)
+	c.flushBold(&inner)
+	c.cellSample = prevSample
+	return inner.String(), innerSample.String(), err
+}
+
 func (c *docCtx) emitImage(b *strings.Builder, dest string) error {
 	c.stats.Images++
 	if c.resolveImage != nil {
@@ -949,6 +1472,7 @@ func (c *docCtx) emitImage(b *strings.Builder, dest string) error {
 		}
 		p := filepath.ToSlash(resolved.TypstPath)
 		b.WriteString("\n#fitimg(image(" + typstString(p) + "))\n")
+		c.writeSampleBox()
 		return nil
 	}
 	lower := strings.ToLower(strings.TrimSpace(dest))
@@ -961,6 +1485,7 @@ func (c *docCtx) emitImage(b *strings.Builder, dest string) error {
 	}
 	rel := render.RelativeImageURL(dest)
 	b.WriteString("\n#fitimg(image(" + typstString(filepath.ToSlash(rel)) + "))\n")
+	c.writeSampleBox()
 	return nil
 }
 
@@ -978,6 +1503,7 @@ func (c *docCtx) pushTextOrWrite(b *strings.Builder, plain string) {
 		return
 	}
 	c.recordGlyphCoverage(plain)
+	c.writeSamplePlain(plain)
 	if c.inBold && !c.inHeader {
 		for _, r := range splitBoldRuns(plain, c.stack) {
 			if n := len(c.boldBuf); n > 0 && c.boldBuf[n-1].kind == r.kind {
@@ -989,7 +1515,9 @@ func (c *docCtx) pushTextOrWrite(b *strings.Builder, plain string) {
 		}
 		return
 	}
-	b.WriteString(escapeTypstMarkup(plain))
+	esc := escapeTypstMarkup(plain)
+	b.WriteString(esc)
+	c.writeSample(esc)
 }
 
 // flushBold 把 boldBuf 中已合并的加粗片段按真粗体（#strong）或描边模拟（#bstroke）刷写到输出并清空缓冲。
@@ -999,18 +1527,21 @@ func (c *docCtx) flushBold(b *strings.Builder) {
 	}
 	for _, piece := range c.boldBuf {
 		esc := escapeTypstMarkup(piece.text)
+		var out string
 		switch piece.kind {
 		case boldRunStroke:
 			c.stats.BoldStrokedRuns++
 			c.stats.BoldStrokedChars += len([]rune(strings.TrimSpace(piece.text)))
-			b.WriteString("#bstroke[" + esc + "]")
+			out = "#bstroke[" + esc + "]"
 		case boldRunUncovered:
 			c.stats.BoldUncoveredChars += piece.uncoveredN
-			b.WriteString("#strong[" + esc + "]")
+			out = "#strong[" + esc + "]"
 		default:
 			c.stats.BoldTrueRuns++
-			b.WriteString("#strong[" + esc + "]")
+			out = "#strong[" + esc + "]"
 		}
+		b.WriteString(out)
+		c.writeSample(out)
 	}
 	c.boldBuf = c.boldBuf[:0]
 }
@@ -1056,7 +1587,38 @@ func (c *docCtx) emitInlineText(b *strings.Builder, s string, decodeMD bool) err
 	return nil
 }
 
+// The fallback is deliberately local to the parser result. File, font, span
+// accounting and layout failures must still abort the document.
+func (c *docCtx) unsupportedFormula(b *strings.Builder, raw, tex string, res FormulaResult, display bool) error {
+	if !c.opt.FormulaFallback {
+		return &ConvertError{Kind: res.Kind, Pos: res.Pos, HasPos: true, Reason: res.Reason, Snippet: tex}
+	}
+	c.stats.FormulaErrors++
+	c.stats.FormulaFallbacks++
+	if c.stats.FormulaFallbacks <= 5 {
+		c.stats.Warnings = append(c.stats.Warnings, fmt.Sprintf("第 %d 条公式无法排版，已保留源码（公式内偏移 %d）", c.stats.DisplayFormulas+c.stats.InlineFormulas, res.Pos))
+	}
+	if display && !c.inTable {
+		b.WriteString("\n#block(width: 100%, breakable: true)[")
+	}
+	b.WriteString("#formulasource(" + typstStringPreserveLF(raw) + ")")
+	c.writeSampleBox()
+	if display && !c.inTable {
+		b.WriteString("]\n\n")
+	}
+	return nil
+}
+
 func (c *docCtx) emitFrozenInline(b *strings.Builder, raw string) error {
+	if v, ok := c.doc.ReferenceText(raw, true); ok {
+		c.pushTextOrWrite(b, v)
+		return nil
+	}
+	if raw == "<br>" {
+		b.WriteString("#linebreak()")
+		c.writeSample("#linebreak()")
+		return nil
+	}
 	if render.IsFencedCodeSpan(raw) {
 		lang, code := render.UnpackFencedCode(raw)
 		c.emitCodeBlock(b, "", lang, code)
@@ -1070,32 +1632,74 @@ func (c *docCtx) emitFrozenInline(b *strings.Builder, raw string) error {
 		if c.doc.IsProseSupSubContent(inner) {
 			return c.emitInlineText(b, inner, false)
 		}
-		var subBuf strings.Builder
-		if err := c.emitInlineText(&subBuf, inner, false); err != nil {
+		var subBuf, subSample strings.Builder
+		prevSample := c.cellSample
+		if prevSample != nil {
+			c.cellSample = &subSample
+		}
+		err := c.emitInlineText(&subBuf, inner, false)
+		c.flushBold(&subBuf)
+		c.cellSample = prevSample
+		if err != nil {
 			return err
 		}
-		c.flushBold(&subBuf)
 		b.WriteString("#" + fn + "[" + subBuf.String() + "]")
+		c.writeSample("#" + fn + "[" + subSample.String() + "]")
 		return nil
 	}
 	if render.IsDisplayMathSpan(raw) {
 		return c.emitDisplayFormulaSpan(b, "", raw)
 	}
 	// 行内公式
-	c.stats.InlineFormulas++
 	_, tex := c.doc.TeX(raw)
+	if strings.TrimSpace(tex) == "" {
+		return nil
+	}
+	c.stats.InlineFormulas++
 	res := Formula(tex, false)
 	switch res.Kind {
 	case FormulaUnsupported:
-		return &ConvertError{Kind: res.Kind, Pos: res.Pos, HasPos: true, Reason: res.Reason, Snippet: tex}
+		return c.unsupportedFormula(b, raw, tex, res, false)
 	case FormulaRed:
+		if c.opt.FormulaFallback {
+			return c.unsupportedFormula(b, raw, tex, res, false)
+		}
 		c.stats.FormulaErrors++
-		b.WriteString(`#text(fill: rgb("#b42318"))[` + escapeTypstMarkup("公式渲染失败："+tex) + `]`)
+		b.WriteString("#formulaerror(" + typstStringPreserveLF(raw) + ")")
+		c.writeSampleBox()
 		return nil
 	default:
 		code := strings.TrimSpace(res.Code)
 		if code == "" {
 			b.WriteString("#h(0pt)")
+			c.writeSample("#h(0pt)")
+			return nil
+		}
+		if c.inTable {
+			mid := c.cellMathID
+			c.cellMathID++
+			if c.opt.FormulaFallback && c.opt.CellMathRawFallback != nil && c.opt.CellMathRawFallback[mid] {
+				c.stats.FormulaErrors++
+				c.stats.FormulaFallbacks++
+				if c.stats.FormulaFallbacks <= 5 {
+					c.stats.Warnings = append(c.stats.Warnings, fmt.Sprintf("第 %d 条表内公式过宽，缩至 6 px 下限及横向宽页后仍无法容纳，已保留源码", c.stats.DisplayFormulas+c.stats.InlineFormulas))
+				}
+				b.WriteString("#formulasource(" + typstStringPreserveLF(raw) + ")")
+				c.writeSampleBox()
+				return nil
+			}
+			csArg := ""
+			if c.curCellColspan > 1 {
+				csArg = ", cs: " + strconv.Itoa(c.curCellColspan)
+			}
+			flippedStr := "false"
+			if c.curTableFlipped {
+				flippedStr = "true"
+			}
+			b.WriteString("#fitcellmath($" + code + "$, cellw(" + strconv.Itoa(c.curCellCol) + csArg + "), tbl: " + strconv.Itoa(c.curTableID) + ", mid: " + strconv.Itoa(mid) + ", flipped: " + flippedStr + c.tableMathOptions(code) + ")")
+			c.cellHasMath = true
+			c.writeSample("$" + code + "$")
+			c.writeSamplePlain(code)
 			return nil
 		}
 		b.WriteString("$" + code + "$")
@@ -1103,16 +1707,126 @@ func (c *docCtx) emitFrozenInline(b *strings.Builder, raw string) error {
 	}
 }
 
+// Mathematical fractions in inline style already use smaller numerators.
+// Never turn a soft quality preference into an error for standalone conversion.
+func (c *docCtx) tableMathOptions(inlineCode string) string {
+	frac := strings.HasPrefix(inlineCode, "frac(")
+	var opt string
+	if frac {
+		opt = ", frac-inline: true"
+	}
+	if c.curTableCanWiden {
+		if frac {
+			return opt + ", goal: 0.95"
+		}
+		return opt + ", goal: 0.72"
+	}
+	return opt
+}
+
 func (c *docCtx) emitDisplayFormulaSpan(b *strings.Builder, indent, raw string) error {
-	c.stats.DisplayFormulas++
 	_, tex := c.doc.TeX(raw)
+	if strings.TrimSpace(tex) == "" {
+		return nil
+	}
+	c.stats.DisplayFormulas++
 	res := Formula(tex, true)
 	switch res.Kind {
 	case FormulaUnsupported:
-		return &ConvertError{Kind: res.Kind, Pos: res.Pos, HasPos: true, Reason: res.Reason, Snippet: tex}
+		return c.unsupportedFormula(b, raw, tex, res, true)
 	case FormulaRed:
+		if c.opt.FormulaFallback {
+			return c.unsupportedFormula(b, raw, tex, res, true)
+		}
 		c.stats.FormulaErrors++
-		b.WriteString(indent + `#block(width: 100%, above: 0.7em, below: 0.7em)[#align(center)[#text(fill: rgb("#b42318"))[` + escapeTypstMarkup("公式渲染失败："+tex) + `]]]` + "\n\n")
+		if c.inTable {
+			b.WriteString(indent + "#formulaerror(" + typstStringPreserveLF(raw) + ")")
+			c.writeSampleBox()
+			return nil
+		}
+		b.WriteString(indent + "#block(width: 100%, breakable: true, above: 0.7em, below: 0.7em)[#formulaerror(" + typstStringPreserveLF(raw) + ")]\n\n")
+		return nil
+	}
+	if c.inTable {
+		mid := c.cellMathID
+		c.cellMathID++
+		if c.opt.FormulaFallback && c.opt.CellMathRawFallback != nil && c.opt.CellMathRawFallback[mid] {
+			c.stats.FormulaErrors++
+			c.stats.FormulaFallbacks++
+			if c.stats.FormulaFallbacks <= 5 {
+				c.stats.Warnings = append(c.stats.Warnings, fmt.Sprintf("第 %d 条表内公式过宽，缩至 6 px 下限及横向宽页后仍无法容纳，已保留源码", c.stats.DisplayFormulas+c.stats.InlineFormulas))
+			}
+			b.WriteString(indent + "#formulasource(" + typstStringPreserveLF(raw) + ")")
+			c.writeSampleBox()
+			return nil
+		}
+		c.cellHasMath = true
+		csArg := ""
+		if c.curCellColspan > 1 {
+			csArg = ", cs: " + strconv.Itoa(c.curCellColspan)
+		}
+		flippedStr := "false"
+		if c.curTableFlipped {
+			flippedStr = "true"
+		}
+		cellWExpr := "cellw(" + strconv.Itoa(c.curCellCol) + csArg + ")"
+		if res.Env != "" {
+			// 多行数学环境在同一单元格内共享一个 mid，下游 export/typst.go 在 eval 查询中
+			// 通过 .dedup() 按源码公式去重，保证 len(CellMathTable) == Stats.TableMath。
+			e := texEnvs[res.Env]
+			e.pairGap = e.pairGap || res.PairGap
+			b.WriteString(indent + "#stack(dir: ttb, spacing: 0.35em")
+			c.writeSample("#stack(dir: ttb, spacing: 0.35em")
+			for _, row := range res.Rows {
+				var eq string
+				if len(row.Cells) <= 1 {
+					cell := "#h(0pt)"
+					if len(row.Cells) == 1 && strings.TrimSpace(row.Cells[0]) != "" {
+						cell = row.Cells[0]
+					}
+					eq = "$ " + cell + " $"
+				} else {
+					single := []texEnvRow{{cells: make([]texEnvCell, len(row.Cells))}}
+					for i, cell := range row.Cells {
+						single[0].cells[i] = texEnvCell{code: cell, node: strings.TrimSpace(cell) != ""}
+					}
+					eq = "$ " + envCode(e, nil, "c", single, nil) + " $"
+				}
+				tagArg := c.rowTag(row)
+				bodyExpr := eq
+				if tagArg != "none" {
+					bodyExpr = "[#grid(columns: (auto, auto), column-gutter: 6pt, align: horizon, " + eq + ", " + tagArg + ")]"
+				}
+				b.WriteString(", [#fitcellmath(" + bodyExpr + ", " + cellWExpr + ", tbl: " + strconv.Itoa(c.curTableID) + ", mid: " + strconv.Itoa(mid) + ", flipped: " + flippedStr + c.tableMathOptions("") + ")]")
+				if tagArg != "none" {
+					c.writeSample(", " + bodyExpr)
+				} else {
+					c.writeSample(", [" + eq + "]")
+				}
+				c.writeSamplePlain(eq)
+			}
+			b.WriteString(")")
+			c.writeSample(")")
+			return nil
+		}
+		tagArg := "none"
+		if res.Tag != "" {
+			c.stats.TaggedFormulas++
+			tagArg = formatTagCode(res.Tag, res.Star)
+		}
+		code := strings.TrimSpace(res.Code)
+		if code == "" {
+			code = "#h(0pt)"
+		}
+		bodyExpr := "$ " + code + " $"
+		sampleExpr := bodyExpr
+		if tagArg != "none" {
+			sampleExpr = "#grid(columns: (auto, auto), column-gutter: 6pt, align: horizon, " + bodyExpr + ", " + tagArg + ")"
+			bodyExpr = "[" + sampleExpr + "]"
+		}
+		b.WriteString(indent + "#fitcellmath(" + bodyExpr + ", " + cellWExpr + ", tbl: " + strconv.Itoa(c.curTableID) + ", mid: " + strconv.Itoa(mid) + ", flipped: " + flippedStr + c.tableMathOptions("") + ")")
+		c.writeSample(sampleExpr)
+		c.writeSamplePlain(code)
 		return nil
 	}
 	if res.Env != "" {
@@ -1148,21 +1862,16 @@ func emitEnvHlines(b *strings.Builder, indent string, lines []bool) {
 }
 
 func (c *docCtx) emitDisplayEnv(b *strings.Builder, indent string, res FormulaResult) {
+	e := texEnvs[res.Env]
+	e.pairGap = e.pairGap || res.PairGap
+	if c.emitAligned(b, indent, res, e) {
+		return
+	}
 	for idx, row := range res.Rows {
 		if idx < len(res.Hlines) {
 			emitEnvHlines(b, indent, res.Hlines[idx])
 		}
-		tagArg := "none"
-		if row.Number {
-			c.eqSeq++
-			c.stats.AutoNumberedFormulas++
-			tagArg = "[" + escapeTypstMarkup("("+strconv.Itoa(c.eqSeq)+")") + "]"
-		} else if row.Tag != "" {
-			c.stats.TaggedFormulas++
-			tagArg = formatTagCode(row.Tag, row.Star)
-		}
-		e := texEnvs[res.Env]
-		e.pairGap = e.pairGap || res.PairGap
+		tagArg := c.rowTag(row)
 		var eq string
 		if len(row.Cells) <= 1 {
 			cell := "#h(0pt)"
@@ -1227,40 +1936,6 @@ func (c *docCtx) codeSpanText(v *ast.CodeSpan) string {
 	return strings.ReplaceAll(s, "\r", "\n")
 }
 
-// markExtraTableRowCols 显式核销 GFM 表格数据行超出表头列数而被 goldmark 丢弃的尾部列占位符。
-func (c *docCtx) markExtraTableRowCols(rowPos, headerCols int) {
-	if headerCols <= 0 || rowPos < 0 || rowPos >= len(c.src) {
-		return
-	}
-	eol := len(c.src)
-	for k := rowPos; k < len(c.src); k++ {
-		if c.src[k] == '\n' {
-			eol = k
-			break
-		}
-	}
-	line := strings.TrimSpace(string(c.src[rowPos:eol]))
-	pos, limit := 0, len(line)
-	if len(line) > 0 && line[pos] == '|' {
-		pos++
-	}
-	if len(line) > 0 && line[limit-1] == '|' {
-		limit--
-	}
-	for col := 0; col < headerCols && pos < limit; col++ {
-		closure := pos
-		for ; closure < limit; closure++ {
-			if line[closure] == '|' && (closure == 0 || line[closure-1] != '\\') {
-				break
-			}
-		}
-		pos = closure + 1
-	}
-	if pos < limit {
-		c.markOmittedPlaceholders(line[pos:limit])
-	}
-}
-
 func (c *docCtx) collectPlainText(b *strings.Builder, s string, decodeMD bool) {
 	writePlain := func(chunk string) {
 		if decodeMD {
@@ -1279,8 +1954,12 @@ func (c *docCtx) collectPlainText(b *strings.Builder, s string, decodeMD bool) {
 		key := s[pos+loc[0] : pos+loc[1]]
 		if c.doc.IsMarker(key) {
 		} else if raw, ok := c.doc.Span(key); ok {
-			if _, inner, isSup := render.UnwrapSupSubSpan(raw); isSup {
+			if raw == "<br>" {
+				b.WriteByte(' ')
+			} else if _, inner, isSup := render.UnwrapSupSubSpan(raw); isSup {
 				c.collectPlainText(b, inner, false)
+			} else if v, ok := c.doc.ReferenceText(raw, false); ok {
+				b.WriteString(v)
 			} else if render.IsMathSpan(raw) {
 				_, tex := c.doc.TeXNoStats(raw)
 				b.WriteString(tex)
@@ -1435,10 +2114,11 @@ func (c *docCtx) recordGlyphCoverage(plain string) {
 func computeHelperLines(typstSrc string) map[string][2]int {
 	lines := strings.Split(typstSrc, "\n")
 	out := make(map[string][2]int, 4)
-	for _, code := range []string{"LIT-DISP-OVERFLOW", "LIT-CODE-OVERFLOW", "LIT-IMG-OVERFLOW", "LIT-TBL-OVERFLOW"} {
-		needle := `panic("` + code + `")`
+	for _, code := range []string{"LIT-DISP-OVERFLOW", "LIT-CODE-OVERFLOW", "LIT-IMG-OVERFLOW", "LIT-TBL-OVERFLOW", "LIT-TBL-NEED-LANDSCAPE", "LIT-TBL-MATH-OVERFLOW"} {
+		needleExact := `panic("` + code + `")`
+		needlePrefix := `panic("` + code + `:`
 		for i, ln := range lines {
-			if strings.Contains(ln, needle) {
+			if strings.Contains(ln, needleExact) || strings.Contains(ln, needlePrefix) {
 				out[code] = [2]int{i + 1, i + 1}
 				break
 			}

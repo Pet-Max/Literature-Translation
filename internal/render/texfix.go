@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -72,23 +73,6 @@ type texTok struct {
 type texEdit struct {
 	s, e int
 	r    string
-}
-
-// multiTagEnvs 是内嵌 KaTeX 0.16.22 实测支持逐行 \tag / \tag* 的全部顶层环境。
-var multiTagEnvs = map[string]bool{
-	"align":    true,
-	"align*":   true,
-	"alignat":  true,
-	"alignat*": true,
-	"gather":   true,
-	"gather*":  true,
-}
-
-// indepSingleTagEnvs 是 KaTeX 0.16.22 实测各自拥有独立单 \tag 作用域的顶层环境
-// （连续两个 equation/equation* 或后接 align/顶层 \tag 均合法；aligned/gathered/split/array/CD/cases 不独立）。
-var indepSingleTagEnvs = map[string]bool{
-	"equation":  true,
-	"equation*": true,
 }
 
 // macroDefCmds 出现时，定界符可能来自宏展开，保守跳过 \left/\right 剥除。
@@ -187,6 +171,10 @@ func skipRawCmdArgs(tex, name string, afterCmd int) int {
 // walkActiveTexTokens 按当前数学/文本模式遍历有效记号流，自动跳过原样参数与 \TextOrMath 的未生效分支，
 // 并结合内层 $/$$ 与 \(/\) 恢复状态同步 inText 标记。回调返回的下标若大于 tk.e，则整体跳过至该位置。
 func walkActiveTexTokens(tex string, toks []texTok, fn func(tk texTok) int) {
+	walkTeXModes(tex, toks, func(tk texTok, _ bool, _ int) int { return fn(tk) })
+}
+
+func walkTeXModes(tex string, toks []texTok, visit func(texTok, bool, int) int) {
 	const (
 		pendNone uint8 = iota
 		pendText
@@ -208,6 +196,7 @@ func walkActiveTexTokens(tex string, toks []texTok, fn func(tk texTok) int) {
 	var delimStack []scanDelim
 	var branchSkips []skipSpan
 	inText := false
+	fn := func(tk texTok) int { return visit(tk, inText, len(braceStack)) }
 	pending := pendNone
 	pendingSkipNext := false
 	consumedUntil := -1
@@ -396,13 +385,59 @@ func rewriteBoldCmds(tex string) string {
 // texFixer 聚合一次排版构建内全部公式的清洗命中。nil 与零值安全：
 // 不关心统计的调用方传 nil 或零值结构体，清洗照常执行。
 type texFixer struct {
-	stats    TexFixStats // 规则命中明细（次数口径）
-	affected int         // 命中过至少一条规则的公式数（公式口径）
+	audit      ScientificAudit
+	labels     map[string]string
+	restricted int         // 涉及不受信任命令的公式数（不是清洗次数）
+	stats      TexFixStats // 规则命中明细（次数口径）
+	affected   int         // 命中过至少一条规则的公式数（公式口径）
+}
+
+// Both backends suppress untrusted commands. Report the affected formula
+// count, never a URL, path or HTML argument. Definitions are not expanded.
+func restrictedTeX(tex string) bool {
+	if !strings.Contains(tex, `\h`) && !strings.Contains(tex, `\url`) && !strings.Contains(tex, `\includegraphics`) {
+		return false
+	}
+	toks := scanTexTokens(tex)
+	if hasMacroDef(tex, toks) {
+		return false
+	}
+	restricted := false
+	walkActiveTexTokens(tex, toks, func(t texTok) int {
+		if t.kind == tokCmd {
+			switch tex[t.s+1 : t.e] {
+			case "href", "url", "includegraphics", "htmlClass", "htmlId", "htmlStyle", "htmlData":
+				restricted = true
+			}
+		}
+		return 0
+	})
+	return restricted
+}
+
+func (d *Document) RestrictedFormulas() int {
+	if d.fx == nil {
+		return 0
+	}
+	return d.fx.restricted
+}
+func RestrictedWarning(n int) string {
+	return fmt.Sprintf("%d 条公式含受限的链接、图片或 HTML 命令，参数可能未显示，请核对原文", n)
 }
 
 func (f *texFixer) fix(tex string) string {
-	out, stats := sanitizeTex(tex)
+	expanded, changed, unhandled := expandScientific(tex)
+	out, stats := sanitizeTex(expanded)
 	if f != nil {
+		if changed {
+			f.audit.Expanded++
+		}
+		if unhandled {
+			f.audit.Unhandled++
+		}
+		if restrictedTeX(tex) {
+			f.restricted++
+		}
 		if len(stats) > 0 {
 			f.affected++
 			if f.stats == nil {
@@ -422,7 +457,7 @@ func sanitizeTex(tex string) (string, TexFixStats) {
 	stats := TexFixStats{}
 	for pass := 0; pass < 64; pass++ {
 		next := rewriteKnownCmds(tex, stats)
-		next = keepFirstTag(next, stats)
+		next = deduplicateTags(next, stats)
 		next = fixStructure(next, stats)
 		if next == tex {
 			break
@@ -461,134 +496,6 @@ func rewriteKnownCmds(tex string, stats TexFixStats) string {
 
 func matchBrace(tex string, i int) int {
 	return repair.MatchTeXBrace(tex, i, false)
-}
-
-// keepFirstTag 按 KaTeX 0.16.22 实际能力收敛多 \tag / \tag*：
-// - align / align* / alignat / alignat* / gather / gather* 顶层环境每行允许 1 个 \tag（或 \tag*），且各独立环境互不污染；
-// - equation / equation* 顶层环境各自独立允许 1 个 \tag（或 \tag*），结束后不污染后续环境；
-// - 其余环境（aligned/gathered/array/split/CD/cases 等）与顶层共享首个 \tag；
-// - 含宏定义（\def/\newcommand 等）时整条公式保守跳过，避免删掉真实 \tag 或误留未执行宏体内的 \tag。
-func keepFirstTag(tex string, stats TexFixStats) string {
-	if !strings.Contains(tex, `\tag`) {
-		return tex
-	}
-	toks := scanTexTokens(tex)
-	if hasMacroDef(tex, toks) {
-		return tex
-	}
-	type envFrame struct {
-		multi     bool
-		indep     bool
-		baseBrace int
-		baseLeft  int
-		rowHasTag bool
-	}
-	var envs []envFrame
-	var edits []texEdit
-	braceDepth := 0
-	leftDepth := 0
-	globalHasTag := false
-
-	walkActiveTexTokens(tex, toks, func(tk texTok) int {
-		switch tk.kind {
-		case tokLBrace:
-			braceDepth++
-		case tokRBrace:
-			if braceDepth > 0 {
-				braceDepth--
-			}
-		case tokCtrlSym:
-			if tex[tk.s:tk.e] == `\\` && len(envs) == 1 && envs[0].multi && braceDepth == envs[0].baseBrace && leftDepth == envs[0].baseLeft {
-				envs[0].rowHasTag = false
-			}
-		case tokCmd:
-			name := tex[tk.s+1 : tk.e]
-			switch name {
-			case "bgroup":
-				braceDepth++
-			case "egroup":
-				if braceDepth > 0 {
-					braceDepth--
-				}
-			case "left":
-				leftDepth++
-			case "right":
-				if leftDepth > 0 {
-					leftDepth--
-				}
-			case "cr", "newline":
-				if len(envs) == 1 && envs[0].multi && braceDepth == envs[0].baseBrace && leftDepth == envs[0].baseLeft {
-					envs[0].rowHasTag = false
-				}
-			case "begin", "end":
-				j := skipSpaceAndComments(tex, tk.e)
-				if j >= len(tex) || tex[j] != '{' {
-					return 0
-				}
-				e := matchBrace(tex, j)
-				if e < 0 {
-					return 0
-				}
-				envName := strings.TrimSpace(tex[j+1 : e-1])
-				if name == "begin" {
-					isTop := len(envs) == 0
-					envs = append(envs, envFrame{
-						multi:     isTop && multiTagEnvs[envName],
-						indep:     isTop && (multiTagEnvs[envName] || indepSingleTagEnvs[envName]),
-						baseBrace: braceDepth,
-						baseLeft:  leftDepth,
-					})
-				} else if len(envs) > 0 {
-					envs = envs[:len(envs)-1]
-				}
-				return e
-			case "tag":
-				j := skipSpaceAndComments(tex, tk.e)
-				starEnd := tk.e
-				if j < len(tex) && tex[j] == '*' {
-					j++
-					starEnd = j
-					j = skipSpaceAndComments(tex, j)
-				}
-				hasArg := j < len(tex) && tex[j] == '{'
-				argEnd := -1
-				if hasArg {
-					argEnd = matchBrace(tex, j)
-				}
-				keep := false
-				if len(envs) >= 1 && envs[0].indep && !globalHasTag {
-					if !envs[0].rowHasTag {
-						envs[0].rowHasTag = true
-						keep = true
-					}
-				} else if !globalHasTag {
-					globalHasTag = true
-					keep = true
-				}
-				if keep {
-					if hasArg && argEnd > 0 {
-						return argEnd
-					}
-					return starEnd
-				}
-				stripEnd := j
-				if hasArg && argEnd > 0 {
-					stripEnd = argEnd
-				}
-				edits = append(edits, texEdit{tk.s, stripEnd, ""})
-				return stripEnd
-			}
-		}
-		return 0
-	})
-	if len(edits) == 0 {
-		return tex
-	}
-	out := applyTexEdits(tex, edits)
-	if out != tex {
-		stats["多 \\tag 只留首个"]++
-	}
-	return out
 }
 
 // nextDelimToken 从 pos 起跳过空白与注释，读取紧随 \left/\right 的候选定界符。

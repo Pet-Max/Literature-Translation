@@ -147,6 +147,107 @@ function visibleStages(t) {
   return cur === undefined ? 1 : Math.min(cur + 1, total);
 }
 
+function describeExportFormulaState(t) {
+  if (!t || t.status !== "完成") {
+    return { kind: "none", chipText: "", totalErrors: 0, fallbacks: 0, notes: [] };
+  }
+  const rep = t.export_report;
+  if (!rep || typeof rep !== "object") {
+    return { kind: "legacy", chipText: "", totalErrors: 0, fallbacks: 0, notes: [] };
+  }
+  const fallbacks = Math.max(0, Number(rep.typst?.formula_fallbacks || 0));
+  const rawErrors = Math.max(0, Number(rep.formula_errors || 0));
+  const totalErrors = Math.max(rawErrors, fallbacks);
+  const known = typeof rep.formula_errors_known === "boolean"
+    ? rep.formula_errors_known
+    : totalErrors > 0;
+
+  const notes = [];
+  let hasBlocking = false;
+  let hasContentRisk = false;
+  const seenCodes = new Set();
+
+  if (Array.isArray(rep.diagnostics)) {
+    for (const d of rep.diagnostics) {
+      if (!d || typeof d !== "object") continue;
+      const sev = String(d.severity || "").toLowerCase();
+      const code = String(d.code || "");
+      let summary = String(d.summary || "").trim();
+      if ((code === "table_math_small" || code === "table_math_size_unknown") && Number(d.count) > 0) {
+        summary = Number(d.count) + " 处" + summary;
+      }
+      if (code) seenCodes.add(code);
+      if (sev === "blocking") {
+        hasBlocking = true;
+        if (summary) notes.push(summary);
+      } else if (sev === "warning") {
+        hasContentRisk = true;
+        if (summary) notes.push(summary);
+      }
+      // severity === "info" (e.g. table_landscape) 不将正常成品染橙
+    }
+  }
+  // 向后兼容：若旧报告未写 diagnostics 但含 scientific 未解引用/未覆盖命令，仍须标为内容风险
+  const sci = rep.scientific;
+  if (sci && typeof sci === "object") {
+    const unres = Math.max(0, Number(sci.unresolved_references || 0));
+    const unb = Math.max(0, Number(sci.unbound_labels || 0));
+    if ((unres > 0 || unb > 0) && !seenCodes.has("unresolved_reference")) {
+      hasContentRisk = true;
+      notes.push(`${unres} 处引用、${unb} 处标签无法唯一匹配显式编号，未猜测编号，请核对原文。`);
+    }
+    const dupNums = Math.max(0, Number(sci.duplicate_numbers || 0));
+    if (dupNums > 0 && !seenCodes.has("duplicate_equation_number")) {
+      hasContentRisk = true;
+      notes.push(`检测到 ${dupNums} 处显式公式编号重复，请核对原文编号唯一性。`);
+    }
+    const unhand = Math.max(0, Number(sci.unhandled || 0));
+    if (unhand > 0 && !seenCodes.has("unhandled_scientific")) {
+      hasContentRisk = true;
+      notes.push(`${unhand} 条公式含未覆盖专业命令，未强行改写，请核对原文。`);
+    }
+  }
+
+  let hasFormulaWarn = false;
+  let hasFormulaUnknown = false;
+  if (!known) {
+    if (totalErrors > 0) {
+      hasFormulaWarn = true;
+      const fbPart = fallbacks > 0 ? `（其中 ${fallbacks} 条未排版并保留源码）` : "";
+      notes.push(`已检测到 ${totalErrors} 条公式异常${fbPart}，且公式错误统计未完整返回，请核对成品。`);
+    } else {
+      hasFormulaUnknown = true;
+      notes.push("导出完成，但未能获取完整公式错误统计，请人工核对成品。");
+    }
+  } else if (totalErrors > 0) {
+    hasFormulaWarn = true;
+    if (fallbacks > 0 && fallbacks < totalErrors) {
+      notes.push(`有 ${totalErrors} 条公式存在错误（其中 ${fallbacks} 条未排版，已用红色保留源码），请核对原文。`);
+    } else if (fallbacks > 0) {
+      notes.push(`有 ${totalErrors} 条公式未排版，已用红色保留源码，请核对原文。`);
+    } else {
+      notes.push(`有 ${totalErrors} 条公式显示错误提示，请核对原稿和成品。`);
+    }
+  }
+
+  if (hasBlocking) {
+    return { kind: "bad", chipText: "完成（完整性阻断）", totalErrors, fallbacks, notes };
+  }
+  if (hasContentRisk && hasFormulaWarn) {
+    return { kind: "warn", chipText: "完成（含公式与内容风险）", totalErrors, fallbacks, notes };
+  }
+  if (hasContentRisk) {
+    return { kind: "warn", chipText: "完成（含内容风险）", totalErrors, fallbacks, notes };
+  }
+  if (hasFormulaWarn) {
+    return { kind: "warn", chipText: "完成（有公式错误）", totalErrors, fallbacks, notes };
+  }
+  if (hasFormulaUnknown) {
+    return { kind: "unknown", chipText: "完成（统计未知）", totalErrors: 0, fallbacks: 0, notes };
+  }
+  return { kind: "ok", chipText: "", totalErrors: 0, fallbacks: 0, notes: [] };
+}
+
 function taskCard(t) {
   const badge = taskBadge(t);
   const fileName = t.source_path.split(/[\\/]/).pop();
@@ -156,10 +257,20 @@ function taskCard(t) {
   const isPausedRendering = isPaused && (t.pause_stage === "排版中" || /^导出已暂停/.test(t.stage || ""));
   const isPausedTranslating = isPaused && !isPausedParsing && !isPausedRendering && (t.total > 0 || /^翻译已暂停/.test(t.stage || ""));
   const isPausedStep = isPausedParsing || isPausedRendering || isPausedTranslating;
+  const formulaState = describeExportFormulaState(t);
   // chip 文案：拼写校准是解析的子步骤（Status 仍是枚举「解析中」），
-  // 徽章按 stage 显示更精确一步；暂停态突出显示「已暂停」
-  const chipText = isPaused ? "已暂停" : (t.status === "解析中" && t.stage === "拼写校准" ? "拼写校准" : t.status);
-  const chipClass = isPaused ? "paused" : ({ "解析中": "run", "拼写校准": "run", "翻译中": "run", "排版中": "run", "完成": "ok", "失败": "bad" }[chipText] || "");
+  // 徽章按 stage 显示更精确一步；暂停态突出显示「已暂停」；完成但有公式错误或统计未知时不得显示绿色成功
+  let chipText = isPaused ? "已暂停" : (t.status === "解析中" && t.stage === "拼写校准" ? "拼写校准" : t.status);
+  let chipClass = isPaused ? "paused" : ({ "解析中": "run", "拼写校准": "run", "翻译中": "run", "排版中": "run", "完成": "ok", "失败": "bad" }[chipText] || "");
+  if (t.status === "完成") {
+    if (formulaState.kind === "bad") {
+      chipText = formulaState.chipText || "完成（完整性阻断）";
+      chipClass = "bad";
+    } else if (formulaState.kind === "warn" || formulaState.kind === "unknown") {
+      chipText = formulaState.chipText || "完成（有公式错误）";
+      chipClass = "warn";
+    }
+  }
 
   // 步进器：只渲染已到达的阶段，成功一步亮一步；暂停态按暂停所处阶段高亮
   // cur 与 visibleStages 同口径用 stage 优先定位（拼写校准期间「解析」标 ✓）
@@ -308,6 +419,8 @@ function taskCard(t) {
   }
   const failNote = t.status === "失败" && t.err
     ? `<div class="fail-note">${esc(t.err.slice(0, 240))}</div>` : "";
+  const formulaNote = formulaState.notes && formulaState.notes.length > 0
+    ? formulaState.notes.map((n) => `<div class="warn-note">${esc(n)}</div>`).join("") : "";
   const wvWhyNote = t.status === "失败" && t.export_engine === "typst" && !t.can_retry_webview2 && t.export_report?.typst?.allow_manual_retry && t.retry_webview2_why
     ? `<div class="warn-note">${esc(t.retry_webview2_why)}</div>` : "";
   // 仅重导出守卫未过的降级提示：告知为何这次从头执行（原因由后端给出）
@@ -343,6 +456,7 @@ function taskCard(t) {
       ${progressHtml}
       ${failNote}
       ${wvWhyNote}
+      ${formulaNote}
       ${resumeNote}
       ${sweepNote}${checkpointNote}${openNote}
       <div class="task-bottom">
@@ -933,6 +1047,7 @@ async function loadSettings(config = null) {
   $("cfg-bilingual").checked = !!CFG.export?.bilingual;
   $("cfg-export-engine").value = CFG.export?.engine || "webview2";
   $("cfg-toc").checked = !!CFG.export?.toc;
+  $("cfg-typst-formula-fallback").checked = !!CFG.export?.typst_formula_fallback;
   $("cfg-twocolumn").checked = !!CFG.export?.two_column;
   syncTwoColumnForEngine();
   $("cfg-skiprefs").checked = CFG.translate?.skip_references !== false;
@@ -1001,9 +1116,9 @@ function bindGlossary() {
 
 // 正文预设字体栈（与 Go internal/config/config.go fontPresets 保持逐项一致，由单元测试核对）。
 const FONT_PRESETS = {
-  lxgw:   { label: "霞鹜文楷（内嵌 · 译文风）", stack: '"Times New Roman", "LXGW WenKai", "Microsoft YaHei", serif', typst: false },
-  songti: { label: "宋体 · 刊物排版风（系统）", stack: '"Times New Roman", "SimSun", "Songti SC", "STSong", serif', typst: true },
-  heiti:  { label: "黑体 · 屏读风（系统）", stack: '"Arial", "SimHei", "Heiti SC", sans-serif', typst: true },
+  lxgw:   { label: "霞鹜文楷", stack: '"Times New Roman", "LXGW WenKai", "Microsoft YaHei", serif', typst: false },
+  songti: { label: "宋体", stack: '"Times New Roman", "SimSun", "Songti SC", "STSong", serif', typst: true },
+  heiti:  { label: "黑体", stack: '"Arial", "SimHei", "Heiti SC", sans-serif', typst: true },
 };
 
 function currentExportEngine() {
@@ -1033,6 +1148,8 @@ function fontSlotForEngine(engine) {
 // 同步双栏开关与提示文案的显示态；自研（Typst）下置灰显示为关，但不改动已保存的 CFG.export.two_column。
 function syncTwoColumnForEngine() {
   const isTypst = currentExportEngine() === "typst";
+  const fRow = $("typst-formula-row");
+  if (fRow) fRow.style.display = isTypst ? "" : "none";
   const chk = $("cfg-twocolumn");
   if (chk) {
     if (isTypst) {

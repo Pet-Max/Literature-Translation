@@ -277,7 +277,11 @@ func (p *Pipeline) ExportRetrySnapshot(ctx context.Context, snap *RetrySnapshot,
 		renderDir := filepath.Dir(snap.MDPath)
 		renderMD := snap.MDPath
 		if rawMD, rerr := os.ReadFile(snap.MDPath); rerr == nil {
-			if norm, _ := repair.NormalizeStructure(string(rawMD)); norm != string(rawMD) {
+			norm, nst := repair.NormalizeStructure(string(rawMD))
+			if rejErr := p.checkTableInput(nst); rejErr != nil {
+				return nil, rejErr
+			}
+			if norm != string(rawMD) {
 				tmpDir, terr := os.MkdirTemp("", "literature-retry-norm-*")
 				if terr != nil {
 					return nil, terr

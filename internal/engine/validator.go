@@ -15,6 +15,8 @@ import (
 	"strings"
 	"unicode"
 
+	"literature-translation/internal/markdownmeta"
+
 	regexp2 "github.com/dlclark/regexp2"
 )
 
@@ -54,10 +56,10 @@ func splitLines(text string) []string {
 			i++
 			start = i
 		case '\r':
+			out = append(out, text[start:i])
 			if i+1 < len(text) && text[i+1] == '\n' {
 				i++
 			}
-			out = append(out, text[start:i])
 			i++
 			start = i
 		default:
@@ -183,7 +185,8 @@ func Validate(src, dst string) []string {
 	// 占位符校验查不到——表格不是占位符，是可译文本。
 	srcPipes := tablePipes(src)
 	dstPipes := tablePipes(dst)
-	if !intSlicesEqual(srcPipes, dstPipes) {
+	pipeStructBroken := !intSlicesEqual(srcPipes, dstPipes)
+	if pipeStructBroken {
 		if len(srcPipes) != len(dstPipes) {
 			reasons = append(reasons, fmt.Sprintf(
 				"表格结构被改动（原文 %d 行，译文 %d 行），逐行保持 | 与列数不变",
@@ -194,6 +197,8 @@ func Validate(src, dst string) []string {
 				"表格结构被改动（第 %d 行竖线数不一致：原文 %d 个 |，译文 %d 个 |），逐行保持 | 与列数不变",
 				rowIdx+1, srcPipes[rowIdx], dstPipes[rowIdx]))
 		}
+	} else {
+		reasons = append(reasons, validateTableRowIntegrity(src, dst)...)
 	}
 
 	// 输出格式校验：禁止外层代码围栏包裹或泄漏推理过程标签
@@ -215,6 +220,102 @@ func Validate(src, dst string) []string {
 	}
 
 	return reasons
+}
+
+type validatedTableRow struct {
+	line   int
+	prefix string
+	raw    string
+	isSep  bool
+	body   bool // Distinguish actual body rows from detached pipe-delimited lines.
+}
+
+func extractValidatedTableRows(text string) []validatedTableRow {
+	lines := splitLines(text)
+	var rows []validatedTableRow
+	for i := 0; i < len(lines); {
+		bq0, rest0 := stripSingleLineBQPrefix(lines[i])
+		if i+1 < len(lines) {
+			bq1, rest1 := stripSingleLineBQPrefix(lines[i+1])
+			hdr0 := rest0
+			listCont := ""
+			if _, cont, afterList, hasList := stripListItemTablePrefix(rest0); hasList {
+				hdr0 = afterList
+				listCont = cont
+			}
+			sep1 := rest1
+			if listCont != "" && strings.HasPrefix(rest1, listCont) {
+				sep1 = rest1[len(listCont):]
+			}
+			if bq0 == bq1 && isGFMTableRowLine(hdr0) {
+				if _, _, sepOK := parseGFMTableSepLine(sep1); sepOK {
+					rows = append(rows, validatedTableRow{line: i, prefix: bq0, raw: hdr0})
+					rows = append(rows, validatedTableRow{line: i + 1, prefix: bq1, raw: sep1, isSep: true})
+					j := i + 2
+					for j < len(lines) {
+						bqj, restj := stripSingleLineBQPrefix(lines[j])
+						if listCont != "" && strings.HasPrefix(restj, listCont) {
+							restj = restj[len(listCont):]
+						}
+						checkInterrupt := restj
+						if strings.Contains(restj, "lit-row:") {
+							if stripped := strings.TrimSpace(litRowAnchorRe.ReplaceAllString(restj, "")); stripped != "" {
+								checkInterrupt = stripped
+							}
+						}
+						if bqj != bq0 || strings.TrimSpace(restj) == "" || markdownmeta.TableInterrupt([]byte(checkInterrupt)) {
+							break
+						}
+						rows = append(rows, validatedTableRow{line: j, prefix: bqj, raw: restj, body: true})
+						j++
+					}
+					i = j
+					continue
+				}
+			}
+		}
+		trimmed := strings.TrimSpace(rest0)
+		if strings.HasPrefix(trimmed, "|") && strings.HasSuffix(trimmed, "|") {
+			_, _, sepOK := parseGFMTableSepLine(trimmed)
+			rows = append(rows, validatedTableRow{line: i, prefix: bq0, raw: trimmed, isSep: sepOK})
+		}
+		i++
+	}
+	return rows
+}
+
+func validateTableRowIntegrity(src, dst string) []string {
+	srcRows := extractValidatedTableRows(src)
+	dstRows := extractValidatedTableRows(dst)
+	if len(srcRows) == 0 && len(dstRows) == 0 {
+		return nil
+	}
+	if len(srcRows) != len(dstRows) {
+		return []string{fmt.Sprintf(
+			"表格结构被改动（原文 %d 行，译文 %d 行），逐行保持 | 与列数不变",
+			len(srcRows), len(dstRows))}
+	}
+	for i, orig := range srcRows {
+		trans := dstRows[i]
+		if orig.prefix != trans.prefix || orig.isSep != trans.isSep || orig.body != trans.body {
+			return []string{fmt.Sprintf("表格结构被改动（第 %d 行引用层级、分隔行或表体边界不一致）", i+1)}
+		}
+		a, al, ar := splitGFMRowCells(orig.raw)
+		b, bl, br := splitGFMRowCells(trans.raw)
+		if len(a) != len(b) || al != bl || ar != br {
+			return []string{fmt.Sprintf("表格结构被改动（第 %d 行列数或边界不一致：原文 %d 列，译文 %d 列），保留竖线与列数", i+1, len(a), len(b))}
+		}
+		for col := range a {
+			if orig.isSep {
+				if strings.TrimSpace(a[col]) != strings.TrimSpace(b[col]) {
+					return []string{fmt.Sprintf("表格结构被改动（第 %d 行分隔或对齐标记改变）", i+1)}
+				}
+			} else if tableCellChanged(a[col], b[col]) {
+				return []string{fmt.Sprintf("表格第 %d 行第 %d 列发生错位或数据改动，请逐格保留占位符、数值、编号及空值状态", i+1, col+1)}
+			}
+		}
+	}
+	return nil
 }
 
 // intSlicesEqual 逐元素相等。

@@ -44,8 +44,8 @@ var (
 	dupSemiRe  = regexp.MustCompile(`; ; ?`)
 )
 
-// fixMathArtifacts 数学区伪影归一入口。围栏与 URL 先冻结（与 freeze 同序），
-// 防 disp/inline 正则跨围栏误匹配。
+// fixMathArtifacts 数学区伪影归一入口。先通过 protectCode 与 urlRe 冻结代码/引用和 URL，
+// 再按 MarkdownSpans 边界在公式跨度内做窄归一，避免跨围栏或链接误改写。
 func fixMathArtifacts(text string, st *Stats) string {
 	prot := map[string]string{}
 	n := 0
@@ -58,20 +58,21 @@ func fixMathArtifacts(text string, st *Stats) string {
 		prot[key] = s
 		return key
 	}
-	text = fenceRe.ReplaceAllStringFunc(text, keep)
-	text = codeSpanRe.ReplaceAllStringFunc(text, keep)
+	text = protectCode(text, keep)
 	text = urlRe.ReplaceAllStringFunc(text, keep)
 
 	// 跨公式边界的两条先做
 	text = reattachEqRef(text, st)
 	text = dropDupSubFragment(text, st)
 
-	// 公式区内三条：display 修完冻结（防 inline 正则二次进入其内部），
-	// 再处理 inline
-	text = dispRe.ReplaceAllStringFunc(text, func(m string) string {
-		return keep(fixDisplayMath(m, st))
-	})
-	text = inlineRe.ReplaceAllStringFunc(text, func(m string) string {
+	// Boundaries are re-scanned after the two cross-formula edits.
+	text = mapMarkdownSpans(text, func(m string, k SpanKind) string {
+		if !simpleDollarMath(m, k) {
+			return m
+		}
+		if k == DisplayMath {
+			return keep(fixDisplayMath(m, st))
+		}
 		return fixInlineMath(m, st)
 	})
 

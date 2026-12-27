@@ -35,7 +35,7 @@ func hasDiracEvidence(orig string) bool {
 func normalizeSymbols(md, orig string, st *Stats) string {
 	diracOK := hasDiracEvidence(orig)
 	frozen, protect := freeze(md, false)
-	locs := inlineRe.FindAllStringSubmatchIndex(frozen, -1)
+	locs := inlineDollarRanges(frozen)
 	var b strings.Builder
 	last := 0
 	for k, l := range locs {
@@ -59,7 +59,7 @@ func normalizeSymbols(md, orig string, st *Stats) string {
 // 因邻近拼写/粘连错误导致散文上下文未对齐的箭头，实现单趟收敛幂等。
 func fixArrowsInMarkdown(md, orig string, st *Stats) string {
 	frozen, protect := freeze(md, false)
-	locs := inlineRe.FindAllStringSubmatchIndex(frozen, -1)
+	locs := inlineDollarRanges(frozen)
 	if len(locs) == 0 {
 		return md
 	}

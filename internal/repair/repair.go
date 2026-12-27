@@ -40,21 +40,38 @@ import (
 	"strings"
 )
 
+// TableRejection 记录因超出安全预算而被截断或拒绝的表格，供导出/管线硬阻断。
+type TableRejection struct {
+	TableIndex int    `json:"table_index"`
+	Limit      string `json:"limit"`
+	Reason     string `json:"reason"`
+}
+
 // Stats 是一次校准的统计。
 type Stats struct {
-	Fixed   int      // 编辑距离替换
-	Merged  int      // 相邻合并
-	Split   int      // 一词拆二
-	Ctx     int      // 上下文锚定替换（真词损伤）
-	Syms    int      // 符号修复（ket/bra/公式内定界符/引号/箭头/<eq>）
-	Tables  int      // HTML 表格转 Markdown 表格
-	Accents int      // 分离重音符合成（H¨anggi→Hänggi）
-	Ctrl    int      // 控制码还原为希腊字母等（PDF 文本层锚定）
-	Display int      // 伪行间公式 $…$ 升级为 $$…$$
-	SupSub  int      // 散文级 HTML 上下标解包（MinerU 误包整句为下标）
-	MathFix int      // 数学区伪影归一（间距宏/排版引号/引用撕裂/伪上标/冗余残片）
-	Kept    []string // 存疑未动的词（去重，供日志）
-	Details []string // 逐条修改记录（供 calibrate 命令人工抽查，封顶 maxDetails）
+	Fixed          int              // 编辑距离替换
+	Merged         int              // 相邻合并
+	Split          int              // 一词拆二
+	Ctx            int              // 上下文锚定替换（真词损伤）
+	Syms           int              // 符号修复（ket/bra/公式内定界符/引号/箭头/<eq>）
+	Tables         int              // HTML 表格转 Markdown 表格
+	Accents        int              // 分离重音符合成（H¨anggi→Hänggi）
+	Ctrl           int              // 控制码还原为希腊字母等（PDF 文本层锚定）
+	Display        int              // 伪行间公式 $…$ 升级为 $$…$$
+	SupSub         int              // 散文级 HTML 上下标解包（MinerU 误包整句为下标）
+	MathFix        int              // 数学区伪影归一（间距宏/排版引号/引用撕裂/伪上标/冗余残片）
+	Kept           []string         // 存疑未动的词（去重，供日志）
+	Details        []string         // 逐条修改记录（供 calibrate 命令人工抽查，封顶 maxDetails）
+	RejectedTables []TableRejection // 超出硬上限被迫截断的表格（禁止作为完整成品交付）
+}
+
+// BlockingError 若存在截断/拒绝的表格则返回阻断错误；否则返回 nil。
+func (st Stats) BlockingError() error {
+	if len(st.RejectedTables) == 0 {
+		return nil
+	}
+	first := st.RejectedTables[0]
+	return fmt.Errorf("第 %d 张 HTML 表格超出安全上限（%s），无法完整保留，已拒绝导出：%s", first.TableIndex, first.Limit, first.Reason)
 }
 
 const maxDetails = 500
@@ -68,11 +85,10 @@ func (st *Stats) detail(msg string) {
 // wordRe 只匹配 ASCII 字母串；公式记号、URL、hex 哈希不受影响。
 var (
 	wordRe     = regexp.MustCompile(`[A-Za-z]{2,}`)
-	fenceRe    = regexp.MustCompile("(?ms)^(?:```|~~~)[^\n]*\n.*?^(?:```|~~~)")
-	codeSpanRe = regexp.MustCompile("``[^`\n]+``|`[^`\n]+`")
 	dispRe     = regexp.MustCompile(`(?s)\$\$.+?\$\$`)
 	inlineRe   = regexp.MustCompile(`\$[^$\n]+?\$`)
 	tagRe      = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
+	litTblRe   = regexp.MustCompile(`<!--\s*lit-table:[^\n]*?-->`)
 	tokenSplit = regexp.MustCompile(`[^A-Za-z]+`)
 )
 
@@ -99,6 +115,9 @@ func Apply(mdPath, origText string, opt Options) (Stats, error) {
 	if err2 != nil {
 		return Stats{}, err2
 	}
+	if err := res.Stats.BlockingError(); err != nil {
+		return res.Stats, err
+	}
 	if err := os.WriteFile(mdPath, []byte(res.Text), 0o644); err != nil {
 		return Stats{}, err
 	}
@@ -109,6 +128,13 @@ func Apply(mdPath, origText string, opt Options) (Stats, error) {
 type Result struct {
 	Text  string
 	Stats Stats
+}
+
+// StripLeadingBOM 仅剥离文档最前导的 UTF-8 BOM，保留正文中的合法 U+FEFF 零宽字符。
+const utf8BOM = "\xEF\xBB\xBF"
+
+func StripLeadingBOM(s string) string {
+	return strings.TrimPrefix(s, utf8BOM)
 }
 
 // NormalizeStructure 仅执行无损结构性还原（HTML 表格→Markdown 管道表、
@@ -122,6 +148,7 @@ func NormalizeStructure(md string) (string, Stats) {
 }
 
 func normalizeStructureWithStats(md string, st *Stats) string {
+	md = StripLeadingBOM(md)
 	prot := map[string]string{}
 	n := 0
 	keep := func(s string) string {
@@ -133,12 +160,276 @@ func normalizeStructureWithStats(md string, st *Stats) string {
 		prot[key] = s
 		return key
 	}
-	text := fenceRe.ReplaceAllStringFunc(md, keep)
-	text = codeSpanRe.ReplaceAllStringFunc(text, keep)
+	if !strings.Contains(md, "<") {
+		return md
+	}
+	// 先按完整 Markdown 语法采集跨度并定位真实 HTML 表格区间；仅在确认存在的 HTML 表格内
+	// 抑制缩进代码块判定，从而在不破坏表格外部缩进代码块（及表格内 <eq> / 反引号保护）
+	// 的前提下完整还原含空行后缩进行的多行 HTML 表格。
+	base := markdownSpansDetail(md, true, nil)
+	interiors := htmlTableRanges(md, base)
+	spans := base
+	if len(interiors) > 0 {
+		spans = markdownSpansDetail(md, true, interiors)
+	}
+	text := mapMarkdownSpansAt(md, spans, func(_ int, raw string, k SpanKind) string {
+		if k != ScriptSpan && strings.Contains(raw, "<") {
+			return keep(raw)
+		}
+		return raw
+	})
 	text = tablesToMarkdown(text, st, prot)
 	text = eqToMath(text, st)
 	text = unwrapProseSupSub(text, st)
 	return unfreeze(text, prot)
+}
+
+// mapMarkdownSpansAt 与 mapMarkdownSpans 相同，只是把跨度的起始字节偏移也交给 fn。
+func mapMarkdownSpansAt(md string, spans []mdSpanDetail, fn func(start int, raw string, k SpanKind) string) string {
+	var b strings.Builder
+	last := 0
+	for _, s := range spans {
+		raw := md[s.Start:s.End]
+		if v := fn(s.Start, raw, s.Kind); v != raw {
+			b.WriteString(md[last:s.Start])
+			b.WriteString(v)
+			last = s.End
+		}
+	}
+	if last == 0 {
+		return md
+	}
+	b.WriteString(md[last:])
+	return b.String()
+}
+
+// htmlTableStructTagRe 匹配以表格结构标签开头的文本（已去掉行首引用标记、空白与前导 HTML 注释）。
+// 标签名不分大小写，与 tableOpenRe 的找表口径一致。
+var htmlTableStructTagRe = regexp.MustCompile(`(?i)^</?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)(?:[\s/>]|$)`)
+
+// htmlLeadingCommentRe 匹配行首的一条单行 HTML 注释（“<!-- 说明 --><tr …” 这种写法）。
+var htmlLeadingCommentRe = regexp.MustCompile(`^<!--.*?-->`)
+
+func stripQuotePrefixN(line string, maxN int) (depth int, afterQ int, wsTrimmed string) {
+	i := 0
+	for i < len(line) && (maxN < 0 || depth < maxN) {
+		j := i
+		for j < len(line) && line[j] == ' ' && j-i < 3 {
+			j++
+		}
+		if j < len(line) && line[j] == '>' {
+			depth++
+			i = j + 1
+			if i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	return depth, i, strings.TrimLeft(line[i:], " \t\r")
+}
+
+func gapIsBlankAtQuoteDepth(gap string, qDepth int) bool {
+	lines := strings.Split(gap, "\n")
+	// gap 位于前一行尾（不含换行）与下一行首之间，仅检查中间完整空行或同深度空引用行。
+	for idx := 1; idx < len(lines)-1; idx++ {
+		ln := strings.TrimSuffix(lines[idx], "\r")
+		d, _, trimmed := stripQuotePrefixN(ln, qDepth)
+		if trimmed != "" || d != qDepth {
+			return false
+		}
+	}
+	return true
+}
+
+func indentedBlockEnds(md string, base []mdSpanDetail) []int {
+	ends := make([]int, len(base))
+	for i := len(base) - 1; i >= 0; i-- {
+		if !base[i].indented {
+			continue
+		}
+		ends[i] = base[i].End
+		if i+1 < len(base) && base[i+1].indented {
+			ls1 := strings.LastIndexByte(md[:base[i].Start], '\n') + 1
+			ls2 := strings.LastIndexByte(md[:base[i+1].Start], '\n') + 1
+			q1, _, _ := stripQuotePrefixN(md[ls1:base[i].End], -1)
+			q2, _, _ := stripQuotePrefixN(md[ls2:base[i+1].End], -1)
+			if q1 == q2 && gapIsBlankAtQuoteDepth(md[base[i].End:base[i+1].Start], q1) {
+				ends[i] = ends[i+1]
+			}
+		}
+	}
+	return ends
+}
+
+func firstContinuationAfter(md string, pos, limit, qDepth int) (wsTrimmed string, actualQDepth int, ok bool) {
+	cur := pos
+	if cur < limit && md[cur] == '\r' {
+		cur++
+	}
+	if cur < limit && md[cur] == '\n' {
+		cur++
+	}
+	for cur < limit {
+		nl := strings.IndexByte(md[cur:limit], '\n')
+		lineEnd := limit
+		if nl >= 0 {
+			lineEnd = cur + nl
+		}
+		ln := strings.TrimSuffix(md[cur:lineEnd], "\r")
+		d, _, rest := stripQuotePrefixN(ln, qDepth)
+		if rest == "" {
+			if qDepth > 0 && d < qDepth {
+				return "", 0, false
+			}
+			cur = lineEnd + 1
+			continue
+		}
+		return rest, d, true
+	}
+	return "", 0, false
+}
+
+func findContainingSpan(base []mdSpanDetail, pos int) int {
+	idx := sort.Search(len(base), func(i int) bool { return base[i].End > pos })
+	if idx < len(base) && base[idx].Start <= pos && pos < base[idx].End {
+		return idx
+	}
+	return -1
+}
+
+func maskSpansForTableScan(work string, spans []mdSpanDetail) string {
+	if len(spans) == 0 {
+		return work
+	}
+	buf := []byte(work)
+	for _, s := range spans {
+		if s.Kind == ScriptSpan {
+			continue
+		}
+		for k := s.Start; k < s.End && k < len(buf); k++ {
+			if buf[k] != '\n' && buf[k] != '\r' {
+				buf[k] = ' '
+			}
+		}
+	}
+	return string(buf)
+}
+
+// htmlTableRanges 返回需要在第二遍扫描中豁免“缩进代码块”判定的 HTML 表格字节区间。
+// 先在禁用缩进代码块的副本上清理越出原始缩进块边界的孤立反引号/公式定界符，
+// 再在屏蔽围栏代码块与行内代码/公式后的文本上定位平衡的 <table>...</table>。
+func htmlTableRanges(md string, base []mdSpanDetail) [][2]int {
+	if !tableOpenRe.MatchString(md) {
+		return nil
+	}
+	hasIndented := false
+	for _, b := range base {
+		if b.indented {
+			hasIndented = true
+			break
+		}
+	}
+	var maskedText string
+	var blockEnds []int
+	if !hasIndented {
+		maskedText = maskSpansForTableScan(md, base)
+	} else {
+		blockEnds = indentedBlockEnds(md, base)
+		work := md
+		maxPasses := len(base)*4 + 16
+		for pass := 0; pass < maxPasses; pass++ {
+			spans := markdownSpansDetail(work, false, nil)
+			var buf []byte
+			for _, s := range spans {
+				if s.Kind == ScriptSpan {
+					continue
+				}
+				bIdx := findContainingSpan(base, s.Start)
+				if bIdx < 0 || !base[bIdx].indented || s.End <= blockEnds[bIdx] {
+					continue
+				}
+				if buf == nil {
+					buf = []byte(work)
+				}
+				bEnd := base[bIdx].End
+				p := s.Start
+				if p < bEnd && p < len(buf) {
+					switch buf[p] {
+					case '`', '$', '~':
+						ch := buf[p]
+						for p < bEnd && p < len(buf) && buf[p] == ch {
+							buf[p] = ' '
+							p++
+						}
+					case '\\':
+						buf[p] = ' '
+						if p+1 < bEnd && p+1 < len(buf) {
+							buf[p+1] = ' '
+						}
+					default:
+						buf[p] = ' '
+					}
+				}
+			}
+			if buf == nil {
+				break
+			}
+			work = string(buf)
+		}
+		maskedText = maskSpansForTableScan(work, markdownSpansDetail(work, false, nil))
+	}
+
+	var ranges [][2]int
+	pos := 0
+	for pos < len(maskedText) {
+		loc := tableOpenRe.FindStringIndex(maskedText[pos:])
+		if loc == nil {
+			break
+		}
+		start, openEnd := pos+loc[0], pos+loc[1]
+		end := findBalancedHTMLTableEnd(maskedText, start)
+		if end < 0 {
+			pos = openEnd
+			continue
+		}
+		bIdx := findContainingSpan(base, start)
+		if bIdx >= 0 {
+			if !base[bIdx].indented {
+				pos = openEnd
+				continue
+			}
+			blockEnd := blockEnds[bIdx]
+			if end <= blockEnd {
+				pos = end
+				continue
+			}
+			lineStart := strings.LastIndexByte(md[:base[bIdx].Start], '\n') + 1
+			qDepth, _, _ := stripQuotePrefixN(md[lineStart:base[bIdx].End], -1)
+			cont, actualQ, ok := firstContinuationAfter(md, blockEnd, end, qDepth)
+			if !ok || actualQ != qDepth {
+				pos = openEnd
+				continue
+			}
+			for cloc := htmlLeadingCommentRe.FindStringIndex(cont); cloc != nil; cloc = htmlLeadingCommentRe.FindStringIndex(cont) {
+				cont = strings.TrimLeft(cont[cloc[1]:], " \t")
+			}
+			if !htmlTableStructTagRe.MatchString(cont) {
+				pos = openEnd
+				continue
+			}
+			tblLineStart := strings.LastIndexByte(md[:start], '\n') + 1
+			ranges = append(ranges, [2]int{tblLineStart, end})
+			pos = end
+			continue
+		}
+		if openEnd < end {
+			ranges = append(ranges, [2]int{openEnd, end})
+		}
+		pos = end
+	}
+	return ranges
 }
 
 // Calibrate 完整校准，按 opt 分层门控：结构还原 → 重音符合成 → 符号修复 →
@@ -152,6 +443,10 @@ func Calibrate(md, origText string, opt Options) (Result, error) {
 	// 0) 无损结构性还原（HTML 表格 → Markdown 表格；残余 <eq> → $…$；
 	//    散文级上下标解包）+ 冻结代码/URL/公式后做分离重音符合成
 	text := normalizeStructureWithStats(md, &st)
+	// Protect extra delimiters, code and nested inline math from the legacy
+	// dollar-only OCR rewrites. Simple dollar math still gets symbol correction.
+	var restore func(string) string
+	text, restore = protectScientificSpans(text)
 	text = composeMarkdownAccents(text, &st)
 	// 1) 符号修复（行内公式内容在此阶段单独处理）
 	if opt.Symbols {
@@ -173,7 +468,7 @@ func Calibrate(md, origText string, opt Options) (Result, error) {
 	//    固定顺序（先全局/局部真词锚定，再拼写合并/拆分/edit1），不可随意调换；
 	//    符号箭头补扫仅在文本确有改动且 Symbols 开启时执行，保证单次调用即收敛幂等。
 	if !opt.Spelling {
-		return Result{Text: text, Stats: st}, nil
+		return Result{Text: restore(text), Stats: st}, nil
 	}
 	origPairs := buildOrigPairs(orig)
 	frozen, protect := freeze(text, true)
@@ -192,7 +487,7 @@ func Calibrate(md, origText string, opt Options) (Result, error) {
 	if opt.Symbols && repaired != text {
 		repaired = fixArrowsInMarkdown(repaired, orig, &st)
 	}
-	return Result{Text: repaired, Stats: st}, nil
+	return Result{Text: restore(repaired), Stats: st}, nil
 }
 
 // Markdown 仅拼写校准（合并/拆分/编辑距离三规则），供测试直接验证词级
@@ -239,9 +534,9 @@ func dedupStrings(xs []string) []string {
 
 // freeze 把需保护的区段替换为 \x00N\x00 占位符。
 // 红线 1：键必须为纯数字，避免被分词正则 [A-Za-z]+ 捕获（字母前缀键曾会污染对齐）。
-// 红线 2：冻结顺序严格固定为「围栏 → 行内反引号 → URL → 行间公式 → 行内公式 → 标签」，
+// 红线 2：冻结顺序严格固定为「代码与引用跨度（protectCode）→ URL → 公式（mapMarkdownSpans）→ 标签 → 表格元数据注释」，
 // 若 URL 晚于公式类处理，链接内域名短词或参数会被当作词级/公式文本改写。
-// freezeInline 为 false 时保留行内公式（符号修复需要改写其内部内容）。
+// freezeInline 为 false 时保留简单行内公式（符号修复需要改写其内部内容）。
 func freeze(md string, freezeInline bool) (string, map[string]string) {
 	protect := map[string]string{}
 	n := 0
@@ -256,20 +551,43 @@ func freeze(md string, freezeInline bool) (string, map[string]string) {
 		protect[key] = s
 		return key
 	}
-	text := fenceRe.ReplaceAllStringFunc(md, keep)
-	text = codeSpanRe.ReplaceAllStringFunc(text, keep)
+	text := protectCode(md, keep)
 	text = urlRe.ReplaceAllStringFunc(text, keep)
-	text = dispRe.ReplaceAllStringFunc(text, keep)
-	if freezeInline {
-		text = inlineRe.ReplaceAllStringFunc(text, keep)
-	}
+	text = mapMarkdownSpans(text, func(raw string, k SpanKind) string {
+		if k == DisplayMath || k == InlineMath && (freezeInline || !simpleDollarMath(raw, k)) {
+			return keep(raw)
+		}
+		return raw
+	})
 	text = tagRe.ReplaceAllStringFunc(text, keep)
+	text = litTblRe.ReplaceAllStringFunc(text, keep)
 	return text, protect
 }
 
-// unfreeze 按键号从大到小恢复（后冻结的是外层），保证外层先还原，
-// 内层键随后处理，避免 map 的随机遍历顺序残留占位符。
+var simpleSlot = regexp.MustCompile(`\x00[A-Z]?[0-9]+\x00`)
+
+// unfreeze 恢复占位符：常见非嵌套纯数字键走单趟正则快路径，
+// 含嵌套键或带字母前缀键时按键号从大到小（外层优先）恢复，避免 map 随机遍历残留占位符。
 func unfreeze(text string, protect map[string]string) string {
+	if len(protect) == 0 || !strings.ContainsRune(text, 0) {
+		return text
+	}
+	// Simple, non-nested slots are by far the common case in textbooks.
+	simple := true
+	for k, v := range protect {
+		if strings.ContainsRune(v, 0) || simpleSlot.FindString(k) != k {
+			simple = false
+			break
+		}
+	}
+	if simple {
+		return simpleSlot.ReplaceAllStringFunc(text, func(k string) string {
+			if v, ok := protect[k]; ok {
+				return v
+			}
+			return k
+		})
+	}
 	keys := make([]string, 0, len(protect))
 	for k := range protect {
 		keys = append(keys, k)

@@ -12,7 +12,7 @@ import (
 	"literature-translation/internal/pdftext"
 )
 
-const smokeSamplePath = "../samples/example-document-en.pdf"
+const smokeSamplePath = "../docs/example-document-en.pdf"
 
 func TestExtractSyntheticSampleSmoke(t *testing.T) {
 	goText, err := pdftext.ExtractText(smokeSamplePath)

@@ -103,9 +103,11 @@ func (a *App) Startup(ctx context.Context) {
 }
 
 func (a *App) startQueueWorker() {
-	ctx, cancel := context.WithCancel(a.ctx)
+	ctx, cancelCause := context.WithCancelCause(a.ctx)
 	done := make(chan struct{})
-	a.queueCtx, a.queueCancel, a.workerDone = ctx, cancel, done
+	a.queueCtx = ctx
+	a.queueCancel = func() { cancelCause(export.ErrCancelShutdown) }
+	a.workerDone = done
 	go func() { defer close(done); a.queue.Worker(ctx) }()
 }
 
@@ -394,6 +396,7 @@ func (a *App) runTaskSafe(t *Task) (err error) {
 			a.setTask(func(x *Task) {
 				x.Status = StatusFailed
 				x.Err = err.Error()
+				x.PauseRequested = false
 			})
 			a.logEmit("error", t.Code+" 内部错误，调用栈：\n"+stack)
 		}
@@ -406,6 +409,7 @@ func (a *App) runTaskSafe(t *Task) (err error) {
 // 本函数直接读的 t.Code/Kind/SourcePath 创建后不再变化，无竞争。
 func (a *App) runTask(t *Task) error {
 	if a.configBlocked.Load() {
+		a.setTask(func(x *Task) { x.PauseRequested = false })
 		return fmt.Errorf("请先恢复配置")
 	}
 	resumeExport := false
@@ -415,6 +419,13 @@ func (a *App) runTask(t *Task) error {
 		x.Err = ""
 		x.CheckpointUncertain = false
 		x.DoneIdx, x.FailedIdx, x.Sweeping = nil, nil, false
+		x.ExportReport = nil
+		x.ExportOptions = nil
+		x.CanRetryWebView2 = false
+		x.RetryWebView2Why = ""
+		if !x.RetryOnlyExport {
+			x.ExportEngine = ""
+		}
 		// 接续起步占位：暂停过的任务点「开始」后，首个阶段事件到达前
 		// 不再显示上一轮的「已暂停」文案；新任务/重跑的占位不受影响
 		if strings.Contains(x.Stage, "已暂停") {
@@ -422,14 +433,15 @@ func (a *App) runTask(t *Task) error {
 		}
 	})
 
-	// 立即暂停只取消当前任务。退出时取消队列上下文，并等待工作线程结束。
-	taskCtx, cancelTask := context.WithCancel(a.queueCtx)
-	defer cancelTask()
-	a.queue.setCancelCurrent(cancelTask)
+	// 立即暂停只取消当前任务并标记显式原因 ErrCancelUser；退出时由 queueCancel 标记 ErrCancelShutdown。
+	taskCtx, cancelTaskCause := context.WithCancelCause(a.queueCtx)
+	defer cancelTaskCause(export.ErrCancelInternal)
+	a.queue.setCancelCurrent(func() { cancelTaskCause(export.ErrCancelUser) })
 	defer a.queue.setCancelCurrent(nil)
 
 	// 为该任务各阶段固定同一份不可变配置快照。
 	pl := a.taskPipeline()
+	pl.TaskID = t.ID
 	isDedicatedRetry := t.RetryOnlyExport
 	var dedicatedSnap *pipeline.RetrySnapshot
 	if isDedicatedRetry {
@@ -438,6 +450,7 @@ func (a *App) runTask(t *Task) error {
 		}
 		ov := *t.RetryOverride
 		ov.Engine = export.EngineWebView2 // 固定 WebView2，不转向 legacy
+		ov.TypstFormulaFallback = false
 		pl.Cfg = a.GetConfig()
 		pl.Cfg.Export.OutputDir = ov.OutputDir
 		if t.RetrySnapshot == nil {
@@ -527,12 +540,23 @@ func (a *App) runTask(t *Task) error {
 		})
 		res, err = pl.ExportMDPlan(taskCtx, t.SourcePath, plan)
 	default:
+		a.setTask(func(x *Task) { x.PauseRequested = false })
 		return fmt.Errorf("未知任务类型: %s", t.Kind)
 	}
 
 	closeErr := closePipeline()
 	if closeErr != nil {
 		pl.CleanupIncomplete = true
+		if pl.LastExportReport != nil {
+			cp := *pl.LastExportReport
+			cp.CleanupIncomplete = true
+			if cp.Failure != nil && (cp.Failure.Cleanup == "" || cp.Failure.Cleanup == "ok") {
+				f := *cp.Failure
+				f.Cleanup = "dir_warning"
+				cp.Failure = &f
+			}
+			pl.LastExportReport = &cp
+		}
 		a.logEmit("warn", t.Code+" 清理任务临时字体目录失败: "+closeErr.Error())
 	}
 
@@ -592,7 +616,14 @@ func (a *App) finishTaskErrorWithRetryCheck(taskCtx context.Context, t *Task, pl
 		return retErr
 	}
 	lastOpts := pl.LastExportOptions
-	canRetry, why := export.CanRetryTypstWithWebView2(taskCtx, cleanupBad, err, func() error {
+	retryCtx := taskCtx
+	if retryCtx != nil && retryCtx.Err() != nil && !errors.Is(err, context.Canceled) &&
+		(pl.LastExportReport == nil || pl.LastExportReport.Failure == nil ||
+			(pl.LastExportReport.Failure.CancelReason != export.CancelReasonUser &&
+				pl.LastExportReport.Failure.CancelReason != export.CancelReasonShutdown)) {
+		retryCtx = context.Background()
+	}
+	canRetry, why := export.CanRetryTypstWithWebView2(retryCtx, cleanupBad, err, func() error {
 		return a.validateRetrySourceExists(t, pl.Cfg, lastOpts)
 	}, a.isWebView2Available())
 	a.setTask(func(x *Task) {
@@ -626,14 +657,36 @@ func (a *App) validateRetrySourceExists(t *Task, cfg *config.Config, opts *pipel
 	return nil
 }
 
+func isCriticalTaskFailure(err error, rep *export.ExportReport) bool {
+	if errors.Is(err, export.ErrCleanup) ||
+		errors.Is(err, export.ErrMemoryGuard) ||
+		errors.Is(err, export.ErrMemoryProbe) ||
+		errors.Is(err, export.ErrWorkerProtocol) ||
+		errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if rep != nil && rep.Failure != nil {
+		switch rep.Failure.CancelReason {
+		case export.CancelReasonUser, export.CancelReasonShutdown:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 // finishTaskError 区分主动中断与真正失败，以便退出后保持可接续状态。
 func (a *App) finishTaskError(code string, err error) error {
 	closing := a.queueCtx.Err() != nil && errors.Is(err, context.Canceled)
 	paused, checkpointUncertain := false, false
 	a.setTask(func(x *Task) {
-		if !x.PauseRequested && !closing {
+		critical := isCriticalTaskFailure(err, x.ExportReport)
+		// 仅由纯净取消驱动的暂停/退出可回到可接续态；进程残留、内存保护/探针或已锁定非取消引擎故障绝不洗白。
+		shouldPause := !critical && ((x.PauseRequested && errors.Is(err, context.Canceled)) || closing)
+		if !shouldPause {
 			x.Status = StatusFailed
 			x.Err = err.Error()
+			x.PauseRequested = false
 			return
 		}
 		paused, checkpointUncertain = true, x.CheckpointUncertain
@@ -1058,6 +1111,7 @@ func (a *App) QueueRetryWithWebView2(id string) (Task, error) {
 
 	ov := *src.ExportOptions
 	ov.Engine = export.EngineWebView2
+	ov.TypstFormulaFallback = false
 
 	snapRoot := retrySnapshotsRoot()
 	if snapRoot == "" {

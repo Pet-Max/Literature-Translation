@@ -39,7 +39,8 @@ func TestMarkdown(t *testing.T) {
 		{"正确词不动", "the diffusion process", "the diffusion process"},
 		{"大写正确词不动", "Short and long", "Short and long"},
 		{"公式保护", "given by $S^{z}(\\omega)$ difusion", "given by $S^{z}(\\omega)$ diffusion"},
-		{"代码块保护", "```py\n\tdiferent\n``` difusion", "```py\n\tdiferent\n``` diffusion"},
+		{"代码块保护", "```py\n\tdiferent\n```\ndifusion", "```py\n\tdiferent\n```\ndiffusion"},
+		{"伪闭围栏尾随文字仍是代码", "```py\n\tdiferent\n``` difusion", "```py\n\tdiferent\n``` difusion"},
 		{"标签保护", "<sup>1</sup> difusion", "<sup>1</sup> diffusion"},
 		{"the re 不误合并", "the re mark", "the re mark"}, // re 在词表?不在;the+re: the∈词表→不合并;re→无候选→不动
 		{"误合并防护", "the arch ive", "the arch ive"},     // arch∈词表→不合并进 there
@@ -385,11 +386,68 @@ func TestTableConvert(t *testing.T) {
 	if !strings.Contains(got.Text, "| Model | $\\Delta$ |") {
 		t.Errorf("表格未转换: %q", got.Text)
 	}
-	if !strings.Contains(got.Text, "| A | 1 |") || !strings.Contains(got.Text, "| A | 2 |") {
-		t.Errorf("rowspan 未展开: %q", got.Text)
+	if !strings.Contains(got.Text, "| A | 1 |") || !strings.Contains(got.Text, "|  | 2 |") {
+		t.Errorf("rowspan 锚点应只写一次且覆盖格留空: %q", got.Text)
+	}
+	if strings.Contains(got.Text, "| A | 2 |") {
+		t.Errorf("不得重复复制 rowspan 单元格内容: %q", got.Text)
+	}
+	if !strings.Contains(got.Text, "<!-- lit-table: v1 h=0 r=3 c=2 m=1,0:2,1 -->") {
+		t.Errorf("缺少可验证原生合并元数据: %q", got.Text)
 	}
 	if got.Stats.Tables != 1 {
 		t.Errorf("Tables = %d, want 1", got.Stats.Tables)
+	}
+}
+
+func TestHTMLTableFidelityNoDuplicationOverlapNestedAndBudget(t *testing.T) {
+	// 1. 含公式与图片的 rowspan/colspan 不得在被覆盖格重复复制
+	imgMath := `<table><thead><tr><th rowspan="2">Metric</th><th colspan="2">$E=mc^2$</th></tr><tr><th>Acc</th><th>![](a.png)</th></tr></thead>` +
+		`<tbody><tr><td>BERT</td><td colspan="2"><img src="images/pic.png"></td></tr></tbody></table>`
+	out, st := NormalizeStructure(imgMath)
+	if st.Tables != 1 {
+		t.Fatalf("Tables=%d, want 1", st.Tables)
+	}
+	if strings.Count(out, "$E=mc^2$") != 1 || strings.Count(out, "images/pic.png") != 1 {
+		t.Fatalf("merged cell duplicated formula/image:\n%s", out)
+	}
+	if !strings.Contains(out, "<!-- lit-table: v1 h=2 r=3 c=3 m=0,0:2,1;0,1:1,2;2,1:1,2 -->") {
+		t.Fatalf("unexpected span metadata:\n%s", out)
+	}
+	// 幂等性：再次 NormalizeStructure 不变
+	if again, _ := NormalizeStructure(out); again != out {
+		t.Fatalf("not idempotent:\n%s\nvs\n%s", out, again)
+	}
+
+	// 2. 跨度重叠时不得静默丢格，且必须输出显式告警并停用原生合并
+	overlap := `<table><tr><th>A</th><th rowspan="2">B</th></tr><tr><td colspan="2">LOST_CHECK</td></tr></table>`
+	ovOut, _ := NormalizeStructure(overlap)
+	if !strings.Contains(ovOut, "LOST_CHECK") || !strings.Contains(ovOut, "w=") || !strings.Contains(ovOut, "m=-") {
+		t.Fatalf("overlap lost cell or missing warning:\n%s", ovOut)
+	}
+
+	// 3. 嵌套 <table> 不得在内层 </table> 处提前截断或丢失外层尾格
+	nested := `<table><tr><th>H1</th><th>H2</th></tr><tr><td>outer<table><tr><td>IN1</td><td>IN2</td></tr></table></td><td>TAIL_OK</td></tr></table>`
+	nestOut, _ := NormalizeStructure(nested)
+	for _, want := range []string{"IN1", "IN2", "TAIL_OK", "w=", "m=-"} {
+		if !strings.Contains(nestOut, want) {
+			t.Fatalf("nested table missing %q:\n%s", want, nestOut)
+		}
+	}
+	if strings.Contains(nestOut, "<table") || strings.Contains(nestOut, "</table>") {
+		t.Fatalf("nested table left raw HTML tags:\n%s", nestOut)
+	}
+
+	// 4. 超大/非法跨度属性与网格预算超限时不得静默返回 raw <table> 丢表
+	var huge strings.Builder
+	huge.WriteString(`<table><tr><td colspan="999">HUGE_KEEP</td></tr>`)
+	for i := 0; i < 40; i++ {
+		huge.WriteString(`<tr><td>R</td></tr>`)
+	}
+	huge.WriteString(`</table>`)
+	hugeOut, _ := NormalizeStructure(huge.String())
+	if strings.Contains(hugeOut, "<table") || !strings.Contains(hugeOut, "HUGE_KEEP") || !strings.Contains(hugeOut, "w=") {
+		t.Fatalf("budget/span overflow dropped table or missing warning:\n%s", hugeOut)
 	}
 }
 

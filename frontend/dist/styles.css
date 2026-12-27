@@ -238,6 +238,7 @@ body{
 .status-chip.run{background:var(--accent-tint);color:var(--accent)}
 .status-chip.paused{background:var(--warn-tint);color:var(--warn)}
 .status-chip.ok{background:var(--ok-tint);color:var(--ok)}
+.status-chip.warn{background:var(--warn-tint);color:var(--warn)}
 .status-chip.bad{background:var(--bad-tint);color:var(--bad)}
 .btn-rows{display:flex;gap:7px;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
 .fail-note{

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,10 +50,11 @@ const (
 )
 
 var allowedControlledCodes = map[string]string{
-	"LIT-DISP-OVERFLOW": "行间公式过宽，缩至 6 px 下限仍无法容纳",
-	"LIT-CODE-OVERFLOW": "代码块单行过长，缩至 6 px 下限仍无法容纳",
-	"LIT-IMG-OVERFLOW":  "图片超出页面可用高度上限",
-	"LIT-TBL-OVERFLOW":  "长表超出本版自适应能力",
+	"LIT-DISP-OVERFLOW":     "行间公式过宽，缩至 6 px 下限仍无法容纳",
+	"LIT-CODE-OVERFLOW":     "代码块单行过长，缩至 6 px 下限仍无法容纳",
+	"LIT-IMG-OVERFLOW":      "图片超出页面可用高度上限",
+	"LIT-TBL-OVERFLOW":      "长表超出本版自适应能力",
+	"LIT-TBL-MATH-OVERFLOW": "表内长公式过宽，重分列宽、缩至 6 px 下限及横向宽页后仍无法容纳",
 }
 
 var (
@@ -62,6 +65,7 @@ var (
 
 // TypstOptions 描述一次自研导出请求的引擎专属选项（脱离 CSS 字体栈解析）。
 type TypstOptions struct {
+	FormulaFallback   bool   `json:"formula_fallback,omitempty"`
 	FontPreset        string `json:"font_preset,omitempty"`        // "songti" | "heiti" | "custom"
 	CustomFontName    string `json:"custom_font_name,omitempty"`   // 导入字体内部名或期望族名提示
 	CustomFontFile    string `json:"custom_font_file,omitempty"`   // 位于 UserFontsDir 中的物理文件名
@@ -70,6 +74,7 @@ type TypstOptions struct {
 
 // TypstReport 记录自研导出产物与诊断摘要。
 type TypstReport struct {
+	FormulaFallbacks     int                      `json:"formula_fallbacks,omitempty"`
 	SmallFormulas        int                      `json:"small_formulas,omitempty"`
 	SmallFormulasKnown   bool                     `json:"small_formulas_known"`
 	MissingGlyphCount    int                      `json:"missing_glyph_count,omitempty"`
@@ -109,8 +114,11 @@ func CanRetryTypstWithWebView2(ctx context.Context, cleanupIncomplete bool, err 
 	if cleanupIncomplete || errors.Is(err, ErrCleanup) {
 		return false, "任务临时资源清理异常，优先阻断后续导出"
 	}
-	if err != nil && strings.Contains(err.Error(), "资源保护") {
+	if errors.Is(err, ErrMemoryGuard) {
 		return false, "触发系统内存资源保护，不能启动浏览器重导"
+	}
+	if errors.Is(err, ErrMemoryProbe) {
+		return false, "无法读取系统内存状态，不能启动浏览器重导"
 	}
 	if err == nil {
 		return false, "任务未失败"
@@ -716,8 +724,7 @@ func decodeDataImage(src string) (string, []byte, *TypstError) {
 	case "image/svg+xml":
 		return verifySVGImage(raw)
 	case "":
-		cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
-		_ = cfg
+		_, format, err := image.DecodeConfig(bytes.NewReader(raw))
 		if err == nil && (format == "png" || format == "jpeg" || format == "gif" || format == "webp") {
 			ext, ok := verifyRasterImage("image/"+format, raw)
 			if !ok {
@@ -1040,11 +1047,18 @@ func sameTypstFilePath(diagFile, mainTypPath string) bool {
 	return false
 }
 
-// matchControlledAssertion 仅当 stderr 为单条可解析的 short 级 error 诊断、指向 mainTypPath、
-// 错误码位于 allowedControlledCodes 且行号落入 helperLines 对应区间时返回受控断言码。
-func matchControlledAssertion(mainTypPath, stderrStr string, helperLines map[string][2]int) (string, bool) {
+type controlledAssertion struct {
+	rawCode  string
+	baseCode string
+}
+
+// parseControlledAssertions 严格校验 stderr 中每一条非空行均为可解析的 short 级 error 诊断、
+// 指向 mainTypPath、带有受控 panic 错误码（允许同批出现多条受控断言，如多张宽表同时触发横向切页），
+// 且每条行号均精确落入 helperLines 对应区间；混入任何非受控错误、告警或未解析杂行时整批拒认。
+func parseControlledAssertions(mainTypPath, stderrStr string, helperLines map[string][2]int) ([]controlledAssertion, bool) {
 	lines := strings.Split(strings.ReplaceAll(stderrStr, "\r\n", "\n"), "\n")
-	var errorDiags [][2]string // {lineStr, message}
+	const prefix = "panicked with: "
+	var out []controlledAssertion
 	for _, raw := range lines {
 		ln := strings.TrimSpace(raw)
 		if ln == "" {
@@ -1052,38 +1066,50 @@ func matchControlledAssertion(mainTypPath, stderrStr string, helperLines map[str
 		}
 		m := typstShortDiagRe.FindStringSubmatch(ln)
 		if m == nil {
-			// 任何无法按 short 诊断格式解析的非空行都退出受控断言识别，避免混杂异常被误归类。
-			return "", false
+			return nil, false
 		}
 		diagFile, lineNumStr, sev, msg := m[1], m[2], strings.ToLower(m[4]), strings.TrimSpace(m[5])
-		if sev != "error" {
+		if sev != "error" || !sameTypstFilePath(diagFile, mainTypPath) {
+			return nil, false
+		}
+		lineNo, err := strconv.Atoi(lineNumStr)
+		if err != nil || lineNo <= 0 {
+			return nil, false
+		}
+		if !strings.HasPrefix(msg, prefix) {
+			return nil, false
+		}
+		rawCode := strings.TrimSpace(strings.TrimPrefix(msg, prefix))
+		baseCode := rawCode
+		if idx := strings.IndexByte(rawCode, ':'); idx > 0 {
+			baseCode = rawCode[:idx]
+		}
+		if _, allowed := allowedControlledCodes[baseCode]; !allowed && baseCode != "LIT-TBL-NEED-LANDSCAPE" {
+			return nil, false
+		}
+		span, exists := helperLines[baseCode]
+		if !exists || lineNo < span[0] || lineNo > span[1] {
+			return nil, false
+		}
+		out = append(out, controlledAssertion{rawCode: rawCode, baseCode: baseCode})
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func matchControlledAssertion(mainTypPath, stderrStr string, helperLines map[string][2]int) (string, bool) {
+	items, ok := parseControlledAssertions(mainTypPath, stderrStr, helperLines)
+	if !ok || len(items) == 0 {
+		return "", false
+	}
+	for _, item := range items {
+		if _, allowed := allowedControlledCodes[item.baseCode]; !allowed {
 			return "", false
 		}
-		if !sameTypstFilePath(diagFile, mainTypPath) {
-			return "", false
-		}
-		errorDiags = append(errorDiags, [2]string{lineNumStr, msg})
 	}
-	if len(errorDiags) != 1 {
-		return "", false
-	}
-	lineNo, err := strconv.Atoi(errorDiags[0][0])
-	if err != nil || lineNo <= 0 {
-		return "", false
-	}
-	const prefix = "panicked with: "
-	if !strings.HasPrefix(errorDiags[0][1], prefix) {
-		return "", false
-	}
-	code := strings.TrimSpace(strings.TrimPrefix(errorDiags[0][1], prefix))
-	if _, ok := allowedControlledCodes[code]; !ok {
-		return "", false
-	}
-	span, ok := helperLines[code]
-	if !ok || lineNo < span[0] || lineNo > span[1] {
-		return "", false
-	}
-	return code, true
+	return items[0].baseCode, true
 }
 
 // resolveTypstLocalImage 校验本地相对图片位于 workDir 沙箱内并复制到 stagingDir/_local_images/ 下，
@@ -1093,7 +1119,7 @@ func resolveTypstLocalImage(workDir, stagingDir, raw string, copied map[string]s
 	if err != nil || u.Scheme != "" || u.Host != "" {
 		return typstconv.ImageResolved{}, &TypstError{
 			Category:         "missing_input",
-			Message:          fmt.Sprintf("本地图片地址无效或超出本地沙箱：%q", raw),
+			Message:          "本地图片地址无效或超出本地沙箱",
 			AllowManualRetry: false,
 			Cause:            err,
 		}
@@ -1102,7 +1128,7 @@ func resolveTypstLocalImage(workDir, stagingDir, raw string, copied map[string]s
 	if local == "" || strings.HasPrefix(local, string(filepath.Separator)) || filepath.IsAbs(local) || strings.Contains(local, ":") {
 		return typstconv.ImageResolved{}, &TypstError{
 			Category:         "missing_input",
-			Message:          fmt.Sprintf("本地图片须指向文档工作目录内的相对路径：%q", raw),
+			Message:          "本地图片须指向文档工作目录内的相对路径",
 			AllowManualRetry: false,
 		}
 	}
@@ -1119,7 +1145,7 @@ func resolveTypstLocalImage(workDir, stagingDir, raw string, copied map[string]s
 	if err != nil {
 		return typstconv.ImageResolved{}, &TypstError{
 			Category:         "missing_input",
-			Message:          fmt.Sprintf("本地图片缺失或无法访问：%q", raw),
+			Message:          "本地图片缺失或无法访问",
 			AllowManualRetry: false,
 			Cause:            err,
 		}
@@ -1127,7 +1153,7 @@ func resolveTypstLocalImage(workDir, stagingDir, raw string, copied map[string]s
 	if !withinSandbox(rootReal, resolved) {
 		return typstconv.ImageResolved{}, &TypstError{
 			Category:         "missing_input",
-			Message:          fmt.Sprintf("图片路径越出工作目录边界：%q", raw),
+			Message:          "图片路径越出工作目录边界",
 			AllowManualRetry: false,
 		}
 	}
@@ -1135,7 +1161,7 @@ func resolveTypstLocalImage(workDir, stagingDir, raw string, copied map[string]s
 	if err != nil || !st.Mode().IsRegular() {
 		return typstconv.ImageResolved{}, &TypstError{
 			Category:         "missing_input",
-			Message:          fmt.Sprintf("本地图片缺失或不是普通文件：%q", raw),
+			Message:          "本地图片缺失或不是普通文件",
 			AllowManualRetry: false,
 			Cause:            err,
 		}
@@ -1145,7 +1171,7 @@ func resolveTypstLocalImage(workDir, stagingDir, raw string, copied map[string]s
 	if !withinSandbox(stagingDir, filepath.Join(stagingDir, relClean)) {
 		return typstconv.ImageResolved{}, &TypstError{
 			Category:         "missing_input",
-			Message:          fmt.Sprintf("图片暂存路径越界：%q", raw),
+			Message:          "图片暂存路径越界",
 			AllowManualRetry: false,
 		}
 	}
@@ -1273,6 +1299,24 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 		if te != nil {
 			typRep.ErrorCategory = te.Category
 			typRep.AllowManualRetry = te.AllowManualRetry
+			switch te.Category {
+			case "controlled_overflow":
+				report.AddDiagnostic(ContentDiagnostic{
+					Code:     "layout_overflow",
+					Severity: "blocking",
+					Count:    1,
+					Summary:  "排版越界，拒绝交付裁剪成品",
+				})
+			case "missing_input":
+				report.AddDiagnostic(ContentDiagnostic{
+					Code:     "missing_asset",
+					Severity: "blocking",
+					Count:    1,
+					Summary:  "导出所需的输入或资源缺失",
+				})
+			}
+			// 工人进程不自行推断用户取消原因；若为外层监督器取消，由监督器写入权威 CancelReason。
+			report.Failure = BuildFailureRecordWithCancel(EngineTypst, req.Options.TaskID, te, *report, CancelReasonNone, te.Category == "compile_timeout", 1, 0, false, false)
 		}
 		report.ElapsedMS = time.Since(start).Milliseconds()
 		return *report, te
@@ -1308,6 +1352,14 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 	if repairs.Tables+repairs.Syms+repairs.SupSub > 0 {
 		logf(fmt.Sprintf("排版前结构还原：表格 %d，公式 %d，上下标 %d", repairs.Tables, repairs.Syms, repairs.SupSub))
 	}
+	if rejErr := report.CheckTableInput(repairs); rejErr != nil {
+		return failWith(&TypstError{
+			Category:         "entry_rejected",
+			Message:          rejErr.Error(),
+			AllowManualRetry: false,
+			Cause:            rejErr,
+		})
+	}
 
 	tOpts := TypstOptions{}
 	if req.Options.Typst != nil {
@@ -1332,140 +1384,259 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 		}
 	}
 
-	copied := make(map[string]string)
-	dataSeq := 0
-	var imageErr error
-	convRes, convErr := typstconv.Convert(normalizedMD, typstconv.DocOptions{
-		Render:           req.Options.Render,
-		FontPreset:       preset,
-		CustomFontFamily: customFamily,
-		FontStack:        fontStack,
-		ResolveImage: func(src string) (typstconv.ImageResolved, error) {
-			lower := strings.ToLower(strings.TrimSpace(src))
-			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "//") {
-				return typstconv.ImageResolved{SkipNetwork: true}, nil
-			}
-			if strings.HasPrefix(lower, "data:") {
-				ext, imgBytes, te := decodeDataImage(src)
-				if te != nil {
-					imageErr = te
-					return typstconv.ImageResolved{}, te
-				}
-				dataSeq++
-				relName := fmt.Sprintf("_data_images/img-%03d.%s", dataSeq, ext)
-				dst := filepath.Join(workStaging, filepath.FromSlash(relName))
-				if mkErr := os.MkdirAll(filepath.Dir(dst), 0o700); mkErr != nil {
-					te := &TypstError{
-						Category:         "write_output",
-						Message:          fmt.Sprintf("创建内嵌图片暂存目录失败：%v", mkErr),
-						AllowManualRetry: true,
-						Cause:            mkErr,
-					}
-					imageErr = te
-					return typstconv.ImageResolved{}, te
-				}
-				if wErr := os.WriteFile(dst, imgBytes, 0o600); wErr != nil {
-					te := &TypstError{
-						Category:         "write_output",
-						Message:          fmt.Sprintf("写入内嵌图片暂存文件失败：%v", wErr),
-						AllowManualRetry: true,
-						Cause:            wErr,
-					}
-					imageErr = te
-					return typstconv.ImageResolved{}, te
-				}
-				return typstconv.ImageResolved{TypstPath: relName, DataImage: true}, nil
-			}
-			resolved, rErr := resolveTypstLocalImage(req.WorkDir, workStaging, src, copied)
-			if rErr != nil {
-				imageErr = rErr
-				return typstconv.ImageResolved{}, rErr
-			}
-			return resolved, nil
-		},
-	})
-	if imageErr != nil && convErr == nil {
-		convErr = imageErr
-	}
-	// 无论转换成功与否，先回填已采集的统计与字体核查结论，不因提前失败而丢失报告上下文。
-	report.FormulaErrors = convRes.Stats.FormulaErrors
-	report.FormulaErrorsKnown = convRes.Stats.FormulaErrorsKnown && convErr == nil
-	typRep.FontDecisions = convRes.Stats.FontDecisions
-	typRep.MissingGlyphCount = convRes.Stats.MissingGlyphCount
-	typRep.MissingGlyphSamples = convRes.Stats.MissingGlyphSamples
-	typRep.NetworkImagesSkipped = convRes.Stats.NetworkImagesSkipped
-	typRep.DataImages = convRes.Stats.DataImages
-	typRep.BoldStrokedRuns = convRes.Stats.BoldStrokedRuns
-	typRep.BoldUncoveredChars = convRes.Stats.BoldUncoveredChars
-	for _, w := range convRes.Stats.Warnings {
-		warn(w)
-	}
-	if convErr != nil {
-		var te *TypstError
-		if errors.As(convErr, &te) {
-			return failWith(te)
-		}
-		return failWith(&TypstError{
-			Category:         "formula_unsupported",
-			Message:          fmt.Sprintf("自研转换未能完成：%v", convErr),
-			AllowManualRetry: true,
-			Cause:            convErr,
-		})
-	}
-
-	if convRes.Stats.MissingGlyphCount > 0 {
-		warn(fmt.Sprintf("字形覆盖检查发现 %d 处字符未被已配置字体族覆盖（样例：%s），成品中将使用系统回退或可能缺字",
-			convRes.Stats.MissingGlyphCount, strings.Join(convRes.Stats.MissingGlyphSamples, " ")))
-	}
-	if convRes.Stats.BoldUncoveredChars > 0 {
-		warn(fmt.Sprintf("有 %d 个加粗字符不由已配置字体提供，未能描边模拟（保持常规显示）", convRes.Stats.BoldUncoveredChars))
-	}
-	if convRes.Stats.NetworkImagesSkipped > 0 {
-		logf(fmt.Sprintf("已按安全策略跳过 %d 处网络图片", convRes.Stats.NetworkImagesSkipped))
-	}
-
-	mainTyp := filepath.Join(workStaging, "main.typ")
-	if err := os.WriteFile(mainTyp, []byte(convRes.Typst), 0o600); err != nil {
-		return failWith(&TypstError{
-			Category:         "write_output",
-			Message:          fmt.Sprintf("写入 Typst 暂存源文件失败：%v", err),
-			AllowManualRetry: true,
-			Cause:            err,
-		})
-	}
-
 	ts := time.Now().Unix()
 	if tOpts.CreationTimestamp != nil {
 		ts = *tOpts.CreationTimestamp
 	}
 	env := typstCommandEnv(tmpDir, pkgDir, cacheDir, os.Environ())
-	compileArgs := []string{"compile", "--root", workStaging}
-	if preset == "custom" {
-		compileArgs = append(compileArgs, "--font-path", filepath.Join(req.Root, "typst-fonts"))
-	}
-	compileArgs = append(compileArgs,
-		"--package-path", pkgDir,
-		"--package-cache-path", cacheDir,
-		"--creation-timestamp", strconv.FormatInt(ts, 10),
-		"--diagnostic-format", "short",
-		mainTyp,
-		req.OutPDF,
-	)
+	mainTyp := filepath.Join(workStaging, "main.typ")
 
-	compileCtx, cancelCompile := context.WithTimeout(ctx, typstCompileTo)
-	defer cancelCompile()
-	cmdRes := typstRunCmdFn(compileCtx, typstBin, compileArgs, env, "")
-	typRep.StdioTruncated = cmdRes.stdioTruncated
-	if cmdRes.stdioTruncated {
-		warn("自研引擎输出超过 64 KiB 上限，已截断保留前半部诊断")
+	landscapeTables := map[int]bool{}
+	cellMathRawFallback := map[int]bool{}
+	var convRes typstconv.DocResult
+	var cmdRes typstCmdResult
+	var pendingWarns []string
+	var landscapeWarns []string
+
+	const maxAdaptivePasses = 16
+	for attempt := 0; attempt < maxAdaptivePasses; attempt++ {
+		pendingWarns = pendingWarns[:0]
+		copied := make(map[string]string)
+		dataSeq := 0
+		var imageErr error
+		var convErr error
+		convRes, convErr = typstconv.Convert(normalizedMD, typstconv.DocOptions{
+			FormulaFallback:      tOpts.FormulaFallback,
+			Render:               req.Options.Render,
+			FontPreset:           preset,
+			CustomFontFamily:     customFamily,
+			FontStack:            fontStack,
+			LandscapeTables:      landscapeTables,
+			PreferReadableTables: true,
+			CellMathRawFallback:  cellMathRawFallback,
+			ResolveImage: func(src string) (typstconv.ImageResolved, error) {
+				lower := strings.ToLower(strings.TrimSpace(src))
+				if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "//") {
+					return typstconv.ImageResolved{SkipNetwork: true}, nil
+				}
+				if strings.HasPrefix(lower, "data:") {
+					ext, imgBytes, te := decodeDataImage(src)
+					if te != nil {
+						imageErr = te
+						return typstconv.ImageResolved{}, te
+					}
+					dataSeq++
+					relName := fmt.Sprintf("_data_images/img-%03d.%s", dataSeq, ext)
+					dst := filepath.Join(workStaging, filepath.FromSlash(relName))
+					if mkErr := os.MkdirAll(filepath.Dir(dst), 0o700); mkErr != nil {
+						te := &TypstError{
+							Category:         "write_output",
+							Message:          fmt.Sprintf("创建内嵌图片暂存目录失败：%v", mkErr),
+							AllowManualRetry: true,
+							Cause:            mkErr,
+						}
+						imageErr = te
+						return typstconv.ImageResolved{}, te
+					}
+					if wErr := os.WriteFile(dst, imgBytes, 0o600); wErr != nil {
+						te := &TypstError{
+							Category:         "write_output",
+							Message:          fmt.Sprintf("写入内嵌图片暂存文件失败：%v", wErr),
+							AllowManualRetry: true,
+							Cause:            wErr,
+						}
+						imageErr = te
+						return typstconv.ImageResolved{}, te
+					}
+					return typstconv.ImageResolved{TypstPath: relName, DataImage: true}, nil
+				}
+				resolved, rErr := resolveTypstLocalImage(req.WorkDir, workStaging, src, copied)
+				if rErr != nil {
+					imageErr = rErr
+					return typstconv.ImageResolved{}, rErr
+				}
+				return resolved, nil
+			},
+		})
+		if imageErr != nil && convErr == nil {
+			convErr = imageErr
+		}
+		// 无论转换成功与否，先回填已采集的统计与字体核查结论，不因提前失败而丢失报告上下文。
+		report.Scientific = &convRes.Stats.Scientific
+		report.FormulaErrors = convRes.Stats.FormulaErrors
+		report.FormulaErrorsKnown = convRes.Stats.FormulaErrorsKnown && convErr == nil
+		typRep.FormulaFallbacks = convRes.Stats.FormulaFallbacks
+		typRep.FontDecisions = convRes.Stats.FontDecisions
+		typRep.MissingGlyphCount = convRes.Stats.MissingGlyphCount
+		typRep.MissingGlyphSamples = convRes.Stats.MissingGlyphSamples
+		typRep.NetworkImagesSkipped = convRes.Stats.NetworkImagesSkipped
+		typRep.DataImages = convRes.Stats.DataImages
+		typRep.BoldStrokedRuns = convRes.Stats.BoldStrokedRuns
+		typRep.BoldUncoveredChars = convRes.Stats.BoldUncoveredChars
+
+		if typRep.FormulaFallbacks > 0 {
+			pendingWarns = append(pendingWarns, fmt.Sprintf("Typst 异常公式标红继续导出：%d 条不支持或过宽的公式已用红色标记并保留源码，请核对原文", typRep.FormulaFallbacks))
+		}
+		landIDs := make([]int, 0, len(landscapeTables))
+		for tidx, flipped := range landscapeTables {
+			if flipped {
+				landIDs = append(landIDs, tidx)
+			}
+		}
+		sort.Ints(landIDs)
+		// 容器内的表切不了横页（#page 不能嵌在引用块、列表里），不能报成“已局部切换为横向宽页”；
+		// 它们由循环结束后的 typst_landscape_container_unsupported 告警统一说明。
+		unsupportedNow := make(map[int]bool, len(convRes.LandscapeUnsupported))
+		for _, tidx := range convRes.LandscapeUnsupported {
+			unsupportedNow[tidx] = true
+		}
+		landscapeWarns = nil
+		for _, tidx := range landIDs {
+			if unsupportedNow[tidx] {
+				continue
+			}
+			landscapeWarns = append(landscapeWarns, fmt.Sprintf("第 %d 张表格含超宽公式，已局部切换为横向宽页保留完整性", tidx+1))
+		}
+		pendingWarns = append(pendingWarns, convRes.Stats.Warnings...)
+
+		if convErr != nil {
+			if convRes.Stats.TableIncomplete {
+				report.AddDiagnostic(ContentDiagnostic{
+					Code:     "table_truncated",
+					Severity: "blocking",
+					Count:    1,
+					Summary:  "表格结构不完整，已拒绝导出",
+				})
+				for _, pw := range pendingWarns {
+					warn(pw)
+				}
+				return failWith(&TypstError{
+					Category:         "entry_rejected",
+					Message:          "表格结构不完整，已拒绝导出",
+					AllowManualRetry: false,
+					Cause:            convErr,
+				})
+			}
+			for _, pw := range pendingWarns {
+				warn(pw)
+			}
+			var te *TypstError
+			if errors.As(convErr, &te) {
+				return failWith(te)
+			}
+			return failWith(&TypstError{
+				Category:         "formula_unsupported",
+				Message:          conversionFailureMessage(convErr),
+				AllowManualRetry: true,
+				Cause:            convErr,
+			})
+		}
+
+		if err := os.WriteFile(mainTyp, []byte(convRes.Typst), 0o600); err != nil {
+			for _, pw := range pendingWarns {
+				warn(pw)
+			}
+			return failWith(&TypstError{
+				Category:         "write_output",
+				Message:          fmt.Sprintf("写入 Typst 暂存源文件失败：%v", err),
+				AllowManualRetry: true,
+				Cause:            err,
+			})
+		}
+
+		compileArgs := []string{"compile", "--root", workStaging}
+		if preset == "custom" {
+			compileArgs = append(compileArgs, "--font-path", filepath.Join(req.Root, "typst-fonts"))
+		}
+		compileArgs = append(compileArgs,
+			"--package-path", pkgDir,
+			"--package-cache-path", cacheDir,
+			"--creation-timestamp", strconv.FormatInt(ts, 10),
+			"--diagnostic-format", "short",
+			mainTyp,
+			req.OutPDF,
+		)
+
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, typstCompileTo)
+		cmdRes = typstRunCmdFn(attemptCtx, typstBin, compileArgs, env, "")
+		attemptTimedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+		cancelAttempt()
+		typRep.StdioTruncated = cmdRes.stdioTruncated
+		if attemptTimedOut {
+			evalTimedOutCtx, cancelTimedOut := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+			te := classifyTypstFailure(ctx, evalTimedOutCtx, mainTyp, cmdRes.stdout, cmdRes.stderr, cmdRes.stdioTruncated, cmdRes.err, convRes.HelperLines)
+			cancelTimedOut()
+			if te != nil {
+				recordTypstPreCompileDiagnostics(report, convRes, cmdRes.stdioTruncated, pendingWarns, warn)
+				reportTypstLandscapeContainer(report, convRes, nil, warn)
+				_ = os.Remove(req.OutPDF)
+				return failWith(te)
+			}
+		}
+
+		if !cmdRes.stdioTruncated && cmdRes.err != nil && attempt+1 < maxAdaptivePasses {
+			if items, matched := parseControlledAssertions(mainTyp, cmdRes.stderr, convRes.HelperLines); matched {
+				allActionable := true
+				var addLandscape []int
+				var addRawFallback []int
+				for _, item := range items {
+					switch item.baseCode {
+					case "LIT-TBL-NEED-LANDSCAPE":
+						tidx, pErr := strconv.Atoi(strings.TrimPrefix(item.rawCode, "LIT-TBL-NEED-LANDSCAPE:"))
+						if pErr != nil || tidx < 0 {
+							allActionable = false
+						} else if !landscapeTables[tidx] {
+							addLandscape = append(addLandscape, tidx)
+						}
+					case "LIT-TBL-MATH-OVERFLOW":
+						if !tOpts.FormulaFallback {
+							allActionable = false
+							break
+						}
+						rest := strings.TrimPrefix(item.rawCode, "LIT-TBL-MATH-OVERFLOW:")
+						if _, midStr, okCut := strings.Cut(rest, ":"); !okCut {
+							allActionable = false
+						} else if mid, pErr := strconv.Atoi(midStr); pErr != nil || mid < 0 {
+							allActionable = false
+						} else if !cellMathRawFallback[mid] {
+							addRawFallback = append(addRawFallback, mid)
+						}
+					default:
+						allActionable = false
+					}
+					if !allActionable {
+						break
+					}
+				}
+				if allActionable && (len(addLandscape) > 0 || len(addRawFallback) > 0) {
+					for _, tidx := range addLandscape {
+						landscapeTables[tidx] = true
+					}
+					for _, mid := range addRawFallback {
+						cellMathRawFallback[mid] = true
+					}
+					continue
+				}
+			}
+		}
+		break
 	}
 
-	if te := classifyTypstFailure(ctx, compileCtx, mainTyp, cmdRes.stdout, cmdRes.stderr, cmdRes.stdioTruncated, cmdRes.err, convRes.HelperLines); te != nil {
+	recordTypstPreCompileDiagnostics(report, convRes, cmdRes.stdioTruncated, pendingWarns, warn)
+	// 容器内切不了横页的宽表：明示限制。公式编号的统计要等下面的 eval 查询，
+	// 编译或成品校验失败时只认“实际请求过横页”的那一类，不让已知的限制随失败一起丢失。
+	reportLandscapeContainer := func(smallCells []int) {
+		reportTypstLandscapeContainer(report, convRes, smallCells, warn)
+	}
+
+	if te := classifyTypstFailure(ctx, ctx, mainTyp, cmdRes.stdout, cmdRes.stderr, cmdRes.stdioTruncated, cmdRes.err, convRes.HelperLines); te != nil {
+		reportLandscapeContainer(nil)
 		_ = os.Remove(req.OutPDF)
 		return failWith(te)
 	}
 
 	if err := validateFinishedPDF(req.OutPDF); err != nil {
+		reportLandscapeContainer(nil)
 		_ = os.Remove(req.OutPDF)
 		return failWith(&TypstError{
 			Category:         "compile_crash_or_bad_pdf",
@@ -1476,6 +1647,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 	}
 	pages, pageErr := typstPageCount(ctx, req.OutPDF)
 	if pageErr != nil || pages < 1 {
+		reportLandscapeContainer(nil)
 		_ = os.Remove(req.OutPDF)
 		return failWith(&TypstError{
 			Category:         "compile_crash_or_bad_pdf",
@@ -1484,11 +1656,26 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			Cause:            pageErr,
 		})
 	}
+	// 仅在 PDF 编译与完印校验通过后才记录“已局部切换为横向宽页”，避免失败或超时路径误报。
+	for _, lw := range landscapeWarns {
+		warn(lw)
+	}
+	if switched := len(landscapeTables) - len(convRes.LandscapeUnsupported); switched > 0 {
+		report.AddDiagnostic(ContentDiagnostic{
+			Code:     "table_landscape",
+			Severity: "info",
+			Count:    switched,
+			Summary:  fmt.Sprintf("%d 张宽表已局部切换为横向宽页", switched),
+		})
+	}
 
-	if convRes.Stats.DisplayFormulas == 0 {
+	if convRes.Stats.DisplayFormulas == 0 && convRes.Stats.Tables == 0 {
 		typRep.SmallFormulasKnown = true
 	} else {
-		evalArgs := []string{"eval", "query(<lit-small-formula>).len()", "--in", mainTyp, "--root", workStaging}
+		// One bounded query. Deduplicate repeated headers and rows sharing a source ID.
+		// 第三项带回字号偏小的表内公式编号：导出层据此把这些公式归回所在的表，
+		// 判断它们是不是落在切不了横页的容器内表里。
+		evalArgs := []string{"eval", "--format", "json", "(query(<lit-small-formula>).len(), query(<lit-small-cell>).map(it => it.value).dedup().len(), query(<lit-small-cell>).map(it => it.value).dedup())", "--in", mainTyp, "--root", workStaging}
 		if preset == "custom" {
 			evalArgs = append(evalArgs, "--font-path", filepath.Join(req.Root, "typst-fonts"))
 		}
@@ -1497,8 +1684,11 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			"--package-cache-path", cacheDir,
 			"--diagnostic-format", "short",
 		)
-		evalRes := typstRunCmdFn(compileCtx, typstBin, evalArgs, env, "")
+		evalCtx, cancelEval := context.WithTimeout(ctx, typstCompileTo)
+		defer cancelEval()
+		evalRes := typstRunCmdFn(evalCtx, typstBin, evalArgs, env, "")
 		if ctx.Err() != nil {
+			reportLandscapeContainer(nil)
 			_ = os.Remove(req.OutPDF)
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return failWith(&TypstError{
@@ -1515,22 +1705,202 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 				Cause:            ctx.Err(),
 			})
 		}
-		// 不把 eval 失败、非空 stderr 或解析失败当作 0 条小公式；仅无错、stderr 为空且成功解析整数时标记 SmallFormulasKnown=true。
-		if evalRes.err == nil && !evalRes.stdioTruncated && strings.TrimSpace(evalRes.stderr) == "" {
-			if n, pErr := strconv.Atoi(strings.TrimSpace(evalRes.stdout)); pErr == nil && n >= 0 {
-				typRep.SmallFormulasKnown = true
-				typRep.SmallFormulas = n
-				if n > 0 {
-					warn(fmt.Sprintf("有 %d 条过宽行间公式已缩放到 55%% 以下（建议复核可读性）", n))
-				}
-			} else {
-				warn("行间公式缩放比例统计解析失败，未能确认是否存在缩至 55% 以下的公式")
+		var quality tableMathQuality
+		sizes, ok := parseFormulaSizeReport(evalRes, convRes.Stats.TableMath)
+		if ok {
+			typRep.SmallFormulasKnown = true
+			typRep.SmallFormulas = sizes.Display + sizes.Small
+			quality.Small = sizes.Small
+			if sizes.Display > 0 {
+				warn(fmt.Sprintf("有 %d 条过宽行间公式已缩放到 55%% 以下（建议复核可读性）", sizes.Display))
 			}
 		} else {
-			warn("行间公式缩放比例统计未完成（eval 返回错误或非空诊断），未能确认是否存在缩至 55% 以下的公式")
+			quality.Unknown = convRes.Stats.TableMath
+			warn("公式缩放比例统计未完成，未能确认是否存在小字号公式")
 		}
+		quality.report(report, warn)
+		reportLandscapeContainer(sizes.SmallCells)
 	}
 
 	report.ElapsedMS = time.Since(start).Milliseconds()
 	return *report, nil
+}
+
+// typstLandscapeContainerSummary 是容器内宽表切不了横页时给用户的固定说明。
+const typstLandscapeContainerSummary = "Typst 暂不支持引用块或列表内宽表的局部横页；可将表格移到容器外，或手动选择其他引擎。"
+
+// recordTypstPreCompileDiagnostics 汇总不依赖成品 eval 的排版警告与诊断，供正常收尾与编译超时路径共用。
+func recordTypstPreCompileDiagnostics(report *ExportReport, convRes typstconv.DocResult, stdioTruncated bool, pendingWarns []string, warn func(string)) {
+	for _, pw := range pendingWarns {
+		warn(pw)
+	}
+	if stdioTruncated {
+		warn("自研引擎输出超过 64 KiB 上限，已截断保留前半部诊断")
+	}
+	if convRes.Stats.MissingGlyphCount > 0 {
+		warn(fmt.Sprintf("字形覆盖检查发现 %d 处字符未被已配置字体族覆盖（样例：%s），成品中将使用系统回退或可能缺字",
+			convRes.Stats.MissingGlyphCount, strings.Join(convRes.Stats.MissingGlyphSamples, " ")))
+	}
+	if convRes.Stats.BoldUncoveredChars > 0 {
+		warn(fmt.Sprintf("有 %d 个加粗字符不由已配置字体提供，未能描边模拟（保持常规显示）", convRes.Stats.BoldUncoveredChars))
+	}
+	if convRes.Stats.NetworkImagesSkipped > 0 {
+		warn(fmt.Sprintf("已按安全策略跳过 %d 处网络图片", convRes.Stats.NetworkImagesSkipped))
+	}
+	if convRes.Stats.TexAffected > 0 {
+		warn(fmt.Sprintf("公式窄清洗：受影响公式 %d 处", convRes.Stats.TexAffected))
+	}
+	if convRes.Stats.RawHTMLOmitted > 0 {
+		warn(fmt.Sprintf("原始HTML安全过滤 %d 处", convRes.Stats.RawHTMLOmitted))
+		report.AddDiagnostic(ContentDiagnostic{
+			Code:     "raw_html_omitted",
+			Severity: "warning",
+			Count:    convRes.Stats.RawHTMLOmitted,
+			Summary:  fmt.Sprintf("原始 HTML 安全过滤 %d 处，请核对正文完整性", convRes.Stats.RawHTMLOmitted),
+		})
+	}
+	if convRes.Stats.Scientific.Unresolved+convRes.Stats.Scientific.UnboundLabels > 0 {
+		report.AddDiagnostic(ContentDiagnostic{
+			Code:     "unresolved_reference",
+			Severity: "warning",
+			Count:    convRes.Stats.Scientific.Unresolved + convRes.Stats.Scientific.UnboundLabels,
+			Summary:  fmt.Sprintf("%d 处引用、%d 处标签无法唯一匹配显式编号，未猜测编号", convRes.Stats.Scientific.Unresolved, convRes.Stats.Scientific.UnboundLabels),
+		})
+	}
+	if convRes.Stats.Scientific.DuplicateNumbers > 0 {
+		report.AddDiagnostic(ContentDiagnostic{
+			Code:     "duplicate_equation_number",
+			Severity: "warning",
+			Count:    convRes.Stats.Scientific.DuplicateNumbers,
+			Summary:  fmt.Sprintf("检测到 %d 处显式公式编号重复，请核对原文 \\tag 编号唯一性", convRes.Stats.Scientific.DuplicateNumbers),
+		})
+	}
+	if convRes.Stats.Scientific.Unhandled > 0 {
+		report.AddDiagnostic(ContentDiagnostic{
+			Code:     "unhandled_scientific",
+			Severity: "warning",
+			Count:    convRes.Stats.Scientific.Unhandled,
+			Summary:  fmt.Sprintf("%d 条公式含未覆盖专业命令，未强行改写", convRes.Stats.Scientific.Unhandled),
+		})
+	}
+	report.addFigureWarnings(convRes.Stats.FigureWarnings)
+	if len(convRes.Stats.TableDegradedWarnings) > 0 {
+		report.AddDiagnostic(ContentDiagnostic{
+			Code:     "table_degraded",
+			Severity: "warning",
+			Count:    len(convRes.Stats.TableDegradedWarnings),
+			Summary:  convRes.Stats.TableDegradedWarnings[0],
+		})
+	}
+	if convRes.Stats.MissingGlyphCount > 0 {
+		report.AddDiagnostic(ContentDiagnostic{
+			Code:     "missing_glyphs",
+			Severity: "warning",
+			Count:    convRes.Stats.MissingGlyphCount,
+			Summary:  fmt.Sprintf("发现 %d 处字形缺失", convRes.Stats.MissingGlyphCount),
+		})
+	}
+}
+
+func reportTypstLandscapeContainer(report *ExportReport, convRes typstconv.DocResult, smallCells []int, warn func(string)) {
+	ids := landscapeContainerUnsupported(convRes, smallCells)
+	if len(ids) == 0 {
+		return
+	}
+	report.AddDiagnostic(ContentDiagnostic{
+		Code:     "typst_landscape_container_unsupported",
+		Severity: "warning",
+		Count:    len(ids),
+		Summary:  typstLandscapeContainerSummary,
+	})
+	warn(fmt.Sprintf("%s（共 %d 张表）", typstLandscapeContainerSummary, len(ids)))
+}
+
+// formulaSizeReport 是一次 eval 查询的完整读数：过宽行间公式数、字号偏小的表内公式数，
+// 以及这些偏小公式的编号（Typst 源码里 fitcellmath 的 mid，已去重）。
+type formulaSizeReport struct {
+	Display    int
+	Small      int
+	SmallCells []int
+}
+
+// parseFormulaSizeReport 解析 eval 的三元组输出。前两项沿用 parseFormulaSizes 的全部校验；
+// 第三项必须与第二项的自相一致（个数相同、编号在范围内、不重复），任何一处不规范都整体不采信，
+// 宁可报“未能确认表内公式字号”，也不拿残缺的编号去归因。
+func parseFormulaSizeReport(res typstCmdResult, cellCount int) (formulaSizeReport, bool) {
+	var tuple []json.RawMessage
+	if json.Unmarshal([]byte(res.stdout), &tuple) != nil || len(tuple) != 3 {
+		return formulaSizeReport{}, false
+	}
+	pair := res
+	pair.stdout = "[" + string(tuple[0]) + "," + string(tuple[1]) + "]"
+	display, small, ok := parseFormulaSizes(pair, cellCount)
+	if !ok {
+		return formulaSizeReport{}, false
+	}
+	var cells []*int
+	if json.Unmarshal(tuple[2], &cells) != nil || len(cells) != small {
+		return formulaSizeReport{}, false
+	}
+	seen := make(map[int]bool, len(cells))
+	out := formulaSizeReport{Display: display, Small: small, SmallCells: make([]int, 0, len(cells))}
+	for _, cell := range cells {
+		if cell == nil || *cell < 0 || *cell >= cellCount || seen[*cell] {
+			return formulaSizeReport{}, false
+		}
+		seen[*cell] = true
+		out.SmallCells = append(out.SmallCells, *cell)
+	}
+	return out, true
+}
+
+// landscapeContainerUnsupported 汇总“位于容器内、无法局部切换横页”的表编号（升序、去重）：
+// 实际请求过横页的表，加上含字号偏小公式的容器内表。偏小的口径沿用 table_math_small，
+// 不另立阈值。smallCells 是 eval 查到的偏小公式编号；查询没完成时传 nil，此时只认前一类。
+// 顶层表即使公式偏小也不计入——它们能切横页，偏小是切换后仍偏小，由 table_math_small 说明。
+func landscapeContainerUnsupported(res typstconv.DocResult, smallCells []int) []int {
+	seen := make(map[int]bool, len(res.LandscapeUnsupported)+len(smallCells))
+	var ids []int
+	for _, tbl := range res.LandscapeUnsupported {
+		if !seen[tbl] {
+			seen[tbl] = true
+			ids = append(ids, tbl)
+		}
+	}
+	inContainer := make(map[int]bool, len(res.ContainerTables))
+	for _, tbl := range res.ContainerTables {
+		inContainer[tbl] = true
+	}
+	for _, mid := range smallCells {
+		if mid < 0 || mid >= len(res.CellMathTable) {
+			continue
+		}
+		tbl := res.CellMathTable[mid]
+		if inContainer[tbl] && !seen[tbl] {
+			seen[tbl] = true
+			ids = append(ids, tbl)
+		}
+	}
+	sort.Ints(ids)
+	return ids
+}
+
+func parseFormulaSizes(res typstCmdResult, cellCount int) (int, int, bool) {
+	var counts []*int
+	if res.err != nil || res.stdioTruncated || strings.TrimSpace(res.stderr) != "" ||
+		json.Unmarshal([]byte(res.stdout), &counts) != nil || len(counts) != 2 || counts[0] == nil || counts[1] == nil ||
+		*counts[0] < 0 || *counts[1] < 0 || *counts[1] > cellCount {
+		return 0, 0, false
+	}
+	return *counts[0], *counts[1], true
+}
+
+// The conversion error may contain a TeX snippet, a path, or an inline
+// image. Keep that only in the in-process cause, not the worker event.
+func conversionFailureMessage(err error) string {
+	var ce *typstconv.ConvertError
+	if errors.As(err, &ce) && (ce.HasPos || ce.Pos > 0) {
+		return fmt.Sprintf("自研转换未能完成：此公式暂不支持（公式内位置偏移 %d），未生成 PDF", ce.Pos)
+	}
+	return "自研转换未能完成：存在不支持的内容或无法确认内容完整性，未生成 PDF"
 }

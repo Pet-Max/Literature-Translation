@@ -6,6 +6,12 @@ import (
 	"testing"
 )
 
+// Independent legacy patterns remain as extra regression checks.
+var (
+	fenceRe    = regexp.MustCompile("(?ms)^(?:```|~~~)[^\n]*\n.*?^(?:```|~~~)")
+	codeSpanRe = regexp.MustCompile("``[^`\n]+``|`[^`\n]+`")
+)
+
 // assertProtectedSpansUnchanged 验证输入中的所有围栏代码、行内反引号与 URL 在校准前后逐字节不变。
 func assertProtectedSpansUnchanged(t *testing.T, before, after string) {
 	t.Helper()

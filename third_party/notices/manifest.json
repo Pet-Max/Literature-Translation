@@ -14,7 +14,7 @@
       "guard_files": [
         { "path": "internal/render/assets/katex/katex.min.js", "sha256": "e8d885505949f3a5f4abdd5dd0d53696bd1371ad26ffbf4f310dcd77c8cdae89" },
         { "path": "internal/render/assets/katex/katex.min.css", "eol": "lf", "sha256": "19095127357ed6d29fe0a63a6b000c913a89f7f1963b765dd3715e97c9852e75" },
-        { "path": "internal/render/assets/katex/render.js", "eol": "lf", "sha256": "3cce651e2510b0dc6ce0c716ee99cf6c274b99208fbe49e37cd92a25ca31ddd3" },
+        { "path": "internal/render/assets/katex/render.js", "eol": "lf", "sha256": "e91070914dbb1c82321fac837f81bdc086717c31ae1119ce6a0f6aa283963f54" },
         { "path": "internal/render/assets/katex/LICENSE", "eol": "lf", "sha256": "766ccc1f306c885aa45542a9846bbd0a505b27a0374f146778171c2254ce18e3" }
       ]
     },

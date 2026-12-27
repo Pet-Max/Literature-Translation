@@ -116,3 +116,39 @@ func TestWideTableAndCodeNotClipped(t *testing.T) {
 		}
 	}
 }
+
+func TestLegacyMissingImagesBlockingAndNoPathLeak(t *testing.T) {
+	if err := legacyMissingImagesError(nil); err != nil {
+		t.Fatalf("empty missingImages must return nil, got %v", err)
+	}
+	secretRel := "secret_subdir/secret_diagram_99.png"
+	err := legacyMissingImagesError([]string{secretRel, "fig2.png"})
+	if err == nil {
+		t.Fatal("expected blocking error on missing images")
+	}
+	if strings.Contains(err.Error(), "secret_subdir") || strings.Contains(err.Error(), "secret_diagram_99") || strings.Contains(err.Error(), "fig2.png") {
+		t.Fatalf("legacy missing images error must not expose raw paths: %q", err.Error())
+	}
+	var rep ExportReport
+	rec := BuildFailureRecordWithCancel(EngineLegacy, "task-leg-miss", err, rep, CancelReasonNone, false, 1, 0, false, false)
+	if rec.ErrorCode != "missing_asset" || rec.ErrorSource != "ContentGate" || rec.Stage != "content_gate" {
+		t.Fatalf("expected structured missing_asset ContentGate record, got %+v", rec)
+	}
+	line := rec.LogLine()
+	if strings.Contains(line, "secret_subdir") || !strings.Contains(line, "error_code=missing_asset") {
+		t.Fatalf("unexpected summary log: %s", line)
+	}
+	// 同场景经 executeWorker / 既有 PDF 路径检验阻断语义且不碰既有成品
+	existing := filepath.Join(t.TempDir(), "keep.pdf")
+	sentinel := []byte("%PDF-1.4\n%OLD\n%%EOF\n")
+	if wErr := os.WriteFile(existing, sentinel, 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	_, existErr := PrintHTML(context.Background(), t.TempDir(), "<html><head></head><body>x</body></html>", existing, "", EngineLegacy, true, nil)
+	if existErr == nil {
+		t.Fatal("existing output PDF must reject export")
+	}
+	if got, _ := os.ReadFile(existing); string(got) != string(sentinel) {
+		t.Fatalf("existing PDF modified: %q", got)
+	}
+}

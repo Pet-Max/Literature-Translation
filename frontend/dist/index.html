@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'">
 <title>Literature Translation</title>
-<link rel="stylesheet" href="./styles.css?v=1.6.0">
+<link rel="stylesheet" href="./styles.css?v=1.6.1">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">
@@ -192,6 +192,10 @@
           <span class="switch"><input type="checkbox" id="cfg-toc"><i></i></span>
           <label for="cfg-toc" class="t-name">生成目录</label><button type="button" class="info-tip" data-tip="按解析出的标题层级生成目录" aria-label="生成目录说明"></button>
         </div>
+        <div class="toggle-row" id="typst-formula-row" style="display:none">
+          <span class="switch"><input type="checkbox" id="cfg-typst-formula-fallback"><i></i></span>
+          <label for="cfg-typst-formula-fallback" class="t-name">异常公式标红继续导出</label><button type="button" class="info-tip" data-tip="仅对 Typst 生效。关闭时，遇到无法排版的公式会停止导出，可改用 WebView2 重导。开启后，这类公式会以红色原文保留并继续生成 PDF，但缺图、缺字体或严重排版异常仍会停止导出" aria-label="异常公式标红继续导出说明"></button>
+        </div>
         <div class="toggle-row">
           <span class="switch"><input type="checkbox" id="cfg-twocolumn"><i></i></span>
           <label for="cfg-twocolumn" class="t-name">双栏排版</label><button type="button" class="info-tip" data-tip="双栏接近期刊观感，长公式或宽表较多时建议关闭，Typst 模式下自动按单栏导出，切回其他导出方式后恢复" aria-label="双栏排版说明"></button>
@@ -276,7 +280,7 @@
 </div>
 <div class="ui-tooltip" id="ui-tooltip" role="tooltip" hidden></div>
 <script defer src="/assets/katex/katex.min.js"></script>
-<script src="/main.js?v=1.6.0"></script>
-<script src="/autosave.js?v=1.6.0"></script>
+<script src="/main.js?v=1.6.1"></script>
+<script src="/autosave.js?v=1.6.1"></script>
 </body>
 </html>

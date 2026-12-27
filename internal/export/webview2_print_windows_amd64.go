@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -260,29 +259,6 @@ func (h *wv2Host) closeSTA() {
 	})
 }
 
-func indexHeadClose(htmlDoc string) int {
-	const needle = "</head>"
-	for i := 0; i+len(needle) <= len(htmlDoc); i++ {
-		if strings.EqualFold(htmlDoc[i:i+len(needle)], needle) {
-			return i
-		}
-	}
-	return -1
-}
-
-func injectPrintPageCSS(htmlDoc string, footer bool) (string, error) {
-	idx := indexHeadClose(htmlDoc)
-	if idx < 0 {
-		return "", errors.New("打印HTML缺少</head>标签，无法注入页面与页脚样式")
-	}
-	pageFooter := "none"
-	if footer {
-		pageFooter = `counter(page) " / " counter(pages)`
-	}
-	pageCSS := `<style>@page{size:8.27in 11.69in;margin:.78in .70in;@bottom-center{content:` + pageFooter + `;font:8pt Arial;color:#666}} @media print{img{max-height:8.8in;object-fit:contain;break-inside:avoid}}</style>`
-	return htmlDoc[:idx] + pageCSS + htmlDoc[idx:], nil
-}
-
 func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf func(string)) (htmlPrintStats, error) {
 	ctx, cancelFailure := context.WithCancelCause(ctx)
 	defer cancelFailure(nil)
@@ -351,24 +327,49 @@ func printWebView2(ctx context.Context, req workerRequest, htmlDoc string, logf 
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
+	var r result
 	select {
-	case r := <-done:
-		if context.Cause(ctx) != nil {
-			return r.stats, context.Cause(ctx)
-		}
-		return r.stats, r.err
+	case r = <-done:
 	case <-ctx.Done():
-		return htmlPrintStats{}, context.Cause(ctx)
+		// 引擎故障会取消 ctx，而打印协程要到 ctx 取消之后才返回。这里再等它一下（有上限）：
+		// 进程退出的诊断记录产生于协程运行期间，先返回会把首个真实原因丢成一句“已取消”。
+		select {
+		case r = <-done:
+		case <-time.After(5 * time.Second):
+			r.err = context.Cause(ctx)
+		}
 	}
+	return finishWebView2Print(ctx, r.stats, r.err, host)
+}
+
+func finishWebView2Print(ctx context.Context, stats htmlPrintStats, printErr error, host *wv2Host) (htmlPrintStats, error) {
+	// 先落诊断再定结果：中止了导出的进程退出每条记一行结构化日志；GPU 进程退出的次数
+	// 交给报告按级别处理（info / warning），不混进告警文本。这些行随统计交给 executeWorker
+	// 按 info 写出：这里的 logf 是“警告”闭包，从它写出会升成警告。
+	if host != nil {
+		stats.GPUExits = host.gpuExitCount()
+		stats.DiagLines = host.processFailedLines()
+		// 页面导航失败的这一条同样留结构化日志（状态码原样记录，不解释）。
+		var nf *navigationFailedError
+		if errors.As(printErr, &nf) {
+			stats.DiagLines = append(stats.DiagLines, fmt.Sprintf("webview2_navigation_failed status=%d stage=navigate browser_pid=%d", nf.status, host.browserID))
+		}
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return stats, describeEngineFailure(cause)
+	}
+	return stats, describeEngineFailure(printErr)
 }
 
 func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(string)) (htmlPrintStats, error) {
+	h.setStage("navigate")
 	navCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	err := h.navigateSTA(navCtx, url)
 	cancel()
 	if err != nil {
 		return htmlPrintStats{}, err
 	}
+	h.setStage("viewport")
 	var vp struct {
 		InnerWidth float64 `json:"w"`
 		DPR        float64 `json:"dpr"`
@@ -379,6 +380,7 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 	if vp.InnerWidth < 800 || math.Abs(vp.DPR-1.0) > 0.05 {
 		return htmlPrintStats{}, fmt.Errorf("打印视口缩放异常: innerWidth=%.1f devicePixelRatio=%.3f（期望 >=800 且 DPR=1.0）", vp.InnerWidth, vp.DPR)
 	}
+	h.setStage("ready-wait")
 	waitCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	for {
@@ -395,6 +397,7 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+	h.setStage("prepare")
 	for i := 0; i < 2; i++ {
 		var ok bool
 		if err = h.evalValue(ctx, `(()=>{if(typeof prepareForPrint==='function'){return prepareForPrint();}window.__printFrozen=true;fitWideFormulas();fitWideOverflow();fitPrintFormulas();return true})()`, &ok); err != nil || !ok {
@@ -407,23 +410,26 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 		}
 	}
 	var stats struct {
-		Rendered                *int      `json:"rendered"`
-		Errors                  *[]string `json:"errors"`
-		CopyErrors              int       `json:"copyErrors"`
-		StrictWarnings          []string  `json:"strictWarnings"`
-		Total                   int       `json:"total"`
-		Missing                 []string  `json:"missing"`
-		FontErrors              []string  `json:"fontErrors"`
-		HTMLEqnCount            int       `json:"htmlEqnCount"`
-		MMLEqnCount             int       `json:"mmlEqnCount"`
-		OverflowCount           int       `json:"overflowCount"`
-		Overflow                []string  `json:"overflow"`
-		InlineOverflowCount     int       `json:"inlineOverflowCount"`
-		InlineOverflow          []string  `json:"inlineOverflow"`
-		InlinePageOverflowCount int       `json:"inlinePageOverflowCount"`
-		InlinePageOverflow      []string  `json:"inlinePageOverflow"`
+		Rendered                *int             `json:"rendered"`
+		Errors                  *[]string        `json:"errors"`
+		CopyErrors              int              `json:"copyErrors"`
+		StrictWarnings          []string         `json:"strictWarnings"`
+		Total                   int              `json:"total"`
+		Missing                 []string         `json:"missing"`
+		FontErrors              []string         `json:"fontErrors"`
+		HTMLEqnCount            int              `json:"htmlEqnCount"`
+		MMLEqnCount             int              `json:"mmlEqnCount"`
+		OverflowCount           int              `json:"overflowCount"`
+		Overflow                []string         `json:"overflow"`
+		TableMath               tableMathQuality `json:"tableMath"`
+		TableLandscape          int              `json:"tableLandscape"`
+		InlineOverflowCount     int              `json:"inlineOverflowCount"`
+		InlineOverflow          []string         `json:"inlineOverflow"`
+		InlinePageOverflowCount int              `json:"inlinePageOverflowCount"`
+		InlinePageOverflow      []string         `json:"inlinePageOverflow"`
 	}
 	const reportJS = `(()=>{if(typeof collectRenderReport==='function'){return collectRenderReport();}if(!window.__renderStats)throw Error('缺少公式渲染统计');var ov=Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map((e,idx)=>'#'+(idx+1)+' cw='+Math.round(e.clientWidth)+'px over='+formulaOverflowPx(e).toFixed(1)+'px '+(e.getAttribute('data-tex')||'').slice(0,80));return {rendered:__renderStats.rendered,errors:__renderStats.errors,copyErrors:__renderStats.copyErrors||0,strictWarnings:__renderStats.strictWarnings||[],total:document.querySelectorAll('.ktx,.ktx-disp').length,missing:Array.from(document.images).filter(i=>!i.complete||i.naturalWidth===0).map(i=>i.getAttribute('src')).slice(0,10),fontErrors:document.fonts?Array.from(document.fonts).filter(f=>f.status==='error').map(f=>f.family).slice(0,10):[],htmlEqnCount:document.querySelectorAll('.doc-title .eqn-num,.content .eqn-num').length,mmlEqnCount:document.querySelectorAll('.doc-title .mml-eqn-num,.content .mml-eqn-num').length,overflowCount:ov.length,overflow:ov.slice(0,8),inlineOverflowCount:0,inlineOverflow:[],inlinePageOverflowCount:0,inlinePageOverflow:[]}})()`
+	h.setStage("report")
 	err = h.evalValue(ctx, reportJS, &stats)
 	if err != nil {
 		return htmlPrintStats{}, err
@@ -436,28 +442,18 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 			*stats.Rendered, len(*stats.Errors), stats.CopyErrors, stats.Total)
 	}
 	if len(stats.Missing) > 0 {
-		return htmlPrintStats{}, fmt.Errorf("图片缺失，拒绝交付残缺PDF: %v", stats.Missing)
+		return htmlPrintStats{}, printBlocked("missing_asset", "图片缺失，拒绝交付残缺PDF", len(stats.Missing))
 	}
 	if len(stats.FontErrors) > 0 {
-		return htmlPrintStats{}, fmt.Errorf("本地字体加载失败: %v", stats.FontErrors)
+		return htmlPrintStats{}, printBlocked("missing_asset", "本地字体加载失败", len(stats.FontErrors))
 	}
-	if len(stats.Overflow) > 0 || len(stats.InlinePageOverflow) > 0 {
-		ovTotal := stats.OverflowCount
-		if ovTotal < len(stats.Overflow) {
-			ovTotal = len(stats.Overflow)
-		}
-		inlTotal := stats.InlinePageOverflowCount
-		if inlTotal < len(stats.InlinePageOverflow) {
-			inlTotal = len(stats.InlinePageOverflow)
-		}
-		samples := append(append([]string{}, stats.Overflow...), stats.InlinePageOverflow...)
-		if len(samples) > 8 {
-			samples = samples[:8]
-		}
-		return htmlPrintStats{}, fmt.Errorf("公式适配后仍存在溢出或编号重叠，拒绝交付裁剪成品（共%d处）: %v", ovTotal+inlTotal, samples)
-	}
-	if stats.InlineOverflowCount > 0 && logf != nil {
-		logf(fmt.Sprintf("警告：%d处行内公式缩至最小字号后仍越出所在栏/单元格边界，样本: %v", stats.InlineOverflowCount, stats.InlineOverflow))
+	if len(stats.Overflow) > 0 || stats.OverflowCount > 0 ||
+		len(stats.InlinePageOverflow) > 0 || stats.InlinePageOverflowCount > 0 ||
+		len(stats.InlineOverflow) > 0 || stats.InlineOverflowCount > 0 {
+		ovTotal := max(stats.OverflowCount, len(stats.Overflow))
+		inlTotal := max(stats.InlinePageOverflowCount, len(stats.InlinePageOverflow))
+		cellTotal := max(stats.InlineOverflowCount, len(stats.InlineOverflow))
+		return htmlPrintStats{}, printBlocked("layout_overflow", "公式适配后仍存在越界或单元格重叠，拒绝交付裁剪成品", ovTotal+max(inlTotal, cellTotal))
 	}
 	n := len(*stats.Errors)
 	if n > 0 && logf != nil {
@@ -468,7 +464,7 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 				seen[m] = true
 				uniq++
 				if uniq <= 8 {
-					logf(fmt.Sprintf("公式失败样例 %d: %s", uniq, m))
+					logf(fmt.Sprintf("公式降级样例 %d: %s", uniq, formulaErrorKind(m)))
 				}
 			}
 		}
@@ -479,16 +475,15 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 		}
 	}
 	if len(stats.StrictWarnings) > 0 && logf != nil {
-		sample := stats.StrictWarnings
-		if len(sample) > 3 {
-			sample = sample[:3]
-		}
-		logf(fmt.Sprintf("提示：KaTeX 收集到 %d 条去重非致命严格模式告警，样本: %v", len(stats.StrictWarnings), sample))
+		logf(fmt.Sprintf("提示：KaTeX 收集到 %d 条去重非致命严格模式告警", len(stats.StrictWarnings)))
 	}
 	ps := htmlPrintStats{
-		FormulaErrors: n,
-		HTMLEqnCount:  stats.HTMLEqnCount,
-		MMLEqnCount:   stats.MMLEqnCount,
+		TableMath:      stats.TableMath,
+		TableLandscape: stats.TableLandscape,
+		FormulaErrors:  n,
+		HTMLEqnCount:   stats.HTMLEqnCount,
+		MMLEqnCount:    stats.MMLEqnCount,
 	}
+	h.setStage("print")
 	return ps, h.printToPDFSTA(ctx, out)
 }

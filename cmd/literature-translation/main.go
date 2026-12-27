@@ -126,7 +126,14 @@ func cliLog(level, msg string) {
 }
 
 func signalCtx() (context.Context, context.CancelFunc) {
-	return signal.NotifyContext(context.Background(), os.Interrupt)
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, cancelCause := context.WithCancelCause(context.Background())
+	stopAfter := context.AfterFunc(sigCtx, func() { cancelCause(export.ErrCancelUser) })
+	return ctx, func() {
+		stopAfter()
+		stopSig()
+		cancelCause(export.ErrCancelInternal)
+	}
 }
 
 // ---------------------------------------------------------------- check
@@ -303,12 +310,13 @@ func printCmd(args []string) error {
 	out := fs.String("o", "", "输出 PDF 路径")
 	// 开关默认值跟随配置文件（命令行旗标仅作显式临时覆盖，通过 fs.Visit 区分三态）
 	toc := fs.Bool("toc", cfg.Export.TOC, "生成目录")
+	fs.BoolVar(&cfg.Export.TypstFormulaFallback, "typst-formula-fallback", cfg.Export.TypstFormulaFallback, "Typst 遇到不支持的公式时保留标红源码并继续（仅本次）")
 	twoCol := fs.Bool("twocolumn", cfg.Export.TwoColumn, "双栏排版")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("用法: literature-translation print [-engine webview2|typst|legacy] [-toc] [-twocolumn] [-o out.pdf] doc.md")
+		return fmt.Errorf("用法: literature-translation print [-engine webview2|typst|legacy] [-toc] [-twocolumn] [-typst-formula-fallback] [-o out.pdf] doc.md")
 	}
 	if strings.ContainsAny(fs.Arg(0), "\n\r") {
 		return fmt.Errorf("路径参数包含换行: %q", fs.Arg(0))

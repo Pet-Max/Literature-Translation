@@ -41,6 +41,14 @@ func BuildPrintPlan(ctx context.Context, md string, opt Options, limits PrintLim
 	}
 	full, stats := BuildWithStats(md, opt)
 	plan.Stats = stats
+	plan.Warnings = append(plan.Warnings, stats.FigureWarnings...)
+	plan.Warnings = append(plan.Warnings, stats.Scientific.Warnings()...)
+	for _, w := range stats.TableAudit.AllWarnings() {
+		if stats.TableAudit.Incomplete {
+			return plan, fmt.Errorf("%s", stats.TableAudit.Warning())
+		}
+		plan.Warnings = append(plan.Warnings, w)
+	}
 	const opening = "<article class=\"content\">\n"
 	start := strings.Index(full, opening)
 	end := strings.LastIndex(full, "\n</article>")
@@ -105,36 +113,44 @@ func BuildPrintPlan(ctx context.Context, md string, opt Options, limits PrintLim
 	if legacyUsed {
 		plan.Warnings = append(plan.Warnings, "无显式范围标记的旧双语稿采用有界识别；超出16个内容块的配对需检查分段边界")
 	}
-	// 标题与紧随的完整组一起处理，避免跳过该组的开始位置。
+	// 1. 先以完整语义单元闭合 [图组/子标 + 显式图注] 与 [显式表注 + 表格]（不跨越双语对边界），
+	//    超过单段上限时按安全块边界拆段并告警；再挂载前置标题。
+	unitEnd, unitWarnings := buildKeepUnits(blocks, pairEnd, limits.MaxBlockBytes)
+	plan.Warnings = append(plan.Warnings, unitWarnings...)
+	plan.Stats.FigureWarnings = append(plan.Stats.FigureWarnings, unitWarnings...)
+
 	for i := len(blocks) - 2; i >= 0; i-- {
-		if isHeading(blocks[i].kind) {
-			if end, ok := pairEnd[i+1]; ok {
-				bytes := len(blocks[i].raw)
-				for j := i + 1; j <= end; j++ {
-					bytes += len(blocks[j].raw)
-				}
-				if bytes <= limits.MaxBlockBytes {
-					pairEnd[i] = end
-					delete(pairEnd, i+1)
-				}
+		if !isHeading(blocks[i].kind) {
+			continue
+		}
+		if end, ok := pairEnd[i+1]; ok {
+			if sumBlockBytes(blocks, i, end) <= limits.MaxBlockBytes {
+				pairEnd[i] = end
+				delete(pairEnd, i+1)
+			}
+			continue
+		}
+		if end, ok := unitEnd[i+1]; ok {
+			if sumBlockBytes(blocks, i, end) <= limits.MaxBlockBytes {
+				unitEnd[i] = end
+				delete(unitEnd, i+1)
+			}
+			continue
+		}
+		if !blockInRanges(i+1, pairEnd) && !blockInRanges(i+1, unitEnd) {
+			if len(blocks[i].raw)+len(blocks[i+1].raw) <= limits.MaxBlockBytes {
+				unitEnd[i] = i + 1
 			}
 		}
 	}
 	for i := 0; i < len(blocks); i++ {
-		b := blocks[i]
-		raw := b.raw
-		_, nextPair := pairEnd[i+1]
+		raw := blocks[i].raw
 		if end, ok := pairEnd[i]; ok {
-			var pair strings.Builder
-			for j := i; j <= end; j++ {
-				pair.WriteString(blocks[j].raw)
-			}
-			raw = pair.String()
+			raw = joinBlockRange(blocks, i, end)
 			i = end
-		} else if i+1 < len(blocks) && ((isHeading(b.kind) && !nextPair) ||
-			(strings.Contains(b.raw, "<img ") && isCaption(blocks[i+1].raw))) {
-			raw += blocks[i+1].raw
-			i++
+		} else if end, ok := unitEnd[i]; ok {
+			raw = joinBlockRange(blocks, i, end)
+			i = end
 		}
 		if len(raw) > limits.MaxBlockBytes {
 			return plan, fmt.Errorf("完整内容块过大（%d B，上限%d B）；为保护公式、图片、表格和双语段落，拒绝硬切", len(raw), limits.MaxBlockBytes)
@@ -210,10 +226,140 @@ func isOriginalQuote(raw string) bool {
 }
 func isCaption(raw string) bool {
 	s := visibleText(raw)
-	lower := strings.ToLower(s)
-	runes := []rune(s)
-	chineseCaption := len(runes) > 1 && (runes[0] == '图' || runes[0] == '表') && (unicode.IsSpace(runes[1]) || unicode.IsDigit(runes[1]))
-	return chineseCaption || strings.HasPrefix(lower, "figure ") || strings.HasPrefix(lower, "fig.") || strings.HasPrefix(lower, "table ")
+	return IsFigureCaptionText(s) || IsTableCaptionText(s)
+}
+
+func sumBlockBytes(blocks []printBlock, start, end int) int {
+	total := 0
+	for j := start; j <= end && j < len(blocks); j++ {
+		total += len(blocks[j].raw)
+	}
+	return total
+}
+
+func joinBlockRange(blocks []printBlock, start, end int) string {
+	var b strings.Builder
+	for j := start; j <= end && j < len(blocks); j++ {
+		b.WriteString(blocks[j].raw)
+	}
+	return b.String()
+}
+
+func blockInRanges(idx int, ranges map[int]int) bool {
+	for s, e := range ranges {
+		if idx >= s && idx <= e {
+			return true
+		}
+	}
+	return false
+}
+
+// hasOuterKeepNext 检查块首首个 HTML 元素（跳过 printBlocks 附带的前导空白与 HTML 注释，
+// 如 <!-- raw HTML omitted -->）的 class 属性是否包含 lit-keep-next。
+func hasOuterKeepNext(raw string) bool {
+	z := xhtml.NewTokenizer(strings.NewReader(raw))
+	for {
+		t := z.Next()
+		switch t {
+		case xhtml.ErrorToken:
+			return false
+		case xhtml.CommentToken:
+			continue
+		case xhtml.TextToken:
+			if strings.TrimSpace(string(z.Text())) == "" {
+				continue
+			}
+			return false
+		case xhtml.StartTagToken, xhtml.SelfClosingTagToken:
+			for {
+				k, v, more := z.TagAttr()
+				if string(k) == "class" {
+					for _, cls := range strings.Fields(string(v)) {
+						if cls == "lit-keep-next" {
+							return true
+						}
+					}
+				}
+				if !more {
+					break
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+}
+
+func buildKeepUnits(blocks []printBlock, pairEnd map[int]int, maxBytes int) (map[int]int, []string) {
+	unitEnd := make(map[int]int)
+	var warns []string
+	for i := 0; i < len(blocks); i++ {
+		if end, isPair := pairEnd[i]; isPair {
+			i = end
+			continue
+		}
+		startsKeep := hasOuterKeepNext(blocks[i].raw) ||
+			(i+1 < len(blocks) && !blockInRanges(i+1, pairEnd) && blocks[i].kind != "pre" && strings.Contains(blocks[i].raw, "<img ") && isCaption(blocks[i+1].raw))
+		if !startsKeep {
+			continue
+		}
+		chainEnd := i
+		steps := 0
+		const maxKeepChainSteps = 64
+		for chainEnd+1 < len(blocks) && steps < maxKeepChainSteps {
+			if _, nextIsPair := pairEnd[chainEnd+1]; nextIsPair {
+				break
+			}
+			next := blocks[chainEnd+1]
+			chainEnd++
+			steps++
+			if !hasOuterKeepNext(next.raw) {
+				break
+			}
+		}
+		if steps >= maxKeepChainSteps && chainEnd+1 < len(blocks) && hasOuterKeepNext(blocks[chainEnd].raw) {
+			warns = append(warns, fmt.Sprintf("连续防拆散图文块超过单组步长上限（>%d 块），已按安全块边界拆段", maxKeepChainSteps))
+		}
+		if chainEnd <= i {
+			continue
+		}
+		totalBytes := sumBlockBytes(blocks, i, chainEnd)
+		if totalBytes <= maxBytes {
+			unitEnd[i] = chainEnd
+			i = chainEnd
+			continue
+		}
+		warns = append(warns, fmt.Sprintf("图文或表注组合体超过单段上限（%d B > %d B），已按安全块边界拆段并保留全部内容", totalBytes, maxBytes))
+		// 从尾部优先保住末图与图注/表注，再对其余超限前置块在 maxBytes 内分组。
+		tailStart := chainEnd
+		tailBytes := len(blocks[tailStart].raw)
+		for tailStart > i && tailBytes+len(blocks[tailStart-1].raw) <= maxBytes {
+			tailStart--
+			tailBytes += len(blocks[tailStart].raw)
+			if strings.Contains(blocks[tailStart].raw, "<img ") && tailStart == chainEnd-1 {
+				break
+			}
+		}
+		if tailStart < chainEnd {
+			unitEnd[tailStart] = chainEnd
+		}
+		pos := i
+		for pos < tailStart {
+			subEnd := pos
+			subBytes := len(blocks[pos].raw)
+			for subEnd+1 < tailStart && subBytes+len(blocks[subEnd+1].raw) <= maxBytes {
+				subEnd++
+				subBytes += len(blocks[subEnd].raw)
+			}
+			if subEnd > pos {
+				unitEnd[pos] = subEnd
+			}
+			pos = subEnd + 1
+		}
+		i = chainEnd
+	}
+	return unitEnd, warns
 }
 
 func printBlocks(ctx context.Context, body string) ([]printBlock, error) {

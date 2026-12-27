@@ -72,13 +72,13 @@ func TestNullCommands(t *testing.T) {
 }
 
 func TestMultiTag(t *testing.T) {
-	// 多 \tag 只留首个（KaTeX 硬限制每公式一个）
-	mustEq(t, `a \tag{12.2.1} \\ b \tag{12.2.2}`, `a \tag{12.2.1} \\ b `)
-	// 参数含嵌套花括号也要整体剥除
-	mustEq(t, `x \tag {\( \sigma \)} + y \tag{2}`, `x \tag {\( \sigma \)} + y `)
+	mustEq(t, `x\tag{5}\tag{5}`, `x\tag{5}`)
+	mustSame(t, `a \tag{12.2.1} \\ b \tag{12.2.2}`)
+	// 编号不一致时，保留原文，由渲染器报告冲突。
+	mustSame(t, `x \tag {\( \sigma \)} + y \tag{2}`)
 	// 首个 \tag 的参数内嵌另一个 \tag：参数整体保留（内层 tag 随之保留），
-	// 后续 tag 正常剥除——无守卫时 prev 越过内层起点，切片反序 panic
-	mustEq(t, `\tag{a \tag{b}} + c \tag{d}`, `\tag{a \tag{b}} + c `)
+	// 不能删除后续编号或重复处理内层参数。
+	mustSame(t, `\tag{a \tag{b}} + c \tag{d}`)
 }
 
 func TestEnvironmentAlignment(t *testing.T) {
@@ -174,23 +174,23 @@ func TestMultiTagPerRowAndStarred(t *testing.T) {
 		in := `\begin{` + env + `}{2}a&=1&c&=3\tag{1}\\b&=2&d&=4\tag*{2}\end{` + env + `}`
 		mustSame(t, in)
 	}
-	// 同一行出现两个 \tag 仍只留首个，下一行继续保留
-	mustEq(t, `\begin{align}a&=1\tag{1}\tag*{2}\\b&=2\tag{3}\end{align}`,
-		`\begin{align}a&=1\tag{1}\\b&=2\tag{3}\end{align}`)
+	// 同行不同编号也不得擅自取舍。
+	mustSame(t, `\begin{align}a&=1\tag{1}\tag*{2}\\b&=2\tag{3}\end{align}`)
+
 	// \left(...\\...\right) 与花括号内的 \\ 不开启新的 align 行
-	mustEq(t, `\begin{align}\left(a\tag{1}\\b\tag{2}\right)\\c&=3\tag{3}\end{align}`,
-		`\begin{align}\left(a\tag{1}\\b\right)\\c&=3\tag{3}\end{align}`)
-	// 不支持多 \tag 的环境仍收敛为首个
+	mustSame(t, `\begin{align}\left(a\tag{1}\\b\tag{2}\right)\\c&=3\tag{3}\end{align}`)
+
+	// 不支持的多编号交给渲染器报告。
 	for _, env := range []string{"aligned", "gathered", "split", "equation", "equation*"} {
 		in := `\begin{` + env + `}a=1\tag{1}\\b=2\tag{2}\end{` + env + `}`
-		want := `\begin{` + env + `}a=1\tag{1}\\b=2\end{` + env + `}`
-		mustEq(t, in, want)
+
+		mustSame(t, in)
 	}
-	mustEq(t, `\begin{array}{l}a=1\tag{1}\\b=2\tag{2}\end{array}`,
-		`\begin{array}{l}a=1\tag{1}\\b=2\end{array}`)
+	mustSame(t, `\begin{array}{l}a=1\tag{1}\\b=2\tag{2}\end{array}`)
+
 	// \tag* 去重不得残留 *{2}；转义花括号不干扰参数匹配；注释与 \verb 跳过
-	mustEq(t, `a \tag*{1} + b \tag*{2}`, `a \tag*{1} + b `)
-	mustEq(t, `a \tag{\{1\}} + b \tag{2}`, `a \tag{\{1\}} + b `)
+	mustSame(t, `a \tag*{1} + b \tag*{2}`)
+	mustSame(t, `a \tag{\{1\}} + b \tag{2}`)
 	mustSame(t, "% \\tag{1}\na \\tag{2}")
 	mustSame(t, `\verb|\tag{1}| + a \tag{2}`)
 }
@@ -246,11 +246,10 @@ func TestScopedLeftRightAndLexerGuards(t *testing.T) {
 	} {
 		mustSame(t, keep)
 	}
-	// 非独立环境连续出现，以及先顶层 \tag 后接 align，KaTeX 仍报 Multiple \tag → 须去重第二个
-	mustEq(t, `\begin{aligned}a&=1\tag{1}\end{aligned}\begin{aligned}b&=2\tag{2}\end{aligned}`,
-		`\begin{aligned}a&=1\tag{1}\end{aligned}\begin{aligned}b&=2\end{aligned}`)
-	mustEq(t, `x\tag{1} + \begin{align}a&=2\tag{2}\end{align}`,
-		`x\tag{1} + \begin{align}a&=2\end{align}`)
+	// 非独立环境中的冲突也保留。
+	mustSame(t, `\begin{aligned}a&=1\tag{1}\end{aligned}\begin{aligned}b&=2\tag{2}\end{aligned}`)
+
+	mustSame(t, `x\tag{1} + \begin{align}a&=2\tag{2}\end{align}`)
 
 	// \TextOrMath 未生效分支跳过、\verb@...@ 整体保护及 \tag 与 * 间换行/注释处理
 	mustSame(t, `\TextOrMath{\tag{ghost}}{x}\tag{real}`)
@@ -259,5 +258,37 @@ func TestScopedLeftRightAndLexerGuards(t *testing.T) {
 		t.Fatalf("TextOrMath bold rewrite mismatch: %q", got)
 	}
 	mustSame(t, `\verb@\tag{1} \normalfont & \bm@ + x\tag{2}`)
-	mustEq(t, "a \\tag*{1} + b \\tag % c\n*{2}", "a \\tag*{1} + b ")
+	mustSame(t, "a \\tag*{1} + b \\tag % c\n*{2}")
+}
+
+func TestNumberingNeedsBothNeighbours(t *testing.T) {
+	const eq = `$$x\tag {3}\tag{34.5.8}$$`
+	const prev = `$$a\tag{34.5.7}$$`
+	const next = `$$b\tag{34.5.9}$$`
+	for _, md := range []string{eq, prev + "\n\n" + eq, eq + "\n\n" + next, next + "\n\n" + eq + "\n\n" + prev} {
+		d := Parse(md, Options{})
+		if _, tex := d.TeX(eq); tex != `x\tag {3}\tag{34.5.8}` {
+			t.Errorf("guess without evidence: %s", tex)
+		}
+	}
+	d := Parse(prev+"\n\n"+eq+"\n\n"+next, Options{})
+	_, tex := d.TeX(eq)
+	_, plain := d.TeXNoStats(eq)
+	if tex != `x\tag{34.5.8}` || tex != plain || d.fx.affected != 1 {
+		t.Errorf("numbering %s plain %s affected %d", tex, plain, d.fx.affected)
+	}
+}
+
+func TestRestrictedFormulaNotice(t *testing.T) {
+	for _, tex := range []string{`\verb|\href{x}{y}|`, `\TextOrMath{\htmlClass{a}{b}}{x}`, `\hrefx`, `x % \url{https://example.invalid}`} {
+		if restrictedTeX(tex) {
+			t.Errorf("unexpected notice for %q", tex)
+		}
+	}
+	_, st := BuildWithStats(`# $\href{x}{y}$
+
+$\includegraphics{image.jpg} + \htmlClass{z}{w}$`, Options{})
+	if st.RestrictedFormulas != 2 {
+		t.Fatalf("notice count: %+v", st)
+	}
 }

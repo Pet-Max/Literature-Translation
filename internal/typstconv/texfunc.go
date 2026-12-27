@@ -3,6 +3,7 @@ package typstconv
 import (
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -82,7 +83,7 @@ var texMathFonts = map[string]texFontWrap{
 	"boldsymbol": {italic: list("bold"), upright: list("bold"), digit: list("bold"), other: list("bold")},
 	"mathsfit":   {italic: list("upright", "sans", "italic"), upright: list("sans", "italic"), digit: list("sans", "italic")},
 	"mathbb":     {italic: list("bb"), upright: list("bb")},
-	"mathcal":    {italic: list("upright", "scr"), upright: list("scr")},
+	"mathcal":    {italic: list("upright", "cal"), upright: list("cal")},
 	"mathscr":    {italic: list("upright", "scr"), upright: list("scr")},
 	"mathfrak":   {italic: list("upright", "frak"), upright: list("frak")},
 	"mathsf":     {italic: list("upright", "sans"), upright: list("sans"), digit: list("sans")},
@@ -145,7 +146,7 @@ type texArrowSpec struct {
 	gapEm   float64
 }
 
-// texArrows：22 个带上下标注的伸展箭头（原有 11 + 新增 11）。
+// texArrows：22 个带上下标注的伸展箭头映射表。
 var texArrows = map[string]texArrowSpec{
 	"xleftarrow":         {sym: "math.arrow.l", minEm: 1.47},
 	"xrightarrow":        {sym: "math.arrow.r", minEm: 1.47},
@@ -913,7 +914,7 @@ func (p *texParser) emitOperatorname(c texCmd, t token) texVal {
 			i += size
 			continue
 		}
-		if r >= 0x80 || strings.ContainsRune("$#&^_~%", r) {
+		if (r >= 0x80 && !unicode.IsLetter(r)) || strings.ContainsRune("$#&^_~%", r) {
 			p.fail(t.pos, "自研暂不支持 "+tokenShown(t)+" 里的「"+string(r)+"」")
 		}
 		if r != ' ' && r != '\t' && r != '\n' {

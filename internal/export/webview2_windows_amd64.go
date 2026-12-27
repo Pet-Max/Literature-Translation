@@ -729,6 +729,99 @@ type wv2Host struct {
 	browserID uint32
 	// closing 的读写均限定在同一 STA 消息循环线程（事件回调与 closeSTA），不可在普通 goroutine 中无锁访问。
 	closing bool
+
+	// 故障诊断。ProcessFailed 回调只把事实记在这里，不在回调里写日志（回调跑在 STA 消息循环里，
+	// 也不能阻塞）；任务结束后由 printWebView2 统一整理成日志和错误。
+	diagMu    sync.Mutex
+	stage     string              // renderHTML 推进的当前阶段；进程退出发生在哪一步，诊断里就写哪一步
+	gpuExits  int                 // GPU 进程退出次数。它不承载页面，运行时会自行重启，不中止导出
+	procFails []processFailedNote // 每次进程失败一条，有上限
+}
+
+// processFailedNote 是一次 WebView2 ProcessFailed 事件的结构化记录。
+type processFailedNote struct {
+	kind  string // 进程类型的中文说明
+	code  int    // ProcessFailedKind 的枚举值，原样记录
+	stage string // 事件发生时导出所处的阶段
+	fatal bool   // 是否中止了导出
+}
+
+// 诊断条数上限：浏览器反复崩溃时不让日志无界增长。
+const maxProcessFailedNotes = 20
+
+func (h *wv2Host) setStage(stage string) {
+	h.diagMu.Lock()
+	h.stage = stage
+	h.diagMu.Unlock()
+}
+
+// noteProcessFailedKind 记一次进程失败。GPU 进程退出累计次数（它不承载页面，运行时会自行重启）；
+// 每次事件都留一条痕，是否中止导出由 fatal 区分。
+func (h *wv2Host) noteProcessFailedKind(kind edge.COREWEBVIEW2_PROCESS_FAILED_KIND, kindName string) string {
+	h.diagMu.Lock()
+	defer h.diagMu.Unlock()
+	stage := h.currentStageLocked()
+	gpu := kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+	if gpu {
+		h.gpuExits++
+	}
+	if len(h.procFails) < maxProcessFailedNotes {
+		h.procFails = append(h.procFails, processFailedNote{kind: kindName, code: int(kind), stage: stage, fatal: !gpu})
+	}
+	return stage
+}
+
+func (h *wv2Host) currentStageLocked() string {
+	if h.stage == "" {
+		return "init"
+	}
+	return h.stage
+}
+
+// processFailedLines 把每次进程失败整理成日志行（每条一行）：进程类型及其枚举值、发生阶段、浏览器进程号、
+// 是否中止了导出。GPU 进程退出也在这里留痕（fatal=false），次数另经 htmlPrintStats.GPUExits 交给报告按级别处理。
+// 现有依赖只暴露进程类型，取不到退出原因和退出码，照实记 unknown，不猜。
+func (h *wv2Host) processFailedLines() []string {
+	h.diagMu.Lock()
+	defer h.diagMu.Unlock()
+	lines := make([]string, 0, len(h.procFails))
+	for _, n := range h.procFails {
+		lines = append(lines, fmt.Sprintf("webview2_process_failed kind=%s kind_code=%d stage=%s browser_pid=%d fatal=%t reason=unknown exit_code=unknown source=WebView2.ProcessFailed",
+			n.kind, n.code, n.stage, h.browserID, n.fatal))
+	}
+	return lines
+}
+
+// describeEngineFailure 给引擎一侧的故障补上处置建议；其它原因（用户取消、超时、被拒绝的请求）原样返回。
+func describeEngineFailure(cause error) error {
+	var pf *processFailedError
+	if errors.As(cause, &pf) {
+		return &engineFailureError{cause: pf, fact: fmt.Sprintf("%s（阶段：%s，未生成本次 PDF）", pf.Error(), pf.stage)}
+	}
+	var nf *navigationFailedError
+	if errors.As(cause, &nf) {
+		return &engineFailureError{cause: nf, fact: fmt.Sprintf("%s（阶段：navigate，未生成本次 PDF）", nf.Error())}
+	}
+	return cause
+}
+
+// navigationFailedError：页面导航没有成功（NavigationCompleted 报告失败）。文档由本程序直接交给引擎，
+// 没有网络环节，导航失败属于引擎一侧的故障。这里只陈述状态码，不断言是哪个进程、为什么；
+// 若此前已经记到承载页面的进程退出，那条路径会先一步以进程退出的事实返回。
+type navigationFailedError struct {
+	status uint32
+}
+
+func (e *navigationFailedError) Error() string {
+	return fmt.Sprintf("WebView2 页面导航失败（状态码 %d），已中止本次导出", e.status)
+}
+
+func (e *navigationFailedError) engineFailureFact() string { return e.Error() }
+
+func (h *wv2Host) gpuExitCount() int {
+	h.diagMu.Lock()
+	defer h.diagMu.Unlock()
+	return h.gpuExits
 }
 
 func createHiddenWindow(sta *staQueue) (uintptr, error) {
@@ -1182,7 +1275,7 @@ func attachWV2Interfaces(ctx context.Context, res *wv2OwnedResources, h *wv2Host
 				if windows.Handle(hr) == windows.S_OK && okInt == 0 {
 					var status uint32
 					ra.vtbl.GetWebErrorStatus.Call(uintptr(unsafe.Pointer(ra)), uintptr(unsafe.Pointer(&status)))
-					navErr = fmt.Errorf("WebView2 navigation failed status=%d", status)
+					navErr = &navigationFailedError{status: status}
 				}
 			}
 			h.navMu.Lock()
@@ -1225,10 +1318,8 @@ func attachWV2Interfaces(ctx context.Context, res *wv2OwnedResources, h *wv2Host
 	// 3) ProcessFailed
 	crashH := &processFailedHandler{
 		vtbl: &processFailedVtbl,
-		fn: func(_ *edge.ICoreWebView2, _ *edge.ICoreWebView2ProcessFailedEventArgs) {
-			if !h.closing && onFailure != nil {
-				onFailure(fmt.Errorf("WebView2渲染子进程异常退出，已中止本次导出"))
-			}
+		fn: func(_ *edge.ICoreWebView2, args *edge.ICoreWebView2ProcessFailedEventArgs) {
+			h.handleProcessFailed(args, onFailure)
 		},
 	}
 	if tok, err := addWV2Event(raw.vtbl.AddProcessFailed, raw, crashH, iidProcessFailed); err != nil {
@@ -1255,6 +1346,107 @@ func attachWV2Interfaces(ctx context.Context, res *wv2OwnedResources, h *wv2Host
 	res.env6 = env6
 
 	return nil
+}
+
+// readProcessFailedKind 读出失败的进程类型及其说明。读不到时按“未知进程”处理，
+// 调用方据此走最严分支（中止导出），不猜测是哪一种进程。
+func readProcessFailedKind(args *edge.ICoreWebView2ProcessFailedEventArgs) (edge.COREWEBVIEW2_PROCESS_FAILED_KIND, string) {
+	var kind edge.COREWEBVIEW2_PROCESS_FAILED_KIND = edge.COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED
+	if args != nil {
+		if got, err := args.GetProcessFailedKind(); err == nil {
+			kind = got
+		}
+	}
+	name, ok := processFailedKindNames[kind]
+	if !ok {
+		name = processFailedKindNames[edge.COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED]
+	}
+	return kind, name
+}
+
+// processFailedError：承载页面的进程（浏览器、渲染等）退出了。同一个 WebView2 实例里恢复不了，
+// 导出必须中止；stage 记录事件发生时导出走到了哪一步，kindCode 记录原生枚举值，供结构化故障记录使用。
+type processFailedError struct {
+	name     string
+	kindCode int
+	stage    string
+}
+
+func (h *wv2Host) handleProcessFailed(args *edge.ICoreWebView2ProcessFailedEventArgs, onFailure func(error)) {
+	// 收尾阶段（closing）忽略迟到的进程退出，不污染 GPU 计数与诊断轨迹；
+	// 活动期间无论 GPU 与否都先记入统计/轨迹，再由 GPU 标志决定是否中止导出。
+	if h == nil || h.closing {
+		return
+	}
+	kind, name := readProcessFailedKind(args)
+	stage := h.noteProcessFailedKind(kind, name)
+	gpu := kind == edge.COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+	if gpu || onFailure == nil {
+		return
+	}
+	onFailure(&processFailedError{name: name, kindCode: int(kind), stage: stage})
+}
+
+func fillPlatformFailureRecord(rec *ExportFailureRecord, err error) bool {
+	var pf *processFailedError
+	if errors.As(err, &pf) {
+		if pf.stage != "" {
+			rec.Stage = pf.stage
+		}
+		if pf.name != "" {
+			rec.ProcessKind = pf.name
+		}
+		rec.ErrorCode = fmt.Sprintf("kind_code=%d", pf.kindCode)
+		rec.ErrorSource = "WebView2.ProcessFailed"
+		return true
+	}
+	var nf *navigationFailedError
+	if errors.As(err, &nf) {
+		rec.Stage = "navigate"
+		rec.ProcessKind = "unknown"
+		rec.ErrorCode = fmt.Sprintf("status=%d", nf.status)
+		rec.ErrorSource = "WebView2.NavigationCompleted"
+		return true
+	}
+	// 可重试启动错误（*browserStartupError）保留 BrowserStartup 主分类契约，
+	// 仅对直接返回的不可重试 *wv2InitError 映射初始化阶段、来源和错误码。
+	var startup *browserStartupError
+	var initErr *wv2InitError
+	if !errors.As(err, &startup) && errors.As(err, &initErr) {
+		if strings.TrimSpace(initErr.Stage) != "" {
+			rec.Stage = initErr.Stage
+		}
+		rec.ProcessKind = "browser"
+		switch initErr.Source {
+		case "hresult":
+			rec.ErrorCode = fmt.Sprintf("hresult=0x%08X", initErr.Code)
+		case "win32":
+			rec.ErrorCode = fmt.Sprintf("win32=%d", initErr.Code)
+		default:
+			rec.ErrorCode = "go_error"
+		}
+		rec.ErrorSource = "WebView2.Init"
+		return true
+	}
+	return false
+}
+
+func (e *processFailedError) Error() string {
+	return fmt.Sprintf("WebView2 %s异常退出，已中止本次导出", e.name)
+}
+
+// engineFailureFact 把这次故障已确认的事实交给报告：哪个进程退出了。
+func (e *processFailedError) engineFailureFact() string { return e.Error() }
+
+var processFailedKindNames = map[edge.COREWEBVIEW2_PROCESS_FAILED_KIND]string{
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED:        "浏览器进程",
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED:         "渲染进程",
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE:   "渲染进程（无响应）",
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED:   "框架渲染进程",
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED:        "辅助进程",
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_SANDBOX_HELPER_PROCESS_EXITED: "沙箱辅助进程",
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED:            "GPU进程",
+	edge.COREWEBVIEW2_PROCESS_FAILED_KIND_UNKNOWN_PROCESS_EXITED:        "未知进程",
 }
 
 func addWV2Event[T any](addProc edge.ComProc, raw *rawICoreWebView2, handler *T, iid windows.GUID) (int64, error) {

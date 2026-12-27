@@ -1,6 +1,7 @@
 package render
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -191,12 +192,13 @@ func TestHeadingSynthesisCSSAndCoverH1InlineSafety(t *testing.T) {
 		t.Fatalf("table header th must not be modified")
 	}
 
-	// 页面封面保留安全行内节点，过滤原始 HTML 与危险链接
-	if !strings.Contains(htmlOut, `<h1 class="doc-title"><strong>重点</strong>结论 <span class="ktx" data-tex="\boldsymbol{\aleph} + x^2"></span> <a href="https://example.com">论文</a> <a href="">坏</a> <!-- raw HTML omitted -->evil()<!-- raw HTML omitted --></h1>`) {
+	// 行内 <script> 的正文不属于标题：标签省略成注释，正文一并删除，封面和 <title> 里都不出现 evil()。
+	wantCoverB64 := base64.StdEncoding.EncodeToString([]byte(`$\bm{\aleph} + x^2$`))
+	if !strings.Contains(htmlOut, `<h1 class="doc-title"><strong>重点</strong>结论 <span class="ktx" data-tex="\boldsymbol{\aleph} + x^2" data-raw-b64="`+wantCoverB64+`"></span> <a href="https://example.com">论文</a> <a href="">坏</a> <!-- raw HTML omitted --><!-- raw HTML omitted --></h1>`) {
 		t.Fatalf("unexpected cover doc-title HTML:\n%s", htmlOut)
 	}
 	// <title> 使用纯文本元数据，不含 Markdown 星号或 HTML 标签
-	if !strings.Contains(htmlOut, `<title>重点结论 \boldsymbol{\aleph} + x^2 论文 坏 evil()</title>`) {
+	if !strings.Contains(htmlOut, `<title>重点结论 \boldsymbol{\aleph} + x^2 论文 坏</title>`) {
 		t.Fatalf("unexpected <title> metadata:\n%s", htmlOut)
 	}
 	if st.RawHTMLOmitted != 2 {

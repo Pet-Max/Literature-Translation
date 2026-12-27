@@ -252,8 +252,10 @@ func TestCoverTitleSafetyBilingualMarkersAndBookmarks(t *testing.T) {
 	if strings.Contains(res.Typst, "<script>") || strings.Contains(res.Typst, "javascript:") {
 		t.Fatalf("unsafe HTML or link leaked:\n%s", res.Typst)
 	}
-	// metadata title 应为纯文本（<script> 与 </script> 裸 HTML 标签被安全丢弃）；页面封面应保留加粗描边、公式与安全链接。
-	if !strings.Contains(res.Typst, `#set document(title: "重点 x^2 官网 坏 bad")`) {
+	// metadata title 应为纯文本：<script> 与 </script> 两个裸 HTML 标签被安全丢弃，标签之间的脚本文本
+	// 也随脚本正文一起省略（共用前端在解析后删除行内脚本/样式的正文），所以标题里不再有 "bad"。
+	// 页面封面应保留加粗描边、公式与安全链接。
+	if !strings.Contains(res.Typst, `#set document(title: "重点 x^2 官网 坏")`) || strings.Contains(res.Typst, `title: "重点 x^2 官网 坏 bad"`) {
 		t.Fatalf("unexpected document metadata title in:\n%s", res.Typst[:minInt(len(res.Typst), 600)])
 	}
 	if !strings.Contains(res.Typst, `#bstroke[重点]`) || !strings.Contains(res.Typst, `$x^(2)$`) {
@@ -671,9 +673,13 @@ func assertTypstPanicAtHelper(t *testing.T, typstBin, src, code, helperSig strin
 	if startLine <= 0 {
 		t.Fatalf("helper signature %q not found", helperSig)
 	}
+	baseCode := code
+	if cut := strings.IndexByte(code, ':'); cut > 0 {
+		baseCode = code[:cut]
+	}
 	foundPanicLine := false
 	for i := startLine - 1; i < len(lines) && i < startLine+30; i++ {
-		if strings.Contains(lines[i], `panic("`+code+`")`) {
+		if strings.Contains(lines[i], `panic("`+code+`")`) || strings.Contains(lines[i], `panic("`+baseCode+`:`) {
 			lineTag := ":" + strconv.Itoa(i+1) + ":"
 			if strings.Contains(msg, lineTag) {
 				foundPanicLine = true
@@ -941,8 +947,8 @@ func TestTypstSpanCheckLinksTablesFencesAndEmptyTOC(t *testing.T) {
 	if res.Stats.SpanCheckAccounted != res.Stats.SpanCheckTotal {
 		t.Fatalf("SpanCheck mismatch: accounted=%d total=%d", res.Stats.SpanCheckAccounted, res.Stats.SpanCheckTotal)
 	}
-	if strings.Contains(res.Typst, "extraCol") {
-		t.Fatalf("extra GFM table column should not render as active math:\n%s", res.Typst)
+	if !strings.Contains(res.Typst, "$e x t r a C o l$") || res.Stats.InlineFormulas != 1 || !strings.Contains(strings.Join(res.Stats.Warnings, ""), "补空表头") {
+		t.Fatalf("extra GFM table column should render with a warning:\n%s", res.Typst)
 	}
 	for _, want := range []string{
 		`#heading(level: 1)[`,
