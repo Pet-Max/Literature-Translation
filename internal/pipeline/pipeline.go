@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -333,8 +334,9 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 				if err != nil {
 					p.warnf("拼写校准失败（继续用未校准文本）：%v", err)
 				} else {
-					p.logf("拼写校准：修正 %d，合并 %d，拆分 %d，符号 %d，上下文 %d，表格 %d，重音符 %d，控制码 %d，行间公式 %d，上下标 %d，数学区 %d",
-						st.Fixed, st.Merged, st.Split, st.Syms, st.Ctx, st.Tables, st.Accents, st.Ctrl, st.Display, st.SupSub, st.MathFix)
+					p.logf("拼写校准：修正 %d，合并 %d，拆分 %d，符号 %d，上下文 %d，表格 %d，算法块 %d，重音符 %d，控制码 %d，行间公式 %d，上下标 %d，数学区 %d",
+						st.Fixed, st.Merged, st.Split, st.Syms, st.Ctx, st.Tables, st.AlgoBlocks, st.Accents, st.Ctrl, st.Display, st.SupSub, st.MathFix)
+					p.warnUnanchoredControlChars(st.Details)
 				}
 			}
 		} else {
@@ -351,7 +353,7 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 					if werr := os.WriteFile(res.MDPath, []byte(norm), 0o644); werr != nil {
 						p.warnf("结构还原写回失败：%v", werr)
 					} else {
-						p.logf("无损结构还原：表格 %d，公式 %d，上下标 %d", nst.Tables, nst.Syms, nst.SupSub)
+						p.logf("无损结构还原：表格 %d，算法块 %d，公式 %d，上下标 %d", nst.Tables, nst.AlgoBlocks, nst.Syms, nst.SupSub)
 					}
 				}
 			}
@@ -482,7 +484,35 @@ func (p *Pipeline) Recalibrate(ctx context.Context, mdPath, pdfPath string) (*re
 	if err != nil {
 		return nil, err
 	}
+	p.warnUnanchoredControlChars(st.Details)
 	return &st, nil
+}
+
+var ctrlDetailCodeRe = regexp.MustCompile(`U\+[0-9A-F]{4}`)
+
+func (p *Pipeline) warnUnanchoredControlChars(details []string) {
+	if p == nil || len(details) == 0 {
+		return
+	}
+	count := 0
+	seen := map[string]bool{}
+	var codes []string
+	for _, d := range details {
+		if !strings.Contains(d, "PDF 字符映射缺失") {
+			continue
+		}
+		count++
+		if m := ctrlDetailCodeRe.FindString(d); m != "" && !seen[m] {
+			seen[m] = true
+			if len(codes) < 5 {
+				codes = append(codes, m)
+			}
+		}
+	}
+	if count > 0 {
+		p.warnf("来源校准提示：已清除 %d 处无法唯一锚定的 PDF 控制符（%s），原位疑缺符号，请对照原 PDF 核对对应上下文",
+			count, strings.Join(codes, "、"))
+	}
 }
 
 // TranslateMD 翻译已有 MD（跳过解析；无原 PDF 时拼写校准自动跳过）。

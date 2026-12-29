@@ -85,6 +85,7 @@ func TestWailsBindingsConsistency(t *testing.T) {
 		{"FontRemoveChecked", 2},
 		{"QueueRetryWithWebView2", 1},
 		{"SetFontPresetForEngine", 4},
+		{"StockRulePresets", 0},
 	} {
 		m, ok := appType.MethodByName(spec.name)
 		if !ok {
@@ -109,6 +110,7 @@ func TestWailsBindingsConsistency(t *testing.T) {
 		"can_retry_webview2", "retry_webview2_why",
 		"retried_to_task_id", "retry_from_task_id",
 		"retry_override", "retry_only_export", "retry_snapshot",
+		"stock_version", "glossary_version",
 	} {
 		if !strings.Contains(models, field) {
 			t.Errorf("models.ts missing field %q", field)

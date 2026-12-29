@@ -118,9 +118,12 @@ func BuildWithStats(md string, opt Options) (string, BuildStats) {
 	// 公式横线减细：Chromium/WebView2 打印会把 KaTeX 默认 0.75pt 横线取整得偏粗，视觉上
 	// 明显重于 LaTeX 标准（0.476pt）。scaleY(0.6) 实测压到 ~0.45pt
 	// 该样式仅调整横线视觉厚度。
+	// 在尾部通用字体族（serif/sans-serif/monospace 等）之前插入 Cambria Math / Segoe UI Symbol，
+	// 避免回退栈落在通用族之后失效。
+	fontWithFallback := injectMathFallbackFont(font)
 	b.WriteString("<style>\n" + css + "\n" + twoCol + "\n" + quoteCSS +
 		"\n.mfrac .frac-line,.overline .overline-line{transform:scaleY(0.6);transform-origin:bottom}" +
-		"\nbody{font-family:" + font + "}\n" + opt.UserFontCSS + "\n</style>\n")
+		"\nbody{font-family:" + fontWithFallback + "}\n" + opt.UserFontCSS + "\n</style>\n")
 	b.WriteString("</head>\n<body>\n")
 	if coverHTML != "" && !opt.NoCoverTitle {
 		b.WriteString("<h1 class=\"doc-title\">" + coverHTML + "</h1>\n")
@@ -132,6 +135,35 @@ func BuildWithStats(md string, opt Options) (string, BuildStats) {
 	b.WriteString(scriptTag)
 	b.WriteString("</body>\n</html>\n")
 	return b.String(), stats
+}
+
+// injectMathFallbackFont 在字体栈的尾部通用字体族之前插入数学与符号回退字体。
+func injectMathFallbackFont(fontStack string) string {
+	if strings.Contains(fontStack, "Cambria Math") {
+		return fontStack
+	}
+	const fallback = `"Cambria Math", "Segoe UI Symbol"`
+	parts := strings.Split(fontStack, ",")
+	insertAt := len(parts)
+	for insertAt > 0 {
+		last := strings.ToLower(strings.TrimSpace(parts[insertAt-1]))
+		switch last {
+		case "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "ui-serif", "ui-sans-serif", "ui-monospace":
+			insertAt--
+		default:
+			goto done
+		}
+	}
+done:
+	if insertAt == len(parts) {
+		return fontStack + ", " + fallback
+	}
+	head := strings.TrimSpace(strings.Join(parts[:insertAt], ","))
+	tail := strings.TrimSpace(strings.Join(parts[insertAt:], ","))
+	if head == "" {
+		return fallback + ", " + tail
+	}
+	return head + ", " + fallback + ", " + tail
 }
 
 var headingRe = regexp.MustCompile(`<h([1-3]) id="([^"]*)"[^>]*>(.*?)</h[1-3]>`)
@@ -278,7 +310,7 @@ th, td { border:1px solid var(--line); padding:.4em .8em; }
 th { background:#f1f2ec; }
 thead { display:table-header-group; }
 .content { overflow-wrap:anywhere; }
-pre, pre code { overflow-wrap:normal; }
+pre { overflow-wrap:normal; }
 .tbl-math:not(.tbl-wrap) th, .tbl-math:not(.tbl-wrap) td { overflow-wrap:normal; }
 /* 横页宽表以正文栏为基准对称越出；10.23in 与 export/pdf.go @page lit-table-wide 可用宽度（11.69in - 2*0.70in = 10.29in）对齐并留 0.06in 余量；具体偏移由 render.js 实测后写入行内样式 */
 .tbl-math.lit-table-wide-page { box-sizing:border-box; width:10.23in; max-width:none; margin-left:calc((44rem - 10.23in) / 2); margin-right:0; }

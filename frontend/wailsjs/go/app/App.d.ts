@@ -80,6 +80,8 @@ export function SetFontPreset(arg1:string,arg2:string):Promise<void>;
 
 export function SetFontPresetForEngine(arg1:string,arg2:string,arg3:string,arg4:string):Promise<config.Config>;
 
+export function StockRulePresets():Promise<Array<config.RulePreset>>;
+
 export function TestLLMWithConfig(arg1:string,arg2:string):Promise<app.ConnectionResult>;
 
 export function TestMinerUWithConfig(arg1:string):Promise<app.ConnectionResult>;

@@ -389,6 +389,7 @@ export namespace config {
 	    active: string;
 	    presets: RulePreset[];
 	    user_global: string;
+	    stock_version?: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new Rules(source);
@@ -399,6 +400,7 @@ export namespace config {
 	        this.active = source["active"];
 	        this.presets = this.convertValues(source["presets"], RulePreset);
 	        this.user_global = source["user_global"];
+	        this.stock_version = source["stock_version"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -470,6 +472,7 @@ export namespace config {
 	    llm: LLM;
 	    glossary: Term[];
 	    glossary_rows?: Term[];
+	    glossary_version?: number;
 	    rules: Rules;
 	    export: Export;
 	    repair: Repair;
@@ -486,6 +489,7 @@ export namespace config {
 	        this.llm = this.convertValues(source["llm"], LLM);
 	        this.glossary = this.convertValues(source["glossary"], Term);
 	        this.glossary_rows = this.convertValues(source["glossary_rows"], Term);
+	        this.glossary_version = source["glossary_version"];
 	        this.rules = this.convertValues(source["rules"], Rules);
 	        this.export = this.convertValues(source["export"], Export);
 	        this.repair = this.convertValues(source["repair"], Repair);

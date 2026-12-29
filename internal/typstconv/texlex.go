@@ -45,8 +45,10 @@ func skipRun(s string, i int, set string) int {
 }
 
 // katexCharOK 报告 KaTeX 的词法是否接受这个字符。
+// 内嵌 KaTeX 0.16.22 词法正则仅拒绝 U+2028/U+2029 行/段分隔符，U+2018..U+2027
+// （弯引号、†、‡、•、… 等）均正常接受。
 func katexCharOK(r rune) bool {
-	return (r >= 0x21 && r <= 0x5B) || (r >= 0x5D && r <= 0x2017) ||
+	return (r >= 0x21 && r <= 0x5B) || (r >= 0x5D && r <= 0x2027) ||
 		(r >= 0x202A && r <= 0xD7FF) || (r >= 0xF900 && r <= 0xFFFF) || r >= 0x10000
 }
 

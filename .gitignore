@@ -99,6 +99,10 @@ typst-cache/
 typst-fonts/
 typst-pkg/
 typst-tmp/
+*.WebView2/
+webview-profile/
+legacy-profile/
+mineru-*.zip
 *.progress.jsonl
 *.progress-*.jsonl
 *.md.run.json

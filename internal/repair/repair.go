@@ -55,6 +55,7 @@ type Stats struct {
 	Ctx            int              // 上下文锚定替换（真词损伤）
 	Syms           int              // 符号修复（ket/bra/公式内定界符/引号/箭头/<eq>）
 	Tables         int              // HTML 表格转 Markdown 表格
+	AlgoBlocks     int              // MinerU 算法/例句 div 块无损解包
 	Accents        int              // 分离重音符合成（H¨anggi→Hänggi）
 	Ctrl           int              // 控制码还原为希腊字母等（PDF 文本层锚定）
 	Display        int              // 伪行间公式 $…$ 升级为 $$…$$
@@ -138,7 +139,7 @@ func StripLeadingBOM(s string) string {
 }
 
 // NormalizeStructure 仅执行无损结构性还原（HTML 表格→Markdown 管道表、
-// 残余 <eq>→$…$、散文级上下标解包），同时保护围栏代码块与行内代码不变。
+// 算法/例句 div 块解包、残余 <eq>→$…$、散文级上下标解包），同时保护围栏代码块与行内代码不变。
 // 纯结构还原在干净文档上逐字节不变，供扫描件（无文本层）、关闭校准及
 // 独立 MD 翻译/导出路径共用，避免 HTML 表格在 goldmark 渲染时静默丢失。
 func NormalizeStructure(md string) (string, Stats) {
@@ -163,25 +164,40 @@ func normalizeStructureWithStats(md string, st *Stats) string {
 	if !strings.Contains(md, "<") {
 		return md
 	}
-	// 先按完整 Markdown 语法采集跨度并定位真实 HTML 表格区间；仅在确认存在的 HTML 表格内
-	// 抑制缩进代码块判定，从而在不破坏表格外部缩进代码块（及表格内 <eq> / 反引号保护）
-	// 的前提下完整还原含空行后缩进行的多行 HTML 表格。
+	// 先按完整 Markdown 语法采集跨度并定位真实 HTML 表格及算法块区间；仅在确认存在的容器内
+	// 抑制缩进代码块判定，从而在不破坏容器外部缩进代码块（及内部反引号/公式保护）
+	// 的前提下完整还原含空行后缩进行的多行 HTML 表格与算法块内公式。
 	base := markdownSpansDetail(md, true, nil)
-	interiors := htmlTableRanges(md, base)
+	tableRanges := htmlTableRanges(md, base)
+	algoRanges := algoBlockRanges(md, base)
+	interiors := append(append([][2]int(nil), tableRanges...), algoRanges...)
 	spans := base
 	if len(interiors) > 0 {
 		spans = markdownSpansDetail(md, true, interiors)
 	}
-	text := mapMarkdownSpansAt(md, spans, func(_ int, raw string, k SpanKind) string {
+	text := mapMarkdownSpansAt(md, spans, func(start int, raw string, k SpanKind) string {
 		if k != ScriptSpan && strings.Contains(raw, "<") {
+			return keep(raw)
+		}
+		if (k == DisplayMath || k == CodeSpan) && strings.ContainsRune(raw, '\n') && posInRanges(start, algoRanges) {
 			return keep(raw)
 		}
 		return raw
 	})
 	text = tablesToMarkdown(text, st, prot)
 	text = eqToMath(text, st)
+	text = unwrapAlgoBlocks(text, st, prot)
 	text = unwrapProseSupSub(text, st)
 	return unfreeze(text, prot)
+}
+
+func posInRanges(pos int, ranges [][2]int) bool {
+	for _, r := range ranges {
+		if pos >= r[0] && pos < r[1] {
+			return true
+		}
+	}
+	return false
 }
 
 // mapMarkdownSpansAt 与 mapMarkdownSpans 相同，只是把跨度的起始字节偏移也交给 fn。
@@ -445,8 +461,9 @@ func Calibrate(md, origText string, opt Options) (Result, error) {
 	text := normalizeStructureWithStats(md, &st)
 	// Protect extra delimiters, code and nested inline math from the legacy
 	// dollar-only OCR rewrites. Simple dollar math still gets symbol correction.
+	var sciProt map[string]string
 	var restore func(string) string
-	text, restore = protectScientificSpans(text)
+	text, sciProt, restore = protectScientificSpansWithMap(text)
 	text = composeMarkdownAccents(text, &st)
 	// 1) 符号修复（行内公式内容在此阶段单独处理）
 	if opt.Symbols {
@@ -472,11 +489,23 @@ func Calibrate(md, origText string, opt Options) (Result, error) {
 	}
 	origPairs := buildOrigPairs(orig)
 	frozen, protect := freeze(text, true)
+	// 将外层科学公式占位符映射（⟦:N⟧ → raw）透传一份到上下文检查表，
+	// 使 adjacentFormulaHasLetters 对 \(...\) / \[...\] 同样生效，同时不污染 unfreeze。
+	ctxProtect := protect
+	if len(sciProt) > 0 {
+		ctxProtect = make(map[string]string, len(protect)+len(sciProt))
+		for k, v := range protect {
+			ctxProtect[k] = v
+		}
+		for k, v := range sciProt {
+			ctxProtect[k] = v
+		}
+	}
 	for pass := 0; pass < 3; pass++ {
 		before := frozen
 		var suspect map[int]bool
-		frozen, suspect = anchorRepair(frozen, orig, vocab, &st)
-		frozen = localContextRepair(frozen, orig, vocab, &st, suspect)
+		frozen, suspect = anchorRepair(frozen, orig, vocab, ctxProtect, &st)
+		frozen = localContextRepair(frozen, orig, vocab, ctxProtect, &st, suspect)
 		frozen = repairProse(frozen, vocab, origPairs, &st)
 		if frozen == before {
 			break

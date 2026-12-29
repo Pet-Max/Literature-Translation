@@ -47,14 +47,17 @@ func equationTags(tex string) []equationTag {
 	return tags
 }
 
-// An adjacent byte-identical duplicate is redundant. Different numbers,
-// separate rows and different environments are never silently discarded.
+// An adjacent semantically identical duplicate (e.g. "\tag {5.9}\tag{5.9}") is
+// redundant. Different numbers, star mismatch, separate rows and different
+// environments are never silently discarded.
 func deduplicateTags(tex string, stats TexFixStats) string {
 	tags := equationTags(tex)
 	var edits []texEdit
 	for i := 1; i < len(tags); i++ {
 		a, b := tags[i-1], tags[i]
-		if strings.TrimSpace(tex[a.end:b.start]) == "" && tex[a.start:a.end] == tex[b.start:b.end] {
+		if strings.TrimSpace(tex[a.end:b.start]) == "" &&
+			a.starred == b.starred &&
+			strings.TrimSpace(a.value) == strings.TrimSpace(b.value) {
 			edits = append(edits, texEdit{b.start, b.end, ""})
 		}
 	}

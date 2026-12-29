@@ -158,6 +158,10 @@ export function SetFontPresetForEngine(arg1, arg2, arg3, arg4) {
   return window['go']['app']['App']['SetFontPresetForEngine'](arg1, arg2, arg3, arg4);
 }
 
+export function StockRulePresets() {
+  return window['go']['app']['App']['StockRulePresets']();
+}
+
 export function TestLLMWithConfig(arg1, arg2) {
   return window['go']['app']['App']['TestLLMWithConfig'](arg1, arg2);
 }

@@ -182,13 +182,15 @@ func TestGenericMultiDisciplineMatrix(t *testing.T) {
 			{"equilibrium", `$\ce{N2 + 3H2 <=> 2NH3}$`, []string{`\rightleftharpoons`}, []string{"upright("}},
 			{"reverse_arrow", `$\ce{H2O <- H2 + O2}$`, []string{`\leftarrow`}, []string{"upright("}},
 			{"case_co_CO", `$\ce{Co + CO}$`, []string{`\mathrm{Co}`}, []string{"upright("}},
+			{"isotope_c14", `$\ce{^{14}C}$`, []string{`{}^{14}\mathrm{C}`}, []string{"upright(C)"}},
+			{"annotated_arrow", `$\ce{H2 ->[cat.] H2}$`, []string{`\xrightarrow{\text{cat.}}`}, []string{"upright(H)"}},
 			{"display_tagged", `$$\ce{2H2 + O2 -> 2H2O}\tag{C1}\label{chem1}$$`, []string{`\tag{C1}`}, []string{"#fitdisp("}},
 		}
 		for _, c := range cases {
 			checkCleanBoth(t, "chemistry", c.name, c.md, c.wantH, c.wantTypst)
 		}
-		// Conservative no-guess rejections: unsupported arrow labels / ambiguous charges / unknown elements must be counted as Unhandled, not silently rewritten.
-		for _, rej := range []string{`$\ce{Fe3+}$`, `$\ce{H2 ->[cat.] H2}$`, `$\ce{Xx2}$`, `$\ce{C-C}$`} {
+		// Conservative no-guess rejections: unsupported arrow macros / ambiguous charges / unknown elements must be counted as Unhandled, not silently rewritten.
+		for _, rej := range []string{`$\ce{Fe3+}$`, `$\ce{H2 ->[\unknown{x}] H2}$`, `$\ce{Xx2}$`, `$\ce{C-C}$`} {
 			_, stR := render.BuildWithStats(rej, render.Options{NoCoverTitle: true})
 			if stR.Scientific.Unhandled != 1 || stR.Scientific.Expanded != 0 {
 				t.Fatalf("[chemistry/no_guess %s] unexpected: %+v", rej, stR.Scientific)
@@ -271,13 +273,15 @@ func TestGenericMultiDisciplineMatrix(t *testing.T) {
 			{"milliliter", `$\qty{2.5}{\milli\liter}$`, []string{`\mathrm{m}`, `\mathrm{L}`}, []string{"upright("}},
 			{"ohm", `$\SI{10}{\ohm}$`, []string{`\Omega`}, []string{"Ω"}},
 			{"tesla", `$\SI{5}{\tesla}$`, []string{`\mathrm{T}`}, []string{"upright(T)"}},
+			{"uncertainty", `$\SI{12(3)}{\meter}$`, []string{`12(3)`}, []string{"upright(m)"}},
+			{"degree_unit", `$\SI{45}{\degree}$`, []string{`{}^{\circ}`}, []string{"45"}},
 			{"unit_in_display", `$$v = \SI{2.998e8}{\meter\per\second}\tag{U1}$$`, []string{`10^{8}`}, []string{"#fitdisp("}},
 		}
 		for _, c := range cases {
 			checkCleanBoth(t, "units", c.name, c.md, c.wantH, c.wantTypst)
 		}
-		// Negative: unknown unit or uncertainty syntax marked Unhandled without silent guess
-		for _, rej := range []string{`$\SI{12(3)}{\meter}$`, `$\SI{3}{\unknown}$`, `$\si{\kilo}$`, `$\SI{45}{\degree}$`} {
+		// Negative: unknown unit or malformed uncertainty syntax marked Unhandled without silent guess
+		for _, rej := range []string{`$\SI{12(3a)}{\meter}$`, `$\SI{3}{\unknown}$`, `$\si{\kilo}$`, `$\qty{1}{x}$`} {
 			_, stRU := render.BuildWithStats(rej, render.Options{NoCoverTitle: true})
 			if stRU.Scientific.Unhandled != 1 || stRU.Scientific.Expanded != 0 {
 				t.Fatalf("[units/no_guess %s] unexpected: %+v", rej, stRU.Scientific)

@@ -84,6 +84,13 @@ type TranslateResult struct {
 	OutPath        string           `json:"out_path"`
 }
 
+// 参考文献正则共享片段（供 engine.go 与 validator.go 共用，保持单一事实来源）。
+const (
+	refPartPat    = `(?:(?:de|del|della|di|du|la|le|van|von|der|den)\s+){0,2}`
+	refSurnamePat = `(?:\p{Lu}['’])?\p{Lu}\p{L}*\p{Ll}(?:[-'’]\p{Lu}?\p{L}*\p{Ll})*`
+	refYearPat    = `(?:18|19|20)\d{2}[a-z]?`
+)
+
 // 参考文献甄别：段首编号 + 序列递增 + 特征三重判定；另支持参考节标题后的引文条目与编号列表。
 var (
 	citeHeadRe          = regexp.MustCompile(`^\[(\d{1,3})\]\s`)
@@ -93,12 +100,14 @@ var (
 	refEndHeadingRe     = regexp.MustCompile(`(?im)^#{1,2}\s+(?:appendix|acknowledg|致谢|附录)`)
 
 	// 仅在参考节内部（inRefSection=true）启用，避免影响正文段落判定：
-	// 兼容图书出版年份（如 (Example Press, 1981)、(1897)）、单首字母作者（如 A. Author）、
-	// 姓前置引文（Surname, A.）、arXiv/DOI，以及 [1.1] / 1. 编号列表。
-	refSectionYearRe    = regexp.MustCompile(`(?:\(|,\s*)(?:18|19|20)\d{2}[a-z]?(?:\)|\.|,|\s|$)`)
-	refSectionAuthorRe  = regexp.MustCompile(`(?:(?:^|[\s,(;])[A-Z](?:\.?-[A-Z])?\.\s+(?:(?:de|del|della|di|du|la|le|van|von|der|den)\s+){0,2}\p{Lu}\p{L}+|\b\p{Lu}\p{L}+(?:-\p{Lu}?\p{L}+)*,\s+[A-Z]\.)`)
-	refSectionIdRe      = regexp.MustCompile(`(?i)\b(?:arXiv:\d{4}\.\d+|10\.\d{4,9}/\S+)`)
-	refSectionNumLineRe = regexp.MustCompile(`^(?:\[\d{1,3}(?:\.\d{1,3})?\]|\d{1,3}\.)\s`)
+	// 兼容图书/期刊出版年份（(1981)、, 1981、. 2003.、; 2007;、— 1981a.，要求至少一侧带出版标点以避开孤立整数）、
+	// Harvard 无点缩写年份（Surname, R 1977 / Surname, S S 1992）、单/双首字母作者、温哥华无点缩写（要求首字母大写+小写姓氏及引文边界）、
+	// 全名作者（2 位及 3+ 位逗号列表）、续引破折号（— 1981a. / — forthcoming.）与文献库标识（arXiv/DOI/PMID）。
+	refSectionYearRe      = regexp.MustCompile(`(?:\(` + refYearPat + `\)|(?:^|[\s.,;(—–-])` + refYearPat + `(?:\)|[.,;:])|[.,;—–-]\s*` + refYearPat + `(?:\)|[.,;:]|\s|$))`)
+	harvardAuthorYearRe   = regexp.MustCompile(`\b` + refSurnamePat + `,\s+[A-Z](?:\s+[A-Z]){0,2}\s+` + refYearPat + `\b`)
+	refContinuationDashRe = regexp.MustCompile(`^(?:—|–|-{2,3})\s*(?:` + refYearPat + `|forthcoming)\.`)
+	refSectionAuthorRe    = regexp.MustCompile(`(?:(?:^|[\s,(;])[A-Z](?:\.?-[A-Z])?\.\s+` + refPartPat + refSurnamePat + `|\b` + refSurnamePat + `,\s+(?:[A-Z]\.|[A-Z](?:\s+[A-Z]){0,2}\s+` + refYearPat + `\b|\p{Lu}\p{Ll}+(?:[.,]|\s+(?:[A-Z]\.|and|&|\(` + refYearPat + `\))))|\b` + refSurnamePat + `\s+[A-Z]{1,3}(?:\.|,\s*(?:\p{Lu}|(?:de|del|della|di|du|la|le|van|von|der|den)\s+\p{Lu}|et\s+al\b))|\b\p{Lu}\p{Ll}+\s+` + refSurnamePat + `(?:,\s+\p{Lu}\p{Ll}+\s+` + refSurnamePat + `)*(?:,?\s+(?:and|&)\s+\p{Lu}\p{Ll}+\s+` + refSurnamePat + `)(?:\.|\s*\(` + refYearPat + `\)|,\s*` + refYearPat + `)|^(?:—|–|-{2,3})\s*(?:` + refYearPat + `|forthcoming)\.)`)
+	refSectionIdRe        = regexp.MustCompile(`(?i)\b(?:arXiv:\d{4}\.\d+|10\.\d{4,9}/\S+|https?://doi\.org/\S+|PMID:\s*\d+)`)
 )
 
 // hasBlockProtectedSpan 判断块内是否含整块保护区段（围栏/缩进代码块、行间公式、HTML 表格或图片），
@@ -251,35 +260,54 @@ func hasRefSectionFeature(s string) bool {
 // 并支持由单个超长多行编号列表构成但逐行符合特征的文献块。
 func looksLikeRefSectionBody(text string) bool {
 	paras := blockSplitRe.Split(strings.TrimSpace(text), -1)
-	count := 0
+	total, matched := 0, 0
 	for _, p := range paras {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
+		total++
 		if runeLen(p) > refMaxRunes {
 			lines := splitLines(p)
 			if len(lines) <= 1 {
 				return false
 			}
+			lineTotal, lineMatched := 0, 0
 			for _, ln := range lines {
 				ln = strings.TrimSpace(ln)
 				if ln == "" {
 					continue
 				}
-				if !refSectionNumLineRe.MatchString(ln) || runeLen(ln) > refMaxRunes || !hasRefSectionFeature(ln) {
+				if runeLen(ln) > refMaxRunes {
 					return false
 				}
+				lineTotal++
+				if hasRefSectionFeature(ln) {
+					lineMatched++
+				}
 			}
-			count++
+			if lineTotal == 0 {
+				return false
+			}
+			lineOK := lineMatched == lineTotal || (lineTotal >= 3 && lineMatched*5 >= lineTotal*4)
+			if !lineOK {
+				return false
+			}
+			matched++
 			continue
 		}
-		if !hasRefSectionFeature(p) {
-			return false
+		if hasRefSectionFeature(p) {
+			matched++
 		}
-		count++
 	}
-	return count > 0
+	if total == 0 {
+		return false
+	}
+	if total >= 3 {
+		// 参考节内多段文献块允许少量 OCR 跨页断行续段（≥80% 段落命中特征即视为文献块）
+		return matched*5 >= total*4
+	}
+	return matched == total
 }
 
 // TranslateContext 执行完整翻译并写出译文 MD；ctx 取消会中止全部阶段。

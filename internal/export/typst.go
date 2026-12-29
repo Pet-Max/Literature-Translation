@@ -1349,8 +1349,8 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 		})
 	}
 	normalizedMD, repairs := repair.NormalizeStructure(string(rawBytes))
-	if repairs.Tables+repairs.Syms+repairs.SupSub > 0 {
-		logf(fmt.Sprintf("排版前结构还原：表格 %d，公式 %d，上下标 %d", repairs.Tables, repairs.Syms, repairs.SupSub))
+	if repairs.Tables+repairs.AlgoBlocks+repairs.Syms+repairs.SupSub > 0 {
+		logf(fmt.Sprintf("排版前结构还原：表格 %d，算法块 %d，公式 %d，上下标 %d", repairs.Tables, repairs.AlgoBlocks, repairs.Syms, repairs.SupSub))
 	}
 	if rejErr := report.CheckTableInput(repairs); rejErr != nil {
 		return failWith(&TypstError{
@@ -1360,6 +1360,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			Cause:            rejErr,
 		})
 	}
+	srcDmg := applySourceDamageDiagnostics(normalizedMD, report, warn)
 
 	tOpts := TypstOptions{}
 	if req.Options.Typst != nil {
@@ -1567,7 +1568,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			te := classifyTypstFailure(ctx, evalTimedOutCtx, mainTyp, cmdRes.stdout, cmdRes.stderr, cmdRes.stdioTruncated, cmdRes.err, convRes.HelperLines)
 			cancelTimedOut()
 			if te != nil {
-				recordTypstPreCompileDiagnostics(report, convRes, cmdRes.stdioTruncated, pendingWarns, warn)
+				recordTypstPreCompileDiagnostics(report, convRes, cmdRes.stdioTruncated, srcDmg, pendingWarns, warn)
 				reportTypstLandscapeContainer(report, convRes, nil, warn)
 				_ = os.Remove(req.OutPDF)
 				return failWith(te)
@@ -1622,7 +1623,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 		break
 	}
 
-	recordTypstPreCompileDiagnostics(report, convRes, cmdRes.stdioTruncated, pendingWarns, warn)
+	recordTypstPreCompileDiagnostics(report, convRes, cmdRes.stdioTruncated, srcDmg, pendingWarns, warn)
 	// 容器内切不了横页的宽表：明示限制。公式编号的统计要等下面的 eval 查询，
 	// 编译或成品校验失败时只认“实际请求过横页”的那一类，不让已知的限制随失败一起丢失。
 	reportLandscapeContainer := func(smallCells []int) {
@@ -1721,6 +1722,22 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 		quality.report(report, warn)
 		reportLandscapeContainer(sizes.SmallCells)
 	}
+	if convRes.Stats.MissingGlyphCount > 0 {
+		var remainSamples []string
+		for _, s := range convRes.Stats.MissingGlyphSamples {
+			r, sz := utf8.DecodeRuneInString(s)
+			if !(r == utf8.RuneError && sz <= 1) && srcDmg.CoordRunes[r] {
+				continue
+			}
+			remainSamples = append(remainSamples, s)
+		}
+		if coords := findGlyphSampleCoords(normalizedMD, remainSamples); len(coords) > 0 {
+			warn(fmt.Sprintf("缺字位置线索：%s（请对照原 PDF）", strings.Join(coords, "；")))
+		}
+	}
+	if report.FormulaErrors > 0 {
+		warnFormulaDamageCoords(normalizedMD, warn)
+	}
 
 	report.ElapsedMS = time.Since(start).Milliseconds()
 	return *report, nil
@@ -1730,7 +1747,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 const typstLandscapeContainerSummary = "Typst 暂不支持引用块或列表内宽表的局部横页；可将表格移到容器外，或手动选择其他引擎。"
 
 // recordTypstPreCompileDiagnostics 汇总不依赖成品 eval 的排版警告与诊断，供正常收尾与编译超时路径共用。
-func recordTypstPreCompileDiagnostics(report *ExportReport, convRes typstconv.DocResult, stdioTruncated bool, pendingWarns []string, warn func(string)) {
+func recordTypstPreCompileDiagnostics(report *ExportReport, convRes typstconv.DocResult, stdioTruncated bool, srcDmg sourceDamageSummary, pendingWarns []string, warn func(string)) {
 	for _, pw := range pendingWarns {
 		warn(pw)
 	}
@@ -1792,12 +1809,18 @@ func recordTypstPreCompileDiagnostics(report *ExportReport, convRes typstconv.Do
 			Summary:  convRes.Stats.TableDegradedWarnings[0],
 		})
 	}
-	if convRes.Stats.MissingGlyphCount > 0 {
+	// Typst 的 MissingGlyphCount 仅覆盖已校验字体栈的正文区；互补合并未校验正文的来源损伤与数学区损伤。
+	proseMissing := convRes.Stats.MissingGlyphCount
+	if srcDmg.ProseGlyphCount > proseMissing {
+		proseMissing = srcDmg.ProseGlyphCount
+	}
+	totalGlyphs := proseMissing + srcDmg.MathGlyphCount
+	if totalGlyphs > 0 {
 		report.AddDiagnostic(ContentDiagnostic{
 			Code:     "missing_glyphs",
 			Severity: "warning",
-			Count:    convRes.Stats.MissingGlyphCount,
-			Summary:  fmt.Sprintf("发现 %d 处字形缺失", convRes.Stats.MissingGlyphCount),
+			Count:    totalGlyphs,
+			Summary:  fmt.Sprintf("发现 %d 处字形缺失", totalGlyphs),
 		})
 	}
 }

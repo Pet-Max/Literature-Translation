@@ -83,7 +83,7 @@ func FreezeMarkdown(md string, add, freezeSpan func(string) string, pairKeys map
 // prove a unique explicit number before substituting any text.
 var equationReference = regexp.MustCompile(`^\\(?:eqref|ref)\{[A-Za-z0-9:_.-]{1,128}\}`)
 
-var bareStart = regexp.MustCompile(`^\\begin\{((?:equation|align|alignat|gather)\*?)\}`)
+var bareStart = regexp.MustCompile(`^\\begin\{((?:equation|align|alignat|gather|multline|flalign)\*?)\}`)
 
 // Recognise only standalone, balanced math environments, never arbitrary TeX.
 func bareMathEnd(md string, start, depth int) int {
@@ -219,10 +219,9 @@ func stripQuotePrefixDepth(s string, maxDepth int) string {
 }
 
 // freezeMarkdown 单趟扫描 Markdown：跳过完整代码区（0–3 空格缩进围栏、引用块围栏、
-// 4 空格/Tab 缩进代码块、CommonMark 行内反引号），冻结顶层数学公式（$$…$$、$…$、\[…\]、\(…\)）、
-// freezeMarkdown 扫描并冻结行内代码、公式（含 $$…$$、$…$、\[…\]、\(…\) 与独立数学环境）、
+// 4 空格/Tab 缩进代码块、CommonMark 行内反引号），冻结顶层数学公式（$$…$$、$…$、\[…\]、\(…\) 与独立数学环境）、
 // 引用（\ref/\eqref）、上下标（<sup>/<sub>）、<br>、双语标记及无缩进顶层围栏代码块。
-// allowIndented 与 suppressIndented 供结构还原阶段在已确认的 HTML 表格区间内精确豁免缩进代码块。
+// allowIndented 与 suppressIndented 供结构还原阶段在已确认的 HTML 表格及算法块区间内精确豁免缩进代码块。
 func freezeMarkdown(md string, add, freezeSpan func(string) string, pairKeys map[string]string, visit func(int, int, SpanKind)) string {
 	var wrapped func(int, int, SpanKind, bool)
 	if visit != nil {
@@ -1204,7 +1203,14 @@ func isCurrencyPairMD(s string, start, end int) bool {
 		switch s[i] {
 		case ' ', '\t':
 			hasSpace = true
-		case '\\', '^', '_', '=', '<', '>', '{', '}', '|', '+', '*', '/':
+		case '\\':
+			// 已转义的货币符号 \$ 属于普通文本货币，不应阻止货币识别；其它反斜杠命令（如 \text, \alpha）仍判为公式。
+			if i+1 < end-1 && s[i+1] == '$' {
+				i++
+				continue
+			}
+			return false
+		case '^', '_', '=', '<', '>', '{', '}', '|', '+', '*', '/':
 			return false
 		}
 	}
@@ -1234,6 +1240,11 @@ func isCurrencyPairMD(s string, start, end int) bool {
 
 // Control-character repair removes NULs, so use visible, collision-checked keys here.
 func protectScientificSpans(md string) (string, func(string) string) {
+	out, _, restore := protectScientificSpansWithMap(md)
+	return out, restore
+}
+
+func protectScientificSpansWithMap(md string) (string, map[string]string, func(string) string) {
 	var out strings.Builder
 	kept := make(map[string]string)
 	hasLiteral := strings.Contains(md, "⟦:")
@@ -1258,7 +1269,7 @@ func protectScientificSpans(md string) (string, func(string) string) {
 	}
 	if last == 0 {
 		if !strings.Contains(md, "lit-table:") {
-			return md, func(s string) string { return s }
+			return md, nil, func(s string) string { return s }
 		}
 	}
 	out.WriteString(md[last:])
@@ -1278,7 +1289,7 @@ func protectScientificSpans(md string) (string, func(string) string) {
 			return key
 		})
 	}
-	return protected, func(s string) string {
+	return protected, kept, func(s string) string {
 		return scienceToken.ReplaceAllStringFunc(s, func(k string) string {
 			if v, ok := kept[k]; ok {
 				return v

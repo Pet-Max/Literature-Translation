@@ -207,7 +207,7 @@ func TestGenericMultiDisciplineMatrixExtended(t *testing.T) {
 		for _, c := range []struct {
 			cat, name, md, raw string
 		}{
-			{"chemistry", "isotope_not_supported", `$\ce{^{14}C}$`, `\ce{^{14}C}`},
+			{"chemistry", "malformed_isotope_not_supported", `$\ce{^{abc}C}$`, `\ce{^{abc}C}`},
 			{"physics", "abs_norm_order_not_supported", `$\abs{x} + \norm{v} + \order{x^2}$`, `\abs{x} + \norm{v} + \order{x^2}`},
 			{"physics", "grad_not_supported", `$\grad{\phi}$`, `\grad{\phi}`},
 			{"physics", "pdv_empty_numerator_not_supported", `$$\hat{p} = -i\hbar \pdv{}{x}$$`, `\pdv{}{x}`},

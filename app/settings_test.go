@@ -226,7 +226,8 @@ func TestApplyRulePresetAgainstLatestConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Rules.Active != academic.Name || len(c.Rules.Presets) != 3 || c.Rules.Presets[0].DraftText == nil {
+	wantLen := len(initial.Presets) + 1
+	if c.Rules.Active != academic.Name || len(c.Rules.Presets) != wantLen || c.Rules.Presets[0].DraftText == nil {
 		t.Fatalf("切换生效项时改动了预设列表: %+v", c.Rules)
 	}
 	applied := config.RulePreset{Name: physics.Name, Text: draft}
@@ -249,7 +250,7 @@ func TestApplyRulePresetAgainstLatestConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Rules.Active != physics.Name || !sameRulePreset(c.Rules.Presets[0], applied) || len(c.Rules.Presets) != 3 || c.Rules.Presets[2].Name != "另一窗口" {
+	if c.Rules.Active != physics.Name || !sameRulePreset(c.Rules.Presets[0], applied) || len(c.Rules.Presets) != wantLen || c.Rules.Presets[wantLen-1].Name != "另一窗口" {
 		t.Fatalf("未原子应用所选正文，或丢失了其他预设: %+v", c.Rules)
 	}
 
@@ -580,8 +581,8 @@ func TestMinerUProbeStatuses(t *testing.T) {
 func TestResetGlossaryToDefault(t *testing.T) {
 	a := settingsApp(t)
 	def := a.DefaultGlossary()
-	if len(def) != 1 || def[0].En != "Schrödinger equation" || def[0].Zh != "薛定谔方程" {
-		t.Fatal("unexpected factory glossary", def)
+	if len(def) != 0 {
+		t.Fatal("unexpected factory glossary (want empty default)", def)
 	}
 	p := patchJSON(t, `{"glossary_rows":[{"en":"custom-a","zh":"自定义甲"},{"en":"custom-b","zh":"自定义乙"}]}`)
 	if _, err := a.UpdateSettings(p); err != nil {
@@ -594,10 +595,10 @@ func TestResetGlossaryToDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(*c.GlossaryRows) != 1 || (*c.GlossaryRows)[0] != def[0] || len(c.Glossary) != 1 {
-		t.Fatal("reset did not restore factory glossary", *c.GlossaryRows)
+	if len(*c.GlossaryRows) != 0 || len(c.Glossary) != 0 {
+		t.Fatal("reset did not restore empty factory glossary", *c.GlossaryRows)
 	}
-	if c = a.GetConfig(); len(*c.GlossaryRows) != 1 || (*c.GlossaryRows)[0] != def[0] || len(c.Glossary) != 1 {
+	if c = a.GetConfig(); len(*c.GlossaryRows) != 0 || len(c.Glossary) != 0 {
 		t.Fatal("reset not persisted to config", *c.GlossaryRows)
 	}
 	data, err := os.ReadFile(filepath.Join(os.Getenv("APPDATA"), config.DataDirName, "config.json"))
@@ -608,7 +609,7 @@ func TestResetGlossaryToDefault(t *testing.T) {
 	if err := json.Unmarshal(data, &disk); err != nil {
 		t.Fatal(err)
 	}
-	if len(*disk.GlossaryRows) != 1 || (*disk.GlossaryRows)[0] != def[0] {
+	if len(*disk.GlossaryRows) != 0 {
 		t.Fatal("reset not persisted to disk")
 	}
 }

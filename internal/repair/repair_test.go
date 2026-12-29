@@ -466,7 +466,7 @@ func TestLocalContextRepair(t *testing.T) {
 		}
 	}
 	var st Stats
-	got := localContextRepair(text, orig, vocab, &st, suspect)
+	got := localContextRepair(text, orig, vocab, nil, &st, suspect)
 	if !strings.Contains(got, "Cornwall records") {
 		t.Errorf("漂移区未修复: %q", got)
 	}
@@ -477,7 +477,7 @@ func TestLocalContextRepair(t *testing.T) {
 		t.Errorf("Ctx = %d, want 1 (details: %v)", st.Ctx, st.Details)
 	}
 	var st2 Stats
-	got2 := localContextRepair(text, orig, vocab, &st2, nil)
+	got2 := localContextRepair(text, orig, vocab, nil, &st2, nil)
 	if got2 != text {
 		t.Errorf("非漂移区不得替换: %q", got2)
 	}

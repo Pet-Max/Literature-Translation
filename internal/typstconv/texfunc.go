@@ -877,6 +877,15 @@ func (p *texParser) emitOperatorname(c texCmd, t token) texVal {
 		p.next()
 	}
 	raw := p.rawArg(t, tokenShown(t)+" 的内容")
+	if operatornameHasMathStyle(raw) {
+		v := p.subParse(raw, modeMath, p.style)
+		code := strings.TrimSpace(v.code)
+		if code == "" {
+			return atomv("#h(0pt)")
+		}
+		op := texOp{code: `op(upright(` + code + `))`, ctrl: true, sticky: true, always: star || c.payload == "limits"}
+		return texVal{code: op.code, atom: true, op: &op}
+	}
 	var name strings.Builder
 	for i := 0; i < len(raw); {
 		if raw[i] == '\\' {
@@ -927,6 +936,32 @@ func (p *texParser) emitOperatorname(c texCmd, t token) texVal {
 	}
 	op := texOp{code: `op(` + typstString(name.String()) + `)`, ctrl: true, sticky: true, always: star || c.payload == "limits"}
 	return texVal{code: op.code, atom: true, op: &op}
+}
+
+// operatornameHasMathStyle 检查 \operatorname 参数是否包含数学字体/样式命令（如 \mathbb、\mathcal、\mathbf 等）。
+// 仅在包含这些合法样式命令时转交数学解析器输出 op(upright(...))，普通纯文本算子继续走 op("...") 快速路径。
+func operatornameHasMathStyle(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' || i+1 >= len(raw) {
+			continue
+		}
+		if !isTeXLetter(raw[i+1]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(raw) && isTeXLetter(raw[j]) {
+			j++
+		}
+		switch raw[i+1 : j] {
+		case "mathbb", "Bbb", "mathcal", "mathbf", "bold", "boldsymbol", "bm",
+			"mathsf", "mathfrak", "mathscr", "mathit", "mathtt",
+			"textbf", "textit", "textsf", "texttt", "textnormal":
+			return true
+		}
+		i = j - 1
+	}
+	return false
 }
 
 // emitText 处理 \text 一类：内容按文本模式解析，可以套一层字体。

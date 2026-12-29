@@ -235,8 +235,35 @@ func hardSplit(block string, maxChars int) []string {
 			}
 		}
 		cut := maxChars
+		inlineCut := false
 		if nl > maxChars/2 {
 			cut = nl
+		} else {
+			// 无换行可切时按「句末标点 → 空白边界」逐级回退，避免把英文单词拦腰截断。
+			sentCut, spaceCut := -1, -1
+			for i := len(window) - 1; i > maxChars/2; i-- {
+				r := window[i]
+				if r == '。' || r == '；' || r == '！' || r == '？' {
+					sentCut = i + 1
+					break
+				}
+				if unicode.IsSpace(r) {
+					if spaceCut < 0 {
+						spaceCut = i
+					}
+					if i > 0 && (window[i-1] == '.' || window[i-1] == '?' || window[i-1] == '!') {
+						sentCut = i
+						break
+					}
+				}
+			}
+			if sentCut > maxChars/2 {
+				cut = sentCut
+				inlineCut = true
+			} else if spaceCut > maxChars/2 {
+				cut = spaceCut
+				inlineCut = true
+			}
 		}
 		if s, e, ok := spanAt(base + cut); ok {
 			if s-base > maxChars/2 {
@@ -254,11 +281,21 @@ func hardSplit(block string, maxChars int) []string {
 			rest = nil
 			break
 		}
-		parts = append(parts, strings.TrimRight(string(rest[:cut]), "\r"))
+		if inlineCut {
+			parts = append(parts, strings.TrimRight(string(rest[:cut]), " \t\r"))
+		} else {
+			parts = append(parts, strings.TrimRight(string(rest[:cut]), "\r"))
+		}
 		nxtRunes := rest[cut:]
 		i := 0
-		for i < len(nxtRunes) && (nxtRunes[i] == '\n' || nxtRunes[i] == '\r') {
-			i++
+		if inlineCut {
+			for i < len(nxtRunes) && (nxtRunes[i] == ' ' || nxtRunes[i] == '\t' || nxtRunes[i] == '\n' || nxtRunes[i] == '\r') {
+				i++
+			}
+		} else {
+			for i < len(nxtRunes) && (nxtRunes[i] == '\n' || nxtRunes[i] == '\r') {
+				i++
+			}
 		}
 		nxt := nxtRunes[i:]
 		base += len(rest) - len(nxt)

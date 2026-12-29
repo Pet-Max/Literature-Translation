@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'">
 <title>Literature Translation</title>
-<link rel="stylesheet" href="./styles.css?v=1.6.1">
+<link rel="stylesheet" href="./styles.css?v=1.6.2">
 <link rel="stylesheet" href="/assets/katex/katex.min.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-regular.css">
 <link rel="stylesheet" href="/assets/lxgw/lxgwwenkai-bold.css">
@@ -145,6 +145,7 @@
         <h3><span class="card-title-group">翻译规则<button type="button" class="info-tip" data-tip="修改自动存为草稿，点「应用到新任务」后对新任务生效" aria-label="翻译规则说明"></button></span></h3>
         <div class="rule-list" id="rule-list"></div>
         <div class="rule-toolbar">
+          <button class="btn ghost-sm" id="btn-rule-toggle" hidden aria-expanded="false">展开全部预设</button>
           <button class="btn ghost-sm" id="btn-rule-add">＋ 新建预设</button>
           <button class="btn ghost-sm" id="btn-rule-reset" disabled>恢复默认预设</button>
         </div>
@@ -154,7 +155,7 @@
         <h3><span class="card-title-group">术语表<button type="button" class="info-tip" data-tip="指定原文对应译名，保持全篇译法统一" aria-label="术语表说明"></button></span></h3>
         <div class="glossary" id="glossary-box"></div>
         <button class="btn ghost-sm g-add" id="g-add" style="margin-top:10px">＋ 添加术语</button>
-        <button class="btn ghost-sm" id="g-reset" style="margin-top:10px;margin-left:8px" title="清除全部术语，还原为出厂示例">恢复默认</button>
+        <button class="btn ghost-sm" id="g-reset" disabled style="margin-top:10px;margin-left:8px" title="当前已是默认空术语表">恢复默认</button>
       </div>
 
       <div class="set-card" data-section="layout">
@@ -280,7 +281,7 @@
 </div>
 <div class="ui-tooltip" id="ui-tooltip" role="tooltip" hidden></div>
 <script defer src="/assets/katex/katex.min.js"></script>
-<script src="/main.js?v=1.6.1"></script>
-<script src="/autosave.js?v=1.6.1"></script>
+<script src="/main.js?v=1.6.2"></script>
+<script src="/autosave.js?v=1.6.2"></script>
 </body>
 </html>

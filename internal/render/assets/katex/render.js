@@ -501,11 +501,23 @@ function fitWideOverflow() {
       fitSingleDisplay(el, Math.max(6, base * 0.55), true);
     });
   }
+  // 超宽代码块先按比例缩容至 8.5px；若单行过长仍溢出，则限定字号并回退软折行以防截断内容。
   contentEl.querySelectorAll("pre").forEach(function (p) {
     p.style.fontSize = "";
+    p.style.whiteSpace = "";
+    p.style.overflowWrap = "";
+    if (p.scrollWidth <= p.clientWidth + 2) { return; }
+    var base = parseFloat(getComputedStyle(p).fontSize) || 14;
     for (var i = 0; i < 8 && p.scrollWidth > p.clientWidth + 2; i++) {
-      var cur = parseFloat(getComputedStyle(p).fontSize) || 14;
-      p.style.fontSize = Math.max(6, cur * p.clientWidth / p.scrollWidth) + "px";
+      var cur = parseFloat(getComputedStyle(p).fontSize) || base;
+      var next = Math.max(8.5, cur * p.clientWidth / p.scrollWidth);
+      p.style.fontSize = next + "px";
+      if (next <= 8.51) { break; }
+    }
+    if (p.scrollWidth > p.clientWidth + 2) {
+      p.style.fontSize = Math.min(base, 11.5) + "px";
+      p.style.whiteSpace = "pre-wrap";
+      p.style.overflowWrap = "anywhere";
     }
   });
   });

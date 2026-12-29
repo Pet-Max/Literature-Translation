@@ -62,13 +62,16 @@ var refKey = regexp.MustCompile(`^[a-zA-Z0-9:_.-]{1,128}$`)
 var refNumber = regexp.MustCompile(`^[A-Za-z]?[0-9]+(?:[.-][0-9]+)*[a-zA-Z]?$`)
 
 type refToken struct {
-	name, key         string
+	name, key, num    string
 	start, end, depth int
 }
 
-// Read only active commands. A line break, nested alignment or second tag
-// makes the association ambiguous, even when its number looks plausible.
-func readRefs(tex string) (refs []refToken, number string) {
+// readRefs 读取活动数学模式下的 \label/\ref/\eqref/\tag。
+//   - 单式（或 equation/equation*）中仅存在唯一顶层显式 \tag{n} 时绑定该号；
+//   - 顶层无嵌套的 align/align*/gather/gather* 多行环境中，逐行独立判定：
+//     仅当某行（顶层 \\ 或 \cr 切分）无 \notag/\nonumber、恰含 1 个未加星显式 \tag{n}
+//     且该行内唯一存在 1 个顶层 \label{k} 时，才精确绑定 k→n；其余行绝不猜测编号。
+func readRefs(tex string) (refs []refToken, tags []string) {
 	if !strings.Contains(tex, `\label`) && !strings.Contains(tex, `\ref`) && !strings.Contains(tex, `\eqref`) && !strings.Contains(tex, `\tag`) {
 		return
 	}
@@ -76,6 +79,10 @@ func readRefs(tex string) (refs []refToken, number string) {
 	if hasMacroDef(tex, toks) {
 		return
 	}
+	if mRefs, mTags, ok := readMultiRowEnvRefs(tex, toks); ok {
+		return mRefs, mTags
+	}
+	number := ""
 	ambiguous := false
 	walkTeXModes(tex, toks, func(t texTok, inText bool, depth int) int {
 		if inText {
@@ -115,7 +122,7 @@ func readRefs(tex string) (refs []refToken, number string) {
 			}
 			number = key
 		} else if refKey.MatchString(key) {
-			refs = append(refs, refToken{name, key, t.s, end, depth})
+			refs = append(refs, refToken{name: name, key: key, start: t.s, end: end, depth: depth})
 		} else {
 			ambiguous = true
 		}
@@ -124,7 +131,238 @@ func readRefs(tex string) (refs []refToken, number string) {
 	if ambiguous {
 		number = ""
 	}
-	return
+	if number != "" {
+		tags = []string{number}
+		for i := range refs {
+			if refs[i].name == "label" && refs[i].depth == 0 {
+				refs[i].num = number
+			}
+		}
+	}
+	return refs, tags
+}
+
+// readMultiRowEnvRefs 处理整条公式恰为一个顶层 align/align*/gather/gather* 环境的逐行显式标签绑定。
+func readMultiRowEnvRefs(tex string, toks []texTok) (refs []refToken, tags []string, ok bool) {
+	// 定位首个有效 token，确认整条公式以 \begin{align|align*|gather|gather*} 开头
+	first := -1
+	for i, tk := range toks {
+		if tk.kind == tokSpace || tk.kind == tokComment {
+			continue
+		}
+		first = i
+		break
+	}
+	if first < 0 || toks[first].kind != tokCmd || tex[toks[first].s+1:toks[first].e] != "begin" {
+		return nil, nil, false
+	}
+	j := skipSpaceAndComments(tex, toks[first].e)
+	if j >= len(tex) || tex[j] != '{' {
+		return nil, nil, false
+	}
+	openEnd := matchBrace(tex, j)
+	if openEnd < 0 {
+		return nil, nil, false
+	}
+	outerEnv := strings.TrimSpace(tex[j+1 : openEnd-1])
+	switch outerEnv {
+	case "align", "align*", "gather", "gather*", "flalign", "flalign*", "multline", "multline*":
+	default:
+		return nil, nil, false
+	}
+
+	type rowAcc struct {
+		labels     []int // indexes into refs
+		tagNum     string
+		tagCount   int
+		noTag      bool
+		bad        bool
+		invalidLbl bool
+	}
+	rows := []rowAcc{{}}
+	envDepth := 0
+	closed := false
+	trailingNonSpace := false
+	nestedDisallowed := false
+
+	walkTeXModes(tex, toks, func(t texTok, inText bool, depth int) int {
+		if closed {
+			if t.kind != tokSpace && t.kind != tokComment {
+				trailingNonSpace = true
+			}
+			return 0
+		}
+		if inText {
+			return 0
+		}
+		if t.kind == tokCtrlSym && tex[t.s:t.e] == `\\` && envDepth == 1 && depth == 0 {
+			rows = append(rows, rowAcc{})
+			return 0
+		}
+		if t.kind != tokCmd {
+			return 0
+		}
+		name := tex[t.s+1 : t.e]
+		if name == "begin" || name == "end" {
+			bj := skipSpaceAndComments(tex, t.e)
+			if bj >= len(tex) || tex[bj] != '{' {
+				nestedDisallowed = true
+				return 0
+			}
+			be := matchBrace(tex, bj)
+			if be < 0 {
+				nestedDisallowed = true
+				return 0
+			}
+			envName := strings.TrimSpace(tex[bj+1 : be-1])
+			if name == "begin" {
+				envDepth++
+				if envDepth > 1 {
+					switch envName {
+					case "align", "align*", "gather", "gather*", "flalign", "flalign*", "multline", "multline*", "equation", "equation*", "alignat", "alignat*":
+						nestedDisallowed = true
+					}
+				}
+				return be
+			}
+			if envDepth == 1 {
+				if envName != outerEnv {
+					nestedDisallowed = true
+				}
+				closed = true
+				envDepth = 0
+				return be
+			}
+			if envDepth > 1 {
+				envDepth--
+			}
+			return be
+		}
+		if envDepth != 1 {
+			// 允许嵌套 matrix/cases 内的 \ref/\eqref 照常索引；嵌套环境内出现 \label/\tag 标记当前行不可绑定，
+			// 且 \label 仍需以未绑定形态入表，避免漏检重复或悬空引用。
+			cur := &rows[len(rows)-1]
+			switch name {
+			case "tag":
+				cur.bad = true
+			case "label", "ref", "eqref":
+				if name == "label" {
+					cur.bad = true
+				}
+				kj := skipSpaceAndComments(tex, t.e)
+				ke := matchBrace(tex, kj)
+				if ke < 0 {
+					cur.bad = true
+					return 0
+				}
+				key := tex[kj+1 : ke-1]
+				if !refKey.MatchString(key) {
+					if name == "label" {
+						cur.invalidLbl = true
+					}
+					return ke
+				}
+				refs = append(refs, refToken{name: name, key: key, start: t.s, end: ke, depth: depth})
+				return ke
+			}
+			return 0
+		}
+		cur := &rows[len(rows)-1]
+		switch name {
+		case "cr", "newline":
+			if depth == 0 {
+				rows = append(rows, rowAcc{})
+			}
+			return 0
+		case "notag", "nonumber":
+			cur.noTag = true
+			return 0
+		case "tag":
+			tj := skipSpaceAndComments(tex, t.e)
+			starred := tj < len(tex) && tex[tj] == '*'
+			if starred {
+				cur.bad = true
+				return 0
+			}
+			te := matchBrace(tex, tj)
+			if te < 0 {
+				cur.bad = true
+				return 0
+			}
+			key := strings.TrimSpace(tex[tj+1 : te-1])
+			cur.tagCount++
+			if depth != 0 || len(key) > 32 || !refNumber.MatchString(key) {
+				cur.bad = true
+			} else {
+				cur.tagNum = key
+			}
+			return te
+		case "label", "ref", "eqref":
+			kj := skipSpaceAndComments(tex, t.e)
+			ke := matchBrace(tex, kj)
+			if ke < 0 {
+				cur.bad = true
+				return 0
+			}
+			key := tex[kj+1 : ke-1]
+			if !refKey.MatchString(key) {
+				cur.invalidLbl = true
+				return ke
+			}
+			idx := len(refs)
+			refs = append(refs, refToken{name: name, key: key, start: t.s, end: ke, depth: depth})
+			if name == "label" {
+				if depth == 0 {
+					cur.labels = append(cur.labels, idx)
+				} else {
+					cur.bad = true
+				}
+			}
+			return ke
+		}
+		return 0
+	})
+
+	if !closed || trailingNonSpace || nestedDisallowed {
+		return nil, nil, false
+	}
+	if outerEnv == "multline" || outerEnv == "multline*" {
+		var blk rowAcc
+		for _, row := range rows {
+			blk.labels = append(blk.labels, row.labels...)
+			if row.tagCount > 0 {
+				blk.tagCount += row.tagCount
+				if row.tagNum != "" {
+					blk.tagNum = row.tagNum
+				}
+			}
+			if row.noTag {
+				blk.noTag = true
+			}
+			if row.bad {
+				blk.bad = true
+			}
+			if row.invalidLbl {
+				blk.invalidLbl = true
+			}
+		}
+		if blk.tagCount == 1 && !blk.bad && !blk.noTag && blk.tagNum != "" {
+			tags = append(tags, blk.tagNum)
+			if len(blk.labels) == 1 && !blk.invalidLbl {
+				refs[blk.labels[0]].num = blk.tagNum
+			}
+		}
+		return refs, tags, true
+	}
+	for _, row := range rows {
+		if row.tagCount == 1 && !row.bad && !row.noTag && row.tagNum != "" {
+			tags = append(tags, row.tagNum)
+			if len(row.labels) == 1 && !row.invalidLbl {
+				refs[row.labels[0]].num = row.tagNum
+			}
+		}
+	}
+	return refs, tags, true
 }
 
 // Use the frozen formula itself as evidence of identity inside a bilingual
@@ -297,14 +535,16 @@ func (d *Document) indexLabels() {
 			raw = v
 		}
 		display, tex := unwrapTeX(raw)
-		refs, num := readRefs(tex)
+		refs, tags := readRefs(tex)
 		bodyFP := formulaBodyFingerprint(tex)
-		if display && !inScript && num != "" {
-			recordDisplayTag(num, bodyFP, pairID, quoteDepth)
+		if display && !inScript {
+			for _, num := range tags {
+				recordDisplayTag(num, bodyFP, pairID, quoteDepth)
+			}
 		}
 		for _, r := range refs {
 			if r.name == "label" {
-				recordLabel(r.key, display && !inScript && r.depth == 0, num, bodyFP, pairID, quoteDepth)
+				recordLabel(r.key, display && !inScript && r.depth == 0, r.num, bodyFP, pairID, quoteDepth)
 			}
 		}
 	}
@@ -482,11 +722,11 @@ func (d *Document) ReferenceText(raw string, count bool) (string, bool) {
 }
 
 func (f *texFixer) resolveRefs(tex string, display bool) string {
-	refs, num := readRefs(tex)
+	refs, _ := readRefs(tex)
 	var edits []texEdit
 	for _, r := range refs {
 		if r.name == "label" {
-			if !display || r.depth != 0 || num == "" || f.labels[r.key] != num {
+			if !display || r.depth != 0 || r.num == "" || f.labels[r.key] != r.num {
 				f.audit.UnboundLabels++
 				continue
 			}

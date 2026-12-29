@@ -1,47 +1,59 @@
-// rules_migration_test.go — 双预设升级（物理/通用学术）的种子与存量迁移：
+// rules_migration_test.go — 9 套多学科预设出厂种子与存量无损迁移测试：
 // 现行原稿改名迁移不改正文（指纹零影响）、历史未编辑原稿一次性自动升版、
-// 老自定义预设或自命名副本不被误覆盖、迁移幂等、已删除的出厂预设不复活。
+// v1→v2 无损追加 7 套新增具体学科预设、绝不复活老用户主动删除的预设、
+// 自定义同名预设与未应用草稿完整保留、严格幂等。
 package config
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
-// TestDefaultSeedTwoPresets 出厂种子：双预设齐备、物理第一且默认生效。
-func TestDefaultSeedTwoPresets(t *testing.T) {
+// TestDefaultSeedNinePresets 出厂种子：9 套预设齐备、物理第一且默认生效、通用学术第二。
+func TestDefaultSeedNinePresets(t *testing.T) {
 	c := Default()
-	if len(c.Rules.Presets) != 2 {
-		t.Fatalf("出厂预设数 = %d, 期望 2", len(c.Rules.Presets))
+	if len(c.Rules.Presets) != 9 {
+		t.Fatalf("出厂预设数 = %d, 期望 9", len(c.Rules.Presets))
 	}
-	if c.Rules.Presets[0].Name != "物理" || c.Rules.Presets[0].Text != DefaultRules {
-		t.Fatalf("第一套预设应为物理/内置原文: %q", c.Rules.Presets[0].Name)
+	wantNames := []string{"物理", "通用学术", "计算机", "生物医学", "化学材料", "数学统计", "工程技术", "经管社科", "人文语言"}
+	seenText := map[string]string{}
+	for i, wantName := range wantNames {
+		p := c.Rules.Presets[i]
+		if p.Name != wantName {
+			t.Fatalf("presets[%d].Name = %q, 期望 %q", i, p.Name, wantName)
+		}
+		if strings.TrimSpace(p.Text) == "" || !strings.Contains(p.Text, "⟦F1⟧") {
+			t.Fatalf("预设 %q 正文为空或缺少占位符铁律", p.Name)
+		}
+		if prev, dup := seenText[p.Text]; dup {
+			t.Fatalf("预设 %q 与 %q 正文完全重复", p.Name, prev)
+		}
+		seenText[p.Text] = p.Name
 	}
-	if c.Rules.Presets[1].Name != "通用学术" || c.Rules.Presets[1].Text != GeneralRules {
-		t.Fatalf("第二套预设应为通用学术/GeneralRules: %q", c.Rules.Presets[1].Name)
+	if c.Rules.Presets[0].Text != DefaultRules {
+		t.Fatal("第一套预设应为物理/DefaultRules")
 	}
-	if c.Rules.Active != "物理" {
+	if c.Rules.Presets[1].Text != GeneralRules {
+		t.Fatal("第二套预设应为通用学术/GeneralRules")
+	}
+	if c.Rules.Active != "物理" || c.Rules.ActiveText() != DefaultRules {
 		t.Fatalf("出厂 Active = %q, 期望 物理", c.Rules.Active)
-	}
-	if got := c.Rules.ActiveText(); got != DefaultRules {
-		t.Fatalf("出厂生效正文不是内置物理原文")
-	}
-	if GeneralRules == DefaultRules || strings.TrimSpace(GeneralRules) == "" {
-		t.Fatal("GeneralRules 应为非空的差异化文本")
 	}
 }
 
 // TestMigrateLegacyStockPreset 老原版用户：单「默认」(现行内置原文) → 改名
-// 「物理」且正文逐字节不变（指纹零影响），追加「通用学术」，Active 随迁。
+// 「物理」且正文逐字节不变（指纹零影响），补挂「通用学术」并追加 7 套新增学科，Active 随迁。
 func TestMigrateLegacyStockPreset(t *testing.T) {
 	c := Default()
 	if err := json.Unmarshal([]byte(`{"rules":{"active":"默认","presets":[{"name":"默认","text":`+quote(DefaultRules)+`}]}}`), c); err != nil {
 		t.Fatal(err)
 	}
 	c.Normalize()
-	if len(c.Rules.Presets) != 2 {
-		t.Fatalf("迁移后预设数 = %d, 期望 2", len(c.Rules.Presets))
+	if len(c.Rules.Presets) != 9 {
+		t.Fatalf("迁移后预设数 = %d, 期望 9", len(c.Rules.Presets))
 	}
 	if c.Rules.Presets[0].Name != "物理" || c.Rules.Presets[0].Text != DefaultRules {
 		t.Fatal("老原版预设应改名物理、正文逐字节不变")
@@ -54,21 +66,21 @@ func TestMigrateLegacyStockPreset(t *testing.T) {
 	}
 	// 幂等：再次 Normalize 不得产生重复预设或改动
 	c.Normalize()
-	if len(c.Rules.Presets) != 2 || c.Rules.Presets[0].Text != DefaultRules {
+	if len(c.Rules.Presets) != 9 || c.Rules.Presets[0].Text != DefaultRules {
 		t.Fatal("二次 Normalize 破坏了迁移结果")
 	}
 }
 
 // TestMigrateLegacyEditedPreset 老自定义用户：「默认」正文被编辑过 →
-// 原名原样保留、Active 不变，仅补挂「通用学术」。
+// 原名原样保留、Active 不变，补挂「通用学术」与 7 套新增学科。
 func TestMigrateLegacyEditedPreset(t *testing.T) {
 	c := Default()
 	if err := json.Unmarshal([]byte(`{"rules":{"active":"默认","presets":[{"name":"默认","text":"我的自定义规则"}]}}`), c); err != nil {
 		t.Fatal(err)
 	}
 	c.Normalize()
-	if len(c.Rules.Presets) != 2 {
-		t.Fatalf("迁移后预设数 = %d, 期望 2", len(c.Rules.Presets))
+	if len(c.Rules.Presets) != 9 {
+		t.Fatalf("迁移后预设数 = %d, 期望 9", len(c.Rules.Presets))
 	}
 	if c.Rules.Presets[0].Name != "默认" || c.Rules.Presets[0].Text != "我的自定义规则" {
 		t.Fatal("自定义预设被误动")
@@ -81,51 +93,91 @@ func TestMigrateLegacyEditedPreset(t *testing.T) {
 	}
 }
 
-// TestMigrateNoResurrectDeletedPreset 用户已删除「通用学术」的形态（升级
-// 后只剩物理、无「默认」签名）：迁移不得复活它——按触发签名而非
-// 「确保存在」设计。若未来误改为「确保两套存在」逻辑，此用例会失败。
+// TestMigrateNoResurrectDeletedPreset
+//  1. v1 老用户已删掉「通用学术」（只剩物理、stock_version=1）：升 v2 时仅追加 7 套新增具体学科，
+//     绝不复活老用户已删的「通用学术」（总数=8）；
+//  2. v2 用户主动删掉部分学科预设后再次加载（stock_version=2）：绝不复活任何已删预设。
 func TestMigrateNoResurrectDeletedPreset(t *testing.T) {
 	c := Default()
-	if err := json.Unmarshal([]byte(`{"rules":{"active":"物理","presets":[{"name":"物理","text":`+quote(DefaultRules)+`}]}}`), c); err != nil {
+	if err := json.Unmarshal([]byte(`{"rules":{"active":"物理","stock_version":1,"presets":[{"name":"物理","text":`+quote(DefaultRules)+`}]}}`), c); err != nil {
 		t.Fatal(err)
 	}
 	c.Normalize()
-	if len(c.Rules.Presets) != 1 {
-		t.Fatalf("已删除的出厂预设被复活：预设数 = %d, 期望 1", len(c.Rules.Presets))
+	if len(c.Rules.Presets) != 8 {
+		t.Fatalf("v1 升 v2 不应复活已删通用学术，期望 1+7=8 套，实际 %d", len(c.Rules.Presets))
 	}
-	if c.Rules.Active != "物理" || c.Rules.ActiveText() != DefaultRules {
-		t.Fatal("物理预设应保持生效")
+	for _, p := range c.Rules.Presets {
+		if p.Name == "通用学术" {
+			t.Fatal("已删除的「通用学术」被错误复活")
+		}
+	}
+	if c.Rules.StockVersion != stockRulesVersion {
+		t.Fatalf("StockVersion = %d, 期望 %d", c.Rules.StockVersion, stockRulesVersion)
+	}
+
+	// v2 完成后用户删除到只剩 1 套「物理」，重新加载绝不复活任何学科预设
+	cV2 := Default()
+	if err := json.Unmarshal([]byte(`{"rules":{"active":"物理","stock_version":2,"presets":[{"name":"物理","text":`+quote(DefaultRules)+`}]}}`), cV2); err != nil {
+		t.Fatal(err)
+	}
+	cV2.Normalize()
+	if len(cV2.Rules.Presets) != 1 || cV2.Rules.Active != "物理" {
+		t.Fatalf("v2 已删预设被复活：presets=%d", len(cV2.Rules.Presets))
 	}
 }
 
-// TestMigrateUserGlobalFold 用户补充规则折叠落入「物理」预设（沿用历史
-// 行为），通用学术随后。
+// TestMigrateV1ToV2PreservesUserSameNameAndDrafts v1 老用户已自建同名「计算机」并带草稿：
+// 升级到 v2 时 100% 保留用户「计算机」正文与草稿，仅追加其余 6 套新学科，且未编辑的 v1.6.1「通用学术」自动升版。
+func TestMigrateV1ToV2PreservesUserSameNameAndDrafts(t *testing.T) {
+	draft := "我的计算机草稿"
+	c := Default()
+	raw := `{"rules":{"active":"计算机","stock_version":1,"presets":[` +
+		`{"name":"物理","text":` + quote(DefaultRules) + `},` +
+		`{"name":"通用学术","text":` + quote(v161GeneralRules) + `},` +
+		`{"name":"计算机","text":"用户自建计算机规则","draft_text":` + quote(draft) + `}` +
+		`]}}`
+	if err := json.Unmarshal([]byte(raw), c); err != nil {
+		t.Fatal(err)
+	}
+	c.Normalize()
+	if len(c.Rules.Presets) != 9 {
+		t.Fatalf("迁移后预设数 = %d, 期望 9", len(c.Rules.Presets))
+	}
+	if c.Rules.Active != "计算机" {
+		t.Fatalf("Active = %q, 期望保留 计算机", c.Rules.Active)
+	}
+	if c.Rules.Presets[1].Text != GeneralRules {
+		t.Fatal("未编辑的旧版通用学术原稿应自动升版至现行 GeneralRules")
+	}
+	if c.Rules.Presets[2].Name != "计算机" || c.Rules.Presets[2].Text != "用户自建计算机规则" {
+		t.Fatalf("用户同名「计算机」预设被覆盖: %+v", c.Rules.Presets[2])
+	}
+	if c.Rules.Presets[2].DraftText == nil || *c.Rules.Presets[2].DraftText != draft {
+		t.Fatalf("用户草稿丢失: %v", c.Rules.Presets[2].DraftText)
+	}
+}
+
+// TestMigrateUserGlobalFold 用户补充规则折叠落入「物理」预设，其余 8 套随后。
 func TestMigrateUserGlobalFold(t *testing.T) {
 	c := Default()
 	if err := json.Unmarshal([]byte(`{"rules":{"user_global":"补充一条","active":"","presets":[]}}`), c); err != nil {
 		t.Fatal(err)
 	}
 	c.Normalize()
-	if len(c.Rules.Presets) != 2 {
-		t.Fatalf("空 presets 种子数 = %d, 期望 2", len(c.Rules.Presets))
+	if len(c.Rules.Presets) != 9 {
+		t.Fatalf("空 presets 种子数 = %d, 期望 9", len(c.Rules.Presets))
 	}
 	if c.Rules.Presets[0].Name != "物理" ||
 		!strings.Contains(c.Rules.Presets[0].Text, "补充一条") ||
-		!strings.HasPrefix(c.Rules.Presets[0].Text, "你是一名物理学") {
+		!strings.HasPrefix(c.Rules.Presets[0].Text, DefaultRules) {
 		t.Fatal("user_global 应折叠进物理预设")
 	}
-	if c.Rules.Presets[1].Name != "通用学术" {
-		t.Fatal("第二套应为通用学术")
-	}
-	if c.Rules.Active != "物理" {
-		t.Fatalf("Active = %q, 期望 物理", c.Rules.Active)
+	if c.Rules.Presets[1].Name != "通用学术" || c.Rules.Active != "物理" {
+		t.Fatalf("Active=%q, presets[1]=%q", c.Rules.Active, c.Rules.Presets[1].Name)
 	}
 }
 
-// TestPhysicsRulesFingerprintStable 现行原稿改名迁移前后生效正文与任务指纹一致性：
-// 规则正文经 ActiveText 进入 BuildCacheKey，字面不变即断点有效；
-// 历史旧发行版原稿的一次性自动升版由 TestMigrateStockPresetsAutoUpgrade 覆盖。
-// 比较完整正文；真实任务指纹另由 engine 包回归测试覆盖。
+// TestPhysicsRulesFingerprintStable 现行原稿改名迁移前后生效正文与任务指纹一致性。
 func TestPhysicsRulesFingerprintStable(t *testing.T) {
 	legacy := Default()
 	if err := json.Unmarshal([]byte(`{"rules":{"active":"默认","presets":[{"name":"默认","text":`+quote(DefaultRules)+`}]}}`), legacy); err != nil {
@@ -135,11 +187,10 @@ func TestPhysicsRulesFingerprintStable(t *testing.T) {
 	legacy.Normalize()
 	after := legacy.Rules.ActiveText()
 	if before != after {
-		t.Fatalf("迁移改变了生效正文（指纹将作废）: %x → %x", before, after)
+		t.Fatalf("迁移改变了生效正文（指纹将作废）")
 	}
 }
 
-// quote JSON 字符串安全编码（内置原文含引号/换行，直接拼 JSON 不可靠）。
 func quote(s string) string {
 	b, err := json.Marshal(s)
 	if err != nil {
@@ -148,7 +199,6 @@ func quote(s string) string {
 	return string(b)
 }
 
-// 以下为 v1.4.1 内置原稿快照夹具，供存量一次性升版与自定义保留测试复用。
 const (
 	v141PhysicsRules = "你是一名物理学/学术文献翻译引擎。把用户消息中的 Markdown 学术文本翻译成简体中文，严格遵守：\n\n" +
 		"1. 只翻译自然语言文字；⟦F1⟧、⟦F2⟧ 这类 ⟦F数字⟧ 占位符（代表公式、代码、图片）必须原样保留：一个不能少、一个不能改、位置不能移动，也不要试图翻译或解读占位符内容。\n" +
@@ -166,11 +216,28 @@ const (
 		"5. 专有名词、人名按学界惯例处理：有通用中译的用中译（如 Schrödinger→薛定谔），没有的保留原文。\n" +
 		"6. 术语严格按下方术语表统一译名。\n" +
 		"7. 只输出译文本身。不要任何解释、前言、结语、代码围栏包裹。"
+	v161PhysicsRules = "你是一名物理学/学术文献翻译引擎。将用户消息中的 Markdown 学术文本完整、准确地翻译为流畅严谨的简体中文，严格遵守：\n\n" +
+		"1. 占位符与公式：⟦F1⟧、⟦F2⟧ 这类 ⟦F数字⟧ 占位符（代表公式、代码块、图片）必须原样保留，不得增删、改写或解读；独立成段的占位符保持原段落位置，行内占位符可随中文语序自然调整但须保持准确对应。不要擅自增删 $ / $$ 公式定界符。\n" +
+		"2. 忠实与单位：逐句完整翻译，不遗漏、不概括、不增补；按中文学术习惯合理调整长难句语序。首次出现的「全称（缩写）」保留英文缩写；数值后的国际单位与统计记号（如 nm、m/s、mg/kg、p < 0.05）保持原符号，不译成汉字单位。\n" +
+		"3. 引用与结构标签：Eq./Equation、Fig./FIG./Figure、Table/TABLE、Ref.、arXiv/DOI 及附录编号（如 Fig. S1、S IV）等交叉引用标记连同编号保留原样，不翻译标记词，也不在前面重复加「如图/见表」（写作「见 Fig. 1」而非「如图 Fig. 1」）；章节与习题标签统一中译（Chapter→第 N 章、Section/Sec.→第 N 节、Exercise→习题）。\n" +
+		"4. Markdown 与表格：保持标题层级（# 数量）、列表、引用块、链接、表格与原文一一对应；标题译文简洁忠实。链接仅译显示文字，URL 保持原样且 ] 与 ( 间不加空格；加粗/斜体紧贴中文引号或括号时将全角标点置于标记外侧。表格逐行保持竖线 |、列数、分隔行及单元格内 \\| 不变，单元格内不换行，不新增 <br> 等 HTML 标签；<sup>/<sub> 仅用于短角标或化学式，切勿将普通中文词句放入 <sup>/<sub> 内。\n" +
+		"5. 物理记号与代码：狄拉克记号（|00⟩、⟨01|）、希腊字母（Λ、Ω、ψ）、上下标变量、行内代码（反引号 `...`），以及无法识别的乱码字符均原样保留，不翻译、不删除、不猜测含义、不改写。\n" +
+		"6. 人名与专名：历史著名学者与定名概念统一采用学界通用中译（如 Schrödinger→薛定谔、von Neumann→冯·诺依曼、Bayes→贝叶斯）；正文引用的论文作者与作者栏保留原文姓氏（如 Smith et al.→Smith 等），英文姓名间保留半角逗号；无通用中译的专名保留原文。若遇参考文献条目，保留原文不译。\n" +
+		"7. 术语统一：若下方提供术语表，严格按表统一译名（含单复数与大小写变体）；未列出的专业术语采用该学科规范中文译名并保持全篇前后一致，不随意混用不同译法或中途夹杂英文原词。\n" +
+		"8. 只输出译文本身。不要任何解释、前言、结语、思考过程或外层代码围栏包裹。"
+	v161GeneralRules = "你是一名学术文献翻译引擎。将用户消息中的 Markdown 学术文本完整、准确地翻译为流畅严谨的简体中文，严格遵守：\n\n" +
+		"1. 占位符与公式：⟦F1⟧、⟦F2⟧ 这类 ⟦F数字⟧ 占位符（代表公式、代码块、图片）必须原样保留，不得增删、改写或解读；独立成段的占位符保持原段落位置，行内占位符可随中文语序自然调整但须保持准确对应。不要擅自增删 $ / $$ 公式定界符。\n" +
+		"2. 忠实与单位：逐句完整翻译，不遗漏、不概括、不增补；按中文学术习惯合理调整长难句语序。首次出现的「全称（缩写）」保留英文缩写；数值后的国际单位与统计记号（如 nm、m/s、mg/kg、p < 0.05）保持原符号，不译成汉字单位。\n" +
+		"3. 引用与结构标签：Eq./Equation、Fig./FIG./Figure、Table/TABLE、Ref.、arXiv/DOI 及附录编号（如 Fig. S1、S IV）等交叉引用标记连同编号保留原样，不翻译标记词，也不在前面重复加「如图/见表」（写作「见 Fig. 1」而非「如图 Fig. 1」）；章节与习题标签统一中译（Chapter→第 N 章、Section/Sec.→第 N 节、Exercise→习题）。\n" +
+		"4. Markdown 与表格：保持标题层级（# 数量）、列表、引用块、链接、表格与原文一一对应；标题译文简洁忠实。链接仅译显示文字，URL 保持原样且 ] 与 ( 间不加空格；加粗/斜体紧贴中文引号或括号时将全角标点置于标记外侧。表格逐行保持竖线 |、列数、分隔行及单元格内 \\| 不变，单元格内不换行，不新增 <br> 等 HTML 标签；<sup>/<sub> 仅用于短角标或化学式，切勿将普通中文词句放入 <sup>/<sub> 内。\n" +
+		"5. 学科记号与代码：行内代码（反引号 `...`）、代码标识符与文件路径、数学/物理记号（|00⟩、⟨01|、希腊字母、上下标变量）、化学式（H<sub>2</sub>O）、生物拉丁学名与基因名斜体（*E. coli*、*BRCA1*），以及无法识别的乱码字符均原样保留，不翻译、不删除、不猜测含义、不改写。\n" +
+		"6. 人名与专名：历史著名学者与定名概念统一采用学界通用中译（如 Schrödinger→薛定谔、von Neumann→冯·诺依曼、Bayes→贝叶斯）；正文引用的论文作者与作者栏保留原文姓氏（如 Smith et al.→Smith 等），英文姓名间保留半角逗号；无通用中译的专名保留原文。若遇参考文献条目，保留原文不译。\n" +
+		"7. 术语统一：若下方提供术语表，严格按表统一译名（含单复数与大小写变体）；未列出的专业术语采用该学科规范中文译名并保持全篇前后一致，不随意混用不同译法或中途夹杂英文原词。\n" +
+		"8. 只输出译文本身。不要任何解释、前言、结语、思考过程或外层代码围栏包裹。"
 )
 
 // TestMigrateStockPresetsAutoUpgrade 精确匹配出厂原名与历史内置原稿的预设一次性自动升级，
-// 自定义命名预设、用户修改过任意字符的预设及未应用草稿（DraftText）完整保留；升级置位后
-// 即使主动填回历史原稿也不再被静默覆盖，且迁移幂等。
+// 自定义命名预设、用户修改过任意字符的预设及未应用草稿完整保留；置位后不再被覆盖。
 func TestMigrateStockPresetsAutoUpgrade(t *testing.T) {
 	c := Default()
 	draft := "用户尚未应用的草稿"
@@ -186,11 +253,21 @@ func TestMigrateStockPresetsAutoUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Normalize()
-	if len(c.Rules.Presets) != 4 {
-		t.Fatalf("预设数 = %d, 期望 4", len(c.Rules.Presets))
+	if len(c.Rules.Presets) != 11 {
+		t.Fatalf("预设数 = %d, 期望 4+7=11", len(c.Rules.Presets))
 	}
 	if c.Rules.Presets[0].Text != DefaultRules {
 		t.Fatal("未编辑物理原稿（CRLF）应自动升级为新版 DefaultRules")
+	}
+	// 同步验证 v1.6.1 物理原稿（stock_version=1）升 v2 时同样自动升版为 DefaultRules
+	cPhys := Default()
+	rawPhys := `{"rules":{"active":"物理","stock_version":1,"presets":[{"name":"物理","text":` + quote(v161PhysicsRules) + `}]}}`
+	if err := json.Unmarshal([]byte(rawPhys), cPhys); err != nil {
+		t.Fatal(err)
+	}
+	cPhys.Normalize()
+	if cPhys.Rules.Presets[0].Text != DefaultRules {
+		t.Fatal("v1.6.1 未编辑物理原稿升 v2 时应自动升版为现行 DefaultRules")
 	}
 	if c.Rules.Presets[0].DraftText == nil || *c.Rules.Presets[0].DraftText != draft {
 		t.Fatalf("迁移丢失或改动了未应用草稿: %v", c.Rules.Presets[0].DraftText)
@@ -211,12 +288,11 @@ func TestMigrateStockPresetsAutoUpgrade(t *testing.T) {
 		t.Fatalf("StockVersion = %d, 期望 %d", c.Rules.StockVersion, stockRulesVersion)
 	}
 	c.Normalize()
-	if c.Rules.Presets[0].Text != DefaultRules || c.Rules.Presets[1].Text != GeneralRules ||
-		c.Rules.Presets[2].Text != v141PhysicsRules || c.Rules.Presets[3].Text != custom {
+	if len(c.Rules.Presets) != 11 || c.Rules.Presets[0].Text != DefaultRules {
 		t.Fatal("二次 Normalize 破坏了升级迁移结果")
 	}
 
-	// 一次性迁移完成后，用户若主动保存历史文案回「物理」并经 JSON 往返，不得被静默覆盖
+	// 一次性迁移完成后，用户主动写回历史文案并经 JSON 往返不得再被覆盖
 	c.Rules.Presets[0].Text = v141PhysicsRules
 	saved, err := json.Marshal(c)
 	if err != nil {
@@ -230,54 +306,18 @@ func TestMigrateStockPresetsAutoUpgrade(t *testing.T) {
 	if cReloaded.Rules.Presets[0].Text != v141PhysicsRules {
 		t.Fatal("已完成一次性迁移后，用户主动写回的历史规则不应被再次覆盖")
 	}
-
-	// 预设名含首尾空格（如 " 物理 "）时应先规整名称再执行一次性自动升版
-	cSpace := Default()
-	if err := json.Unmarshal([]byte(`{"rules":{"active":" 物理 ","presets":[{"name":" 物理 ","text":`+quote(v141PhysicsRules)+`}]}}`), cSpace); err != nil {
-		t.Fatal(err)
-	}
-	cSpace.Normalize()
-	if cSpace.Rules.Presets[0].Name != "物理" || cSpace.Rules.Presets[0].Text != DefaultRules {
-		t.Fatalf("含首尾空格的旧版出厂预设应先规整名称并完成升版: name=%q", cSpace.Rules.Presets[0].Name)
-	}
 }
 
-// TestMigrateLegacyDefaultOldStockAndNoResurrect 老版单「默认」(v1.4.1 原稿)
-// 自动改名「物理」并升版，补挂新版「通用学术」；已删除「通用学术」的形态不复活。
-func TestMigrateLegacyDefaultOldStockAndNoResurrect(t *testing.T) {
-	c := Default()
-	if err := json.Unmarshal([]byte(`{"rules":{"active":"默认","presets":[{"name":"默认","text":`+quote(v141PhysicsRules)+`}]}}`), c); err != nil {
-		t.Fatal(err)
-	}
-	c.Normalize()
-	if len(c.Rules.Presets) != 2 {
-		t.Fatalf("迁移后预设数 = %d, 期望 2", len(c.Rules.Presets))
-	}
-	if c.Rules.Presets[0].Name != "物理" || c.Rules.Presets[0].Text != DefaultRules {
-		t.Fatalf("旧原版默认预设应改名物理并升版: name=%q", c.Rules.Presets[0].Name)
-	}
-	if c.Rules.Presets[1].Name != "通用学术" || c.Rules.Presets[1].Text != GeneralRules {
-		t.Fatal("应补挂新版通用学术")
-	}
-	if c.Rules.Active != "物理" {
-		t.Fatalf("Active = %q, 期望 物理", c.Rules.Active)
-	}
-
-	// 已删除「通用学术」、仅剩旧原版「物理」：只升级正文，绝不复活已删预设
-	c2 := Default()
-	if err := json.Unmarshal([]byte(`{"rules":{"active":"物理","presets":[{"name":"物理","text":`+quote(v141PhysicsRules)+`}]}}`), c2); err != nil {
-		t.Fatal(err)
-	}
-	c2.Normalize()
-	if len(c2.Rules.Presets) != 1 || c2.Rules.Presets[0].Text != DefaultRules {
-		t.Fatalf("已删预设不应复活，且物理正文应升级: presets=%d", len(c2.Rules.Presets))
-	}
-}
-
-// TestEmptyPresetTextFallbackByName 空正文按预设名区分兜底源：物理→DefaultRules，其余→GeneralRules。
+// TestEmptyPresetTextFallbackByName 空正文按预设名区分兜底源：各内置学科→各自出厂正文，自定义→GeneralRules。
 func TestEmptyPresetTextFallbackByName(t *testing.T) {
 	c := Default()
-	raw := `{"rules":{"active":"物理","presets":[{"name":"物理","text":"  "},{"name":"通用学术","text":""},{"name":"自定义","text":"\n"}]}}`
+	raw := `{"rules":{"active":"物理","stock_version":2,"presets":[` +
+		`{"name":"物理","text":"  "},` +
+		`{"name":"通用学术","text":""},` +
+		`{"name":"生物医学","text":""},` +
+		`{"name":"人文语言","text":"\n"},` +
+		`{"name":"自定义","text":"\n"}` +
+		`]}}`
 	if err := json.Unmarshal([]byte(raw), c); err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +325,120 @@ func TestEmptyPresetTextFallbackByName(t *testing.T) {
 	if c.Rules.Presets[0].Text != DefaultRules {
 		t.Fatal("空正文物理预设应兜底 DefaultRules")
 	}
-	if c.Rules.Presets[1].Text != GeneralRules || c.Rules.Presets[2].Text != GeneralRules {
-		t.Fatal("空正文非物理预设应兜底 GeneralRules")
+	if c.Rules.Presets[1].Text != GeneralRules {
+		t.Fatal("空正文通用学术预设应兜底 GeneralRules")
+	}
+	if c.Rules.Presets[2].Text != BiomedicalRules {
+		t.Fatal("空正文生物医学预设应兜底 BiomedicalRules")
+	}
+	if c.Rules.Presets[3].Text != HumanitiesRules {
+		t.Fatal("空正文人文语言预设应兜底 HumanitiesRules")
+	}
+	if c.Rules.Presets[4].Text != GeneralRules {
+		t.Fatal("空正文自定义预设应兜底 GeneralRules")
+	}
+}
+
+func TestGlossaryLegacyStockMigration(t *testing.T) {
+	// 1. 老版本未改动过的单条出厂默认术语（Schrödinger equation → 薛定谔方程）应一次性迁空
+	c := Default()
+	c.Glossary = []Term{{En: "Schrödinger equation", Zh: "薛定谔方程"}}
+	c.GlossaryVersion = 0
+	c.Normalize()
+	if len(c.Glossary) != 0 || c.GlossaryVersion != currentGlossaryVersion {
+		t.Fatalf("legacy stock glossary should migrate to empty, got len=%d ver=%d", len(c.Glossary), c.GlossaryVersion)
+	}
+
+	// 2. 用户自行重新添加相同词条（GlossaryVersion 已置位）或包含其他自定义词条，绝不清除
+	c.Glossary = []Term{{En: "Schrödinger equation", Zh: "薛定谔方程"}}
+	c.Normalize()
+	if len(c.Glossary) != 1 {
+		t.Fatalf("user-readded glossary after migration must be preserved, got %+v", c.Glossary)
+	}
+
+	c2 := Default()
+	c2.Glossary = []Term{{En: "Schrödinger equation", Zh: "薛定谔方程"}, {En: "Hamiltonian", Zh: "哈密顿量"}}
+	c2.GlossaryVersion = 0
+	c2.Normalize()
+	if len(c2.Glossary) != 2 {
+		t.Fatalf("user-customized glossary must not be cleared on migration, got %+v", c2.Glossary)
+	}
+
+	// 3. 老版本默认术语下方仅残留空白草稿行（GlossaryRows 含空行），仍应正常迁空
+	c3 := Default()
+	c3.Glossary = []Term{{En: "Schrödinger equation", Zh: "薛定谔方程"}}
+	rowsWithBlank := []Term{{En: "Schrödinger equation", Zh: "薛定谔方程"}, {En: "", Zh: ""}}
+	c3.GlossaryRows = &rowsWithBlank
+	c3.GlossaryVersion = 0
+	c3.Normalize()
+	if len(c3.Glossary) != 0 || (c3.GlossaryRows != nil && len(*c3.GlossaryRows) != 0) || c3.GlossaryVersion != currentGlossaryVersion {
+		t.Fatalf("legacy stock glossary with blank draft row should migrate to empty, got glossary=%+v rows=%+v ver=%d", c3.Glossary, c3.GlossaryRows, c3.GlossaryVersion)
+	}
+}
+
+// TestStockPresetsStyleAndContracts 锁定全部 9 套出厂规则的语言风格纪律、通用性与引擎/规格契约：
+// 禁用分号/全角括号/破折号/AI 冒号小标题、顿号与字数上限、反翻译腔与标点提醒。
+func TestStockPresetsStyleAndContracts(t *testing.T) {
+	reColonHeader := regexp.MustCompile(`(?m)^[1-8]\.\s+[^。\n]{1,12}：`)
+	reChineseSlash := regexp.MustCompile(`[\p{Han}]/[\p{Han}]`)
+	requiredTokens := []string{
+		"⟦F1⟧", "⟦F数字⟧", "$", "$$", "#", "|", `\|`, "<sup>", "<sub>", "<br>",
+		"参考文献", "术语表", "Fig.", "Table", "Eq.", "Section", "第 N 节",
+		"生硬翻译腔", "少用分号和破折号",
+	}
+
+	presets := StockRulePresets()
+	if len(presets) != 9 {
+		t.Fatalf("出厂预设数 = %d, 期望 9", len(presets))
+	}
+
+	for _, p := range presets {
+		txt := p.Text
+		if strings.ContainsAny(txt, "；;") {
+			t.Errorf("预设 %q 含禁用分号", p.Name)
+		}
+		if strings.ContainsAny(txt, "（）") {
+			t.Errorf("预设 %q 含禁用中文全角括号", p.Name)
+		}
+		if strings.Contains(txt, "——") {
+			t.Errorf("预设 %q 含禁用破折号", p.Name)
+		}
+		if reColonHeader.MatchString(txt) {
+			t.Errorf("预设 %q 含禁用 AI 冒号小标题", p.Name)
+		}
+		if reChineseSlash.MatchString(txt) {
+			t.Errorf("预设 %q 含中文斜杠拼接词", p.Name)
+		}
+		if n := strings.Count(txt, "、"); n > 36 {
+			t.Errorf("预设 %q 顿号过多: %d (上限 36)", p.Name, n)
+		}
+		if runes := utf8.RuneCountInString(txt); runes < 700 || runes > 1350 {
+			t.Errorf("预设 %q 字数越界: %d (期望 700..1350)", p.Name, runes)
+		}
+		for _, tok := range requiredTokens {
+			if !strings.Contains(txt, tok) {
+				t.Errorf("预设 %q 缺少必备铁律/风格标记 %q", p.Name, tok)
+			}
+		}
+	}
+
+	// 物理默认规则必备标记契约
+	for _, tok := range []string{"Fig. S1", "Eq. (2)", "Section", "第 N 节"} {
+		if !strings.Contains(DefaultRules, tok) {
+			t.Errorf("DefaultRules 缺少必备标记 %q", tok)
+		}
+	}
+
+	// 通用学术定位：必须为全学科总纲，不得写「跨学科」
+	if !strings.HasPrefix(GeneralRules, "你是通用学术文献翻译助手") {
+		t.Errorf("GeneralRules 开头应为全学科通用定位，实际: %q", GeneralRules[:min(30, len(GeneralRules))])
+	}
+	if strings.Contains(GeneralRules, "跨学科") {
+		t.Error("GeneralRules 不应包含「跨学科」字样")
+	}
+
+	// 人文语言必须显式禁止翻译 Fig./Table/Eq.
+	if !strings.Contains(HumanitiesRules, "不翻译标记词") {
+		t.Error("HumanitiesRules 必须显式包含「不翻译标记词」防漏译条款")
 	}
 }

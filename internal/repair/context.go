@@ -14,7 +14,7 @@ import (
 // 红线：仅处理 suspect 词且 W 不在原文词表中，绝不做无差别全文扫描——
 // 夹缝 bigram 在健康区太弱（"the X of" 类搭配遍布全文），放开会误伤合法词
 // （如 the→this、coherent→incoherent 或长文中的反义词对替换）。
-func localContextRepair(text, orig string, vocab map[string]struct{}, st *Stats, suspect map[int]bool) string {
+func localContextRepair(text, orig string, vocab map[string]struct{}, protect map[string]string, st *Stats, suspect map[int]bool) string {
 	locs := alignWordRe.FindAllStringIndex(text, -1)
 	if len(locs) < 3 {
 		return text
@@ -36,7 +36,8 @@ func localContextRepair(text, orig string, vocab map[string]struct{}, st *Stats,
 			continue
 		}
 		w := tok[i]
-		if len(w) < 2 {
+		origWord := text[locs[i][0]:locs[i][1]]
+		if len(w) < 2 || isProtectedIdentifier(origWord) {
 			continue
 		}
 		// 红线：仅替换不在词表中的损伤词；原文词表已收录的合法词一律放行，
@@ -57,15 +58,19 @@ func localContextRepair(text, orig string, vocab map[string]struct{}, st *Stats,
 		}
 		cand, amb := "", false
 		for _, c := range cands {
-			if _, ok := vocab[c]; !ok || !distLE2(w, c) {
+			if _, ok := vocab[c]; !ok || !distLE2(w, c) || blockedTarget(c) {
 				continue
 			}
 			// 功能词闸与最短闸：拦截 "the→this"、"and→qd" 类误配；
 			// 功能词源词与 <3 字符词一律不替换，防止短符号碎片污染正文。
-			if _, cFunc := functionWords[c]; cFunc || len(c) < 3 {
+			if _, cFunc := functionWords[c]; cFunc || len(c) < 3 || (len(c) < len(w) && !hasASCIIVowel(c)) {
 				continue
 			}
 			if _, wFunc := functionWords[w]; wFunc {
+				continue
+			}
+			if isORCIDContamination(origWord, w, c) || isTwoCharPureTruncation(w, c) ||
+				isMathOrAffixGlue(text, locs[i], protect, w, c, false) {
 				continue
 			}
 			if cand == "" {
@@ -113,7 +118,7 @@ var alignWordRe = regexp.MustCompile(`[A-Za-z]+`)
 // 分歧块内因非词表或非唯一而不参与替换。
 // 同时返回 suspect 集：对齐失锁/跳步区间里被略过的 MD 词下标——这些词
 // 未获得全局锚定的保护，交给 localContextRepair 兜底。
-func anchorRepair(text, orig string, vocab map[string]struct{}, st *Stats) (string, map[int]bool) {
+func anchorRepair(text, orig string, vocab map[string]struct{}, protect map[string]string, st *Stats) (string, map[int]bool) {
 	locs := alignWordRe.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {
 		return text, nil
@@ -163,9 +168,10 @@ func anchorRepair(text, orig string, vocab map[string]struct{}, st *Stats) (stri
 		if a == 1 && len(mdTok[i]) >= 2 {
 			w := mdTok[i]
 			origWord := text[locs[i][0]:locs[i][1]]
+			_, wInVocab := vocab[w]
 			// 顺序红线：concatSplitWord 必须在 isProtectedIdentifier 之前执行；
 			// 末尾单大写字母粘连词（如 nodesK、InM）形态上同样满足驼峰判定，调换顺序会导致有锚点拆分失效。
-			if _, inVocab := vocab[w]; !inVocab {
+			if !wInVocab {
 				if splitText, ok := concatSplitWord(origWord, w, orgTok[j:j+b]); ok {
 					rep[i] = anchorEdit{text: splitText, isSplit: true}
 					i += a
@@ -174,6 +180,26 @@ func anchorRepair(text, orig string, vocab map[string]struct{}, st *Stats) (stri
 				}
 			}
 			if isProtectedIdentifier(origWord) {
+				i += a
+				j += b
+				continue
+			}
+			// 1) 让路给合并（defer-to-merge）：若当前词与下一词拼接即成词表词（且至少一侧不在词表），
+			//    跳过锚定替换，交由后续 repairProse 完成整词合并（如 signal ing→signaling、refine ment→refinement）。
+			if i+1 < len(mdTok) && isMergeableSep(text[locs[i][1]:locs[i+1][0]]) {
+				_, nextInVocab := vocab[mdTok[i+1]]
+				if !wInVocab || !nextInVocab {
+					join := w + mdTok[i+1]
+					if _, ok := vocab[join]; ok {
+						i += a
+						j += b
+						continue
+					}
+				}
+			}
+			// 2) 词表内合法词仅允许在严格 1:1 对齐（b == 1）下做真词损伤替换（如 over→offer、yields→fields）；
+			//    b > 1 时原文分歧块属多词漂移/公式碎片区，禁止改写已在词表中的合法词（如 reports→report、insight→insights）。
+			if wInVocab && b != 1 {
 				i += a
 				j += b
 				continue
@@ -193,7 +219,7 @@ func anchorRepair(text, orig string, vocab map[string]struct{}, st *Stats) (stri
 			}
 			cand, ambiguous := "", false
 			for _, c := range orgTok[j : j+b] {
-				if c == w || len(c) < 3 || blockedTarget(c) {
+				if c == w || len(c) < 3 || (len(c) < len(w) && !hasASCIIVowel(c)) || blockedTarget(c) {
 					continue
 				}
 				// 功能词闸对齐 localContextRepair：PDF 文本层里的两字母
@@ -206,6 +232,10 @@ func anchorRepair(text, orig string, vocab map[string]struct{}, st *Stats) (stri
 					continue
 				}
 				if _, ok := vocab[c]; !ok || !distLE2(w, c) {
+					continue
+				}
+				if isORCIDContamination(origWord, w, c) || isTwoCharPureTruncation(w, c) ||
+					isMathOrAffixGlue(text, locs[i], protect, w, c, wInVocab) {
 					continue
 				}
 				if cand == "" {
@@ -250,11 +280,153 @@ func anchorRepair(text, orig string, vocab map[string]struct{}, st *Stats) (stri
 	return out.String(), suspect
 }
 
+// isORCIDContamination 拦截 PDF 文本层中 ORCID 绿标 "iD" 粘连到作者姓氏末尾的污染
+// （如 Li → Liid、Wu → Wuid、Alder → Alderid、Bram → Bramid）。
+// 仅对首字母大写、其余全小写的专名/姓氏生效，不误伤普通小写英文词（如 flu → fluid）。
+func isORCIDContamination(origWord, wLower, candLower string) bool {
+	if len(origWord) < 2 || candLower != wLower+"id" {
+		return false
+	}
+	if origWord[0] < 'A' || origWord[0] > 'Z' {
+		return false
+	}
+	for k := 1; k < len(origWord); k++ {
+		if origWord[k] < 'a' || origWord[k] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+// isTwoCharPureTruncation 拦截把较长词首尾纯截断 2 字符的锚定误改
+// （如 efficiently→ficiently、mmwave→wave、below→low、another→other）；
+// 保留 1 字符去噪真修（如 emay→may、esuch→such、hdemonstrate→demonstrate）。
+func isTwoCharPureTruncation(wLower, candLower string) bool {
+	return len(wLower)-len(candLower) == 2 &&
+		(strings.HasPrefix(wLower, candLower) || strings.HasSuffix(wLower, candLower))
+}
+
+// isMathOrAffixGlue 拦截 PDF 文本层把紧邻公式角标/前缀粘到正文词上的污染：
+//   - 若源词已在词表中，纯加 1–2 字符非屈折前后缀一律拦截（如 true→trueo、lim→limn/limt、Item→Itemj、div→krdiv）；
+//   - 若源词紧邻冻结公式占位符且所加 1–2 字符在对应侧公式中出现，即使源词不在词表亦拦截（如 li $m_r$→limr）。
+func isMathOrAffixGlue(text string, loc []int, protect map[string]string, wLower, candLower string, wInVocab bool) bool {
+	diff := len(candLower) - len(wLower)
+	if diff != 1 && diff != 2 {
+		return false
+	}
+	isPrefix := strings.HasSuffix(candLower, wLower)
+	isSuffix := strings.HasPrefix(candLower, wLower)
+	if !isPrefix && !isSuffix {
+		return false
+	}
+	added := ""
+	if isSuffix {
+		added = candLower[len(wLower):]
+	} else {
+		added = candLower[:diff]
+	}
+	if wInVocab {
+		if isSuffix && (added == "s" || added == "es" || added == "ed" || added == "d") {
+			return false
+		}
+		return true
+	}
+	if len(protect) == 0 {
+		return false
+	}
+	if isSuffix && adjacentFormulaHasLetters(text, loc[1], +1, protect, added) {
+		return true
+	}
+	if isPrefix && adjacentFormulaHasLetters(text, loc[0], -1, protect, added) {
+		return true
+	}
+	return false
+}
+
+var latexCmdNameRe = regexp.MustCompile(`\\[A-Za-z]+`)
+
+// adjacentFormulaHasLetters 检查位置 pos 紧邻侧（dir=+1 向右，dir=-1 向左）的冻结公式
+// 剥离 LaTeX 命令名（如 \frac、\infty）后的边界变量字母是否以 letters 开头（右侧）或结尾（左侧）。
+func adjacentFormulaHasLetters(text string, pos, dir int, protect map[string]string, letters string) bool {
+	var key string
+	if dir > 0 {
+		p := pos
+		for p < len(text) && p-pos <= 4 && (text[p] == ' ' || text[p] == '\t' || text[p] == '(' || text[p] == '_' || text[p] == '-') {
+			p++
+		}
+		if p < len(text) && text[p] == 0 {
+			end := strings.IndexByte(text[p+1:], 0)
+			if end > 0 {
+				key = text[p : p+1+end+1]
+			}
+		} else if strings.HasPrefix(text[p:], "⟦:") {
+			if end := strings.Index(text[p:], "⟧"); end > 0 {
+				key = text[p : p+end+len("⟧")]
+			}
+		}
+	} else {
+		p := pos
+		for p > 0 && pos-p <= 4 && (text[p-1] == ' ' || text[p-1] == '\t' || text[p-1] == ')' || text[p-1] == '_' || text[p-1] == '-') {
+			p--
+		}
+		if p > 0 && text[p-1] == 0 {
+			start := strings.LastIndexByte(text[:p-1], 0)
+			if start >= 0 {
+				key = text[start:p]
+			}
+		} else if strings.HasSuffix(text[:p], "⟧") {
+			if start := strings.LastIndex(text[:p], "⟦:"); start >= 0 {
+				key = text[start:p]
+			}
+		}
+	}
+	if key == "" {
+		return false
+	}
+	raw, ok := protect[key]
+	if !ok || (!strings.Contains(raw, "$") && !strings.Contains(raw, `\(`) && !strings.Contains(raw, `\[`)) {
+		return false
+	}
+	// 先剥离 LaTeX 命令名（\frac/\infty/\alpha 等），仅保留公式中的裸变量字母
+	stripped := latexCmdNameRe.ReplaceAllString(raw, "")
+	var vars strings.Builder
+	for i := 0; i < len(stripped); i++ {
+		c := stripped[i]
+		if c >= 'a' && c <= 'z' {
+			vars.WriteByte(c)
+		} else if c >= 'A' && c <= 'Z' {
+			vars.WriteByte(c + ('a' - 'A'))
+		}
+	}
+	v := vars.String()
+	if dir > 0 {
+		return strings.HasPrefix(v, letters)
+	}
+	return strings.HasSuffix(v, letters)
+}
+
+func hasASCIIVowel(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'a', 'e', 'i', 'o', 'u', 'y', 'A', 'E', 'I', 'O', 'U', 'Y':
+			return true
+		}
+	}
+	return false
+}
+
 // concatSplitWord 检查小写词 w 是否唯一匹配原文分歧块中相邻 2 或 3 个 token 的拼接；
 // 按 token 字节长度切片 origWord 以保留各段原始大小写（如 nodesK→nodes K）。
+// 豁免 ≤2 字符短词（如 pf）与“单字母 + 无元音辅音簇”（保护无元音晶体学空间群如 Pbcm/Pnnm）。
 func concatSplitWord(origWord, w string, block []string) (string, bool) {
+	if len(w) <= 2 {
+		return "", false
+	}
 	found := ""
 	record := func(parts []string) bool {
+		if len(parts) == 2 && len(parts[0]) == 1 && !hasASCIIVowel(parts[1]) {
+			return false
+		}
 		if found == "" {
 			found = strings.Join(parts, " ")
 			return true

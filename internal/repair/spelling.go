@@ -39,13 +39,18 @@ func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bo
 		//      =effects）——MinerU 把 ﬀ 连字读成 "f " 时产生这种形态
 		//   无需原文 bigram 兜底：cur 若以独立词出现在原文，必在词表、
 		//   进不了本分支（合并只处理 cur ∉ 词表的碎片）
-		if i > 0 && isMergeableSep(text[locs[i-1][1]:locs[i][0]]) {
-			prev := lower[i-1]
-			prevFixed := out[i-1]
-			if prevFixed != "" && prevFixed != "\x00DEL\x00" {
-				prev = strings.ToLower(prevFixed)
+		if i > 0 && isMergeableSep(text[locs[i-1][1]:locs[i][0]]) && !isAllUpperToken(words[i]) {
+			// 回溯跳过已被前瞻或前序合并置为占位槽的词（每处占位槽均由可合并间隙向左并入），支持三段及以上断词单趟连续合并。
+			prevIdx := i - 1
+			for prevIdx > 0 && out[prevIdx] == "\x00DEL\x00" {
+				prevIdx--
 			}
-			if prevFixed != "\x00DEL\x00" {
+			if out[prevIdx] != "\x00DEL\x00" {
+				prev := lower[prevIdx]
+				prevFixed := out[prevIdx]
+				if prevFixed != "" {
+					prev = strings.ToLower(prevFixed)
+				}
 				_, prevIsWord := vocab[prev]
 				_, curIsWord := vocab[lower[i]]
 				if !curIsWord {
@@ -57,12 +62,18 @@ func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bo
 						}
 					}
 					if _, ok := vocab[join]; ok {
-						if !prevIsWord || isCommonSuffix(lower[i]) || len(lower[i]) >= 3 {
+						// 若前词已是 >4 字母的完整词表词，且后词不是常见词缀（如 "strictly coupled"），
+						// 禁止因词表中含断行连字符复合词而把两完整词硬并。
+						if !prevIsWord || isCommonSuffix(lower[i]) || (len(prev) <= 4 && len(lower[i]) >= 3) {
 							base := prevFixed
 							if base == "" {
-								base = words[i-1]
+								base = words[prevIdx]
 							}
-							out[i-1] = applyCase(base, join)
+							if strings.EqualFold(base+words[i], join) {
+								out[prevIdx] = base + words[i]
+							} else {
+								out[prevIdx] = applyCase(base, join)
+							}
 							out[i] = "\x00DEL\x00"
 							st.Merged++
 							continue
@@ -71,12 +82,46 @@ func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bo
 				}
 			}
 		}
-		// 2) 一词拆二（有原文二元组锚点时含末尾单大写变量粘连拆分，如 nodesK→nodes K）
+		// 1b) 向后 1-token 前瞻合并（Merge-before-Edit1）：
+		//   当当前词不在词表、且与下一词合并后构成词表词（含 ff 损伤补 f）时，优先合并，
+		//   避免左到右扫描先把前半段误改为 edit1 词而错失整词还原
+		//   （如 produc tion→production、reac tions→reactions、FastAt tention→FastAttention、
+		//   sub groups→subgroups）。同时拦截全大写后词（如 off SET→offSET）及长词表后词的误合并
+		//   （如 strictly coupled→strictlycoupled）。
+		if i+1 < len(words) && isMergeableSep(text[locs[i][1]:locs[i+1][0]]) && !isAllUpperToken(words[i+1]) {
+			join := lower[i] + lower[i+1]
+			ffRepair := false
+			if _, ok := vocab[join]; !ok && strings.HasSuffix(lower[i], "f") {
+				if _, ok := vocab[lower[i]+"f"+lower[i+1]]; ok {
+					join = lower[i] + "f" + lower[i+1]
+					ffRepair = true
+				}
+			}
+			if _, ok := vocab[join]; ok {
+				_, nextIsWord := vocab[lower[i+1]]
+				if !nextIsWord || ffRepair || isCommonSuffix(lower[i+1]) || (len(lower[i]) <= 4 && len(lower[i+1]) >= 3) {
+					if strings.EqualFold(words[i]+words[i+1], join) {
+						out[i] = words[i] + words[i+1]
+					} else {
+						out[i] = applyCase(words[i], join)
+					}
+					out[i+1] = "\x00DEL\x00"
+					st.Merged++
+					i++ // 已并入当前词，跳过下一词
+					continue
+				}
+			}
+		}
+		// 2) 一词拆二（在 Calibrate 完整路径下需原文二元组锚点 origPairs 防无锚误拆，
+		//   如 updates→up dates；单独 Markdown() 路径 origPairs==nil 保持兼容）。
 		if len(lower[i]) >= 5 {
 			for k := 2; k <= len(lower[i])-2; k++ {
 				a, b := lower[i][:k], lower[i][k:]
 				if _, ok := vocab[a]; ok {
 					if _, ok := vocab[b]; ok {
+						if origPairs != nil && !origPairs[a+"\x00"+b] {
+							continue
+						}
 						out[i] = applyCase(words[i], a+" "+b)
 						st.Split++
 						break
@@ -94,11 +139,13 @@ func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bo
 			continue
 		}
 		// 3) 编辑距离 ≤1 且候选唯一。≥3 字母才适用，且保护学科驼峰标识符
-		//    （PyTorch、mRNA）与全大写缩写（CRISPR、TLS）不被误改。
+		//    （PyTorch、mRNA）与全大写缩写（CRISPR、TLS）不被误改；
+		//    禁止 3 字母词盲改为 ≤3 字母词（如 sub→sum、sys→ss、par→per、rep→re），
+		//    同时保留 3→4 真实补字（如 hav→have）。
 		if len(lower[i]) >= 3 && !isProtectedIdentifier(words[i]) {
 			cands := edit1Candidates(lower[i], vocab)
-			if len(cands) == 1 && blockedTarget(cands[0]) {
-				cands = nil // 高频短词不做目标（如 off→of 的错修）
+			if len(cands) == 1 && (blockedTarget(cands[0]) || (len(lower[i]) < 4 && len(cands[0]) < 4) || (len(cands[0]) < len(lower[i]) && !hasASCIIVowel(cands[0]))) {
+				cands = nil // 高频短词、3→≤3 短词碰撞或删字落入无元音辅音簇（如空间群拆出的 bcm/nnm）不做盲改
 			}
 			switch len(cands) {
 			case 1:
@@ -239,6 +286,18 @@ func splitTrailingUpperVar(word string, vocab map[string]struct{}, origPairs map
 		return "", false
 	}
 	return prefix + " " + word[len(word)-1:], true
+}
+
+func isAllUpperToken(word string) bool {
+	if len(word) < 2 {
+		return false
+	}
+	for i := 0; i < len(word); i++ {
+		if word[i] < 'A' || word[i] > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // isProtectedIdentifier 保护跨学科专有标识符不被 edit1 误改：全大写缩写

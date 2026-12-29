@@ -74,7 +74,7 @@ func TestCalibrateInvariants(t *testing.T) {
 				t.Fatalf("幂等性破坏:\n  Pass1: %q\n  Pass2: %q", res1.Text, res2.Text)
 			}
 			if res2.Stats.Fixed+res2.Stats.Merged+res2.Stats.Split+res2.Stats.Ctx+
-				res2.Stats.Syms+res2.Stats.Tables+res2.Stats.Accents+res2.Stats.Ctrl+
+				res2.Stats.Syms+res2.Stats.Tables+res2.Stats.AlgoBlocks+res2.Stats.Accents+res2.Stats.Ctrl+
 				res2.Stats.Display+res2.Stats.SupSub+res2.Stats.MathFix != 0 {
 				t.Fatalf("Pass2 不应再触发任何修复计数: %+v", res2.Stats)
 			}

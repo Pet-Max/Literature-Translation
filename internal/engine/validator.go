@@ -39,8 +39,15 @@ var (
 	inlineCodeRe = regexp.MustCompile("`[^`\n]+`")
 	mdLinkURLRe  = regexp.MustCompile(`\]\([^)\n]+\)`)
 	bareURLRe    = regexp.MustCompile(`https?://\S+`)
-	// standaloneRefAuthorHeadRe 在无参考节上下文时识别段首作者引文条目形态（如 Surname, A. 或 A. Author, / A. Author and B. Author,）。
-	standaloneRefAuthorHeadRe = regexp.MustCompile(`^(?:\p{Lu}\p{L}+(?:-\p{Lu}?\p{L}+)*,\s+[A-Z]\.|[A-Z](?:\.?-[A-Z])?\.\s+(?:(?:de|del|della|di|du|la|le|van|von|der|den)\s+){0,2}\p{Lu}\p{L}+(?:,|\s+and\s+[A-Z]\.))`)
+	// 独立参考文献条目起始形态（无参考节上下文时使用，与独立出版证据配合判定）：
+	// 兼容方括号编号 [N]/[N.M]、序号 N.、Surname, A. / Harvard 无点缩写 / A. Author /
+	// 温哥华 Surname AB. / 全名作者（2 位及 3+ 位列表）/ 破折号续引 — 1981a. / — forthcoming.。
+	refBracketNumLineRe   = regexp.MustCompile(`^\[\d{1,3}(?:\.\d{1,3})?\]\s`)
+	refDotNumLineRe       = regexp.MustCompile(`^\d{1,3}\.\s`)
+	numberedCompoundVanc  = regexp.MustCompile(`^` + refPartPat + refSurnamePat + `\s+` + refSurnamePat + `\s+[A-Z]{1,3}\.`)
+	standaloneRefAuthorRe = regexp.MustCompile(`^(?:` + refPartPat + refSurnamePat + `,\s+(?:[A-Z]\.|[A-Z](?:\s+[A-Z]){0,2}(?:\s+` + refYearPat + `\b|,\s*|\s+(?:and|&)\s+\p{Lu})|\p{Lu}\p{Ll}+(?:[.,]|\s+(?:[A-Z]\.|(?:and|&)\s+\p{Lu}|\(` + refYearPat + `\)[.,:])))|[A-Z](?:\.?-[A-Z])?\.\s+` + refPartPat + refSurnamePat + `(?:,|\s+(?:and|&)\s+[A-Z]\.)|` + refPartPat + refSurnamePat + `\s+[A-Z]{1,3}(?:\.|,\s*(?:\p{Lu}|(?:de|del|della|di|du|la|le|van|von|der|den)\s+\p{Lu}|et\s+al\b))|\p{Lu}\p{Ll}+\s+` + refSurnamePat + `(?:,\s+\p{Lu}\p{Ll}+\s+` + refSurnamePat + `)*(?:,?\s+(?:and|&)\s+\p{Lu}\p{Ll}+\s+` + refSurnamePat + `)(?:\.|\s*\(` + refYearPat + `\)|,\s*` + refYearPat + `)|(?:—|–|-{2,3})\s*(?:` + refYearPat + `|forthcoming)\.)`)
+	// 非作者正文起首闸：拦截学术文档结构标签（Appendix A. / Table I. / Theorem II.）与句首过渡副词（However, / Specifically,）
+	nonAuthorProseLeadRe = regexp.MustCompile(`^(?:(?:Appendix|Table|Figure|Fig\.?|Section|Sec\.?|Theorem|Lemma|Proposition|Corollary|Definition|Remark|Example|Algorithm|Case|Step|Part|Chapter)\s+(?:[A-Z]|[IVX]{1,4})(?:[.:,\s]|$)|(?:However|Furthermore|Moreover|Therefore|Specifically|Notably|Interestingly|Alternatively|Consequently|Additionally|Finally|Similarly|Conversely|Meanwhile|Nevertheless|Nonetheless|Accordingly|Hence|Thus|Indeed|Overall|Importantly|Crucially|Specifically|Remarkably|Noticeably|Evidently|Clearly|Obviously|Notably),\s+)`)
 )
 
 // splitLines 按常见行分隔符分行（\r\n、\r、\n）。\r\n 算一次分行；
@@ -398,9 +405,39 @@ func countHan(s string) int {
 	return n
 }
 
+// hasStandalonePubSignal 检查独立引文条目中不依赖宽松作者头的出版证据
+// （带出版标点年份、Harvard 无点缩写年份、DOI/arXiv/PMID、双首字母作者或续引破折号），
+// 防止正文中偶发的“大写词+逗号/缩写”自证通过独立参考文献豁免。
+func hasStandalonePubSignal(s string) bool {
+	return refSectionYearRe.MatchString(s) ||
+		harvardAuthorYearRe.MatchString(s) ||
+		refSectionIdRe.MatchString(s) ||
+		authorInitialsRe.MatchString(s) ||
+		refContinuationDashRe.MatchString(s)
+}
+
+// isStandaloneRefEntry 判定单条（段或行）在无参考节上下文时是否构成独立参考文献条目。
+func isStandaloneRefEntry(s string) bool {
+	if loc := refBracketNumLineRe.FindStringIndex(s); loc != nil {
+		after := s[loc[1]:]
+		return hasStandalonePubSignal(after) || standaloneRefAuthorRe.MatchString(after)
+	}
+	if loc := refDotNumLineRe.FindStringIndex(s); loc != nil {
+		after := s[loc[1]:]
+		if refSectionIdRe.MatchString(after) || authorInitialsRe.MatchString(after) {
+			return true
+		}
+		return (standaloneRefAuthorRe.MatchString(after) || numberedCompoundVanc.MatchString(after)) && hasStandalonePubSignal(after)
+	}
+	if nonAuthorProseLeadRe.MatchString(s) {
+		return false
+	}
+	return standaloneRefAuthorRe.MatchString(s) && hasStandalonePubSignal(s)
+}
+
 // looksLikeStandaloneRefs 在无参考节上下文时保守判定整段是否为纯参考文献条目列表
-// （与仅限参考节内部使用的 looksLikeRefSectionBody 不同，要求每段/每行同时具备条目起始形态与引文特征），
-// 避免含 "(2020)" 或 "J. Smith" 等正常英文正文被误豁免。
+// （与仅限参考节内部使用的 looksLikeRefSectionBody 不同，要求每段/每行同时具备条目起始形态与独立出版证据），
+// 避免含 "(2020)"、"Using DTW,"、"TABLE I."、"3. (Bounded):" 等正常英文正文被误豁免。
 func looksLikeStandaloneRefs(text string) bool {
 	paras := blockSplitRe.Split(strings.TrimSpace(text), -1)
 	count := 0
@@ -419,14 +456,14 @@ func looksLikeStandaloneRefs(text string) bool {
 				if ln == "" {
 					continue
 				}
-				if !refSectionNumLineRe.MatchString(ln) || runeLen(ln) > refMaxRunes || !hasRefSectionFeature(ln) {
+				if runeLen(ln) > refMaxRunes || !isStandaloneRefEntry(ln) {
 					return false
 				}
 			}
 			count++
 			continue
 		}
-		if (!refSectionNumLineRe.MatchString(p) && !standaloneRefAuthorHeadRe.MatchString(p)) || !hasRefSectionFeature(p) {
+		if !isStandaloneRefEntry(p) {
 			return false
 		}
 		count++

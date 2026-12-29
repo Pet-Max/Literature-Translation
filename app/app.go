@@ -1262,9 +1262,12 @@ func (a *App) GetConfig() *config.Config { return a.cfg.Load().Clone() }
 // 内置规则一致）。
 func (a *App) IronRules() string { return pipeline.IronRules }
 
-// GeneralRules 「通用学术」预设的出厂规则文本：其余预设「恢复默认」
+// GeneralRules 「通用学术」预设的出厂规则文本：自定义预设「恢复本条默认」
 // 的还原源，也是新建预设的初始文案。
 func (a *App) GeneralRules() string { return config.GeneralRules }
+
+// StockRulePresets 返回全部 9 套出厂学科规则预设（供前端重置整套与按学科恢复单条默认共用）。
+func (a *App) StockRulePresets() []config.RulePreset { return config.StockRulePresets() }
 
 // PickFiles 打开原生多选文件对话框（PDF / MD）。取消或未选返回空切片。
 func (a *App) PickFiles() ([]string, error) {

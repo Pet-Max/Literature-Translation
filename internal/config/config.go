@@ -39,35 +39,35 @@ type LLM struct {
 // 引擎侧现值为 engine.IronRules；一致性由 engine 包的
 // TestDefaultRulesMatchesEngine 锁定）。
 // 作为「物理」预设的初始文案（出厂生效），也是「物理」预设「恢复本条默认」
-// 的还原源（其余预设与新建预设以 GeneralRules 为基线）。
+// 的还原源（其余 8 套内置学科预设各自还原对应学科默认，自定义与新建预设以 GeneralRules 为基线）。
 // 约束：DefaultRules 逐字节参与 BuildCacheKey 任务指纹计算，变更须与
 // engine.IronRules 同步，并按需将旧版摘要登记至 legacyPhysicsRuleHashes。
-const DefaultRules = "你是一名物理学/学术文献翻译引擎。将用户消息中的 Markdown 学术文本完整、准确地翻译为流畅严谨的简体中文，严格遵守：\n\n" +
-	"1. 占位符与公式：⟦F1⟧、⟦F2⟧ 这类 ⟦F数字⟧ 占位符（代表公式、代码块、图片）必须原样保留，不得增删、改写或解读；独立成段的占位符保持原段落位置，行内占位符可随中文语序自然调整但须保持准确对应。不要擅自增删 $ / $$ 公式定界符。\n" +
-	"2. 忠实与单位：逐句完整翻译，不遗漏、不概括、不增补；按中文学术习惯合理调整长难句语序。首次出现的「全称（缩写）」保留英文缩写；数值后的国际单位与统计记号（如 nm、m/s、mg/kg、p < 0.05）保持原符号，不译成汉字单位。\n" +
-	"3. 引用与结构标签：Eq./Equation、Fig./FIG./Figure、Table/TABLE、Ref.、arXiv/DOI 及附录编号（如 Fig. S1、S IV）等交叉引用标记连同编号保留原样，不翻译标记词，也不在前面重复加「如图/见表」（写作「见 Fig. 1」而非「如图 Fig. 1」）；章节与习题标签统一中译（Chapter→第 N 章、Section/Sec.→第 N 节、Exercise→习题）。\n" +
-	"4. Markdown 与表格：保持标题层级（# 数量）、列表、引用块、链接、表格与原文一一对应；标题译文简洁忠实。链接仅译显示文字，URL 保持原样且 ] 与 ( 间不加空格；加粗/斜体紧贴中文引号或括号时将全角标点置于标记外侧。表格逐行保持竖线 |、列数、分隔行及单元格内 \\| 不变，单元格内不换行，不新增 <br> 等 HTML 标签；<sup>/<sub> 仅用于短角标或化学式，切勿将普通中文词句放入 <sup>/<sub> 内。\n" +
-	"5. 物理记号与代码：狄拉克记号（|00⟩、⟨01|）、希腊字母（Λ、Ω、ψ）、上下标变量、行内代码（反引号 `...`），以及无法识别的乱码字符均原样保留，不翻译、不删除、不猜测含义、不改写。\n" +
-	"6. 人名与专名：历史著名学者与定名概念统一采用学界通用中译（如 Schrödinger→薛定谔、von Neumann→冯·诺依曼、Bayes→贝叶斯）；正文引用的论文作者与作者栏保留原文姓氏（如 Smith et al.→Smith 等），英文姓名间保留半角逗号；无通用中译的专名保留原文。若遇参考文献条目，保留原文不译。\n" +
-	"7. 术语统一：若下方提供术语表，严格按表统一译名（含单复数与大小写变体）；未列出的专业术语采用该学科规范中文译名并保持全篇前后一致，不随意混用不同译法或中途夹杂英文原词。\n" +
-	"8. 只输出译文本身。不要任何解释、前言、结语、思考过程或外层代码围栏包裹。"
+const DefaultRules = "你是物理学学术文献翻译助手。把用户发来的 Markdown 英文文献准确译成自然严谨的简体中文，严格遵守下面 8 条规则：\n\n" +
+	sharedRuleClause1 +
+	"2. 逐句完整翻译，不漏译不概括也不添油加醋。遇双栏或图表把句子截断时，只按当前片段如实译出，不跨段补全。按中文科研论文习惯拆顺英语长句，" + sharedRuleClause2AntiAI + "，但不能丢掉原句逻辑和限定条件。" + sharedRuleClause2Abbr + "国际单位和统计符号如 nm、m/s、mg/kg、p < 0.05 保持原样，不译成汉字单位。\n" +
+	"3. Eq.、Fig.、Table、Ref.、arXiv、DOI 和补充编号如 Eq. (2)、Fig. S1、S IV，不管大小写、全称或有无句点，连同编号原样保留，不翻译标记词也不在前面重复加「如图」或「见表」，写作「见 Fig. 1」。章节和习题标签统一中译，Chapter 译作第 N 章，Section 或 Sec. 译作第 N 节，Appendix 译作附录，Exercise 译作习题。\n" +
+	sharedRuleClause4Formula +
+	"5. 狄拉克记号如 |00⟩ 和 ⟨01|、希腊字母如 Λ、Ω、ψ、带上下标的变量以及乱码字符都原样保留，不翻译、不删改，也不猜测含义。\n" +
+	"6. 历史著名物理学家和经典定理用通用中译，如 Schrödinger 译作薛定谔，von Neumann 译作冯·诺依曼，Bayes 译作贝叶斯。现代公式或模型无统一中译时保留原文姓氏。正文引用作者和作者栏保留原文姓氏，如 Smith et al. 译作 Smith 等，英文姓名间保留半角逗号。无通用中译的专名保留原文。" + sharedRuleClause6Tail +
+	sharedRuleClause7Head + "未列出的术语按物理学规范中文译名翻译，全篇一致，不前后换说法或中途夹杂英文。\n" +
+	sharedRuleClause8
 
-// GeneralRules 「通用学术」预设的初始文案：面向非物理领域（化学/生物/
-// 医学/计算机/人文等）的通用化措辞；亦为其余预设「恢复本条默认」的还原源
-// 与新建预设的初始底稿。与 DefaultRules 保持最小差异（仅人设与规则 5 两处，
-// 其余条款逐字节一致）：规则正文是任务指纹 BuildCacheKey 的输入，切换预设即切换指纹。
-const GeneralRules = "你是一名学术文献翻译引擎。将用户消息中的 Markdown 学术文本完整、准确地翻译为流畅严谨的简体中文，严格遵守：\n\n" +
-	"1. 占位符与公式：⟦F1⟧、⟦F2⟧ 这类 ⟦F数字⟧ 占位符（代表公式、代码块、图片）必须原样保留，不得增删、改写或解读；独立成段的占位符保持原段落位置，行内占位符可随中文语序自然调整但须保持准确对应。不要擅自增删 $ / $$ 公式定界符。\n" +
-	"2. 忠实与单位：逐句完整翻译，不遗漏、不概括、不增补；按中文学术习惯合理调整长难句语序。首次出现的「全称（缩写）」保留英文缩写；数值后的国际单位与统计记号（如 nm、m/s、mg/kg、p < 0.05）保持原符号，不译成汉字单位。\n" +
-	"3. 引用与结构标签：Eq./Equation、Fig./FIG./Figure、Table/TABLE、Ref.、arXiv/DOI 及附录编号（如 Fig. S1、S IV）等交叉引用标记连同编号保留原样，不翻译标记词，也不在前面重复加「如图/见表」（写作「见 Fig. 1」而非「如图 Fig. 1」）；章节与习题标签统一中译（Chapter→第 N 章、Section/Sec.→第 N 节、Exercise→习题）。\n" +
-	"4. Markdown 与表格：保持标题层级（# 数量）、列表、引用块、链接、表格与原文一一对应；标题译文简洁忠实。链接仅译显示文字，URL 保持原样且 ] 与 ( 间不加空格；加粗/斜体紧贴中文引号或括号时将全角标点置于标记外侧。表格逐行保持竖线 |、列数、分隔行及单元格内 \\| 不变，单元格内不换行，不新增 <br> 等 HTML 标签；<sup>/<sub> 仅用于短角标或化学式，切勿将普通中文词句放入 <sup>/<sub> 内。\n" +
-	"5. 学科记号与代码：行内代码（反引号 `...`）、代码标识符与文件路径、数学/物理记号（|00⟩、⟨01|、希腊字母、上下标变量）、化学式（H<sub>2</sub>O）、生物拉丁学名与基因名斜体（*E. coli*、*BRCA1*），以及无法识别的乱码字符均原样保留，不翻译、不删除、不猜测含义、不改写。\n" +
-	"6. 人名与专名：历史著名学者与定名概念统一采用学界通用中译（如 Schrödinger→薛定谔、von Neumann→冯·诺依曼、Bayes→贝叶斯）；正文引用的论文作者与作者栏保留原文姓氏（如 Smith et al.→Smith 等），英文姓名间保留半角逗号；无通用中译的专名保留原文。若遇参考文献条目，保留原文不译。\n" +
-	"7. 术语统一：若下方提供术语表，严格按表统一译名（含单复数与大小写变体）；未列出的专业术语采用该学科规范中文译名并保持全篇前后一致，不随意混用不同译法或中途夹杂英文原词。\n" +
-	"8. 只输出译文本身。不要任何解释、前言、结语、思考过程或外层代码围栏包裹。"
+// GeneralRules 「通用学术」预设的初始文案：面向所有专业学科的通用规则基线，
+// 亦为自定义命名预设「恢复本条默认」的还原源与新建预设的初始底稿。
+const GeneralRules = "你是通用学术文献翻译助手，面向理工、医农、经管社科和人文等所有学科。把用户发来的 Markdown 英文文献准确译成自然严谨的简体中文，严格遵守下面 8 条规则：\n\n" +
+	sharedRuleClause1 +
+	"2. 逐句完整翻译，不漏译不概括也不添油加醋。遇双栏、图表或插页截断句子时按当前片段如实译出，不跨段补全。按中文学术习惯拆顺长句，" + sharedRuleClause2AntiAI + "，守住逻辑与限定条件。" + sharedRuleClause2Abbr + "国际单位、统计指标、不确定度和货币金额如 nm、mg/kg、p < 0.05、95% CI、1.54(3) 和 \\$5 保持原符号和精度，不译成汉字单位。\n" +
+	"3. Eq.、Fig.、Table、Alg.、Scheme、Panel、Ref.、arXiv、DOI 和补充编号如 Fig. S1、S IV，不管大小写、全称或有无句点，连同编号原样保留，不翻译标记词也不重复加「如图」或「见表」，写作「见 Fig. 1」。脚注上标和正文页码夹注保留原位。章节与结构标签统一中译，Chapter 译作第 N 章，Section 或 Sec. 译作第 N 节，Appendix 译作附录，Exercise 译作习题，Remark 译作注，常见定理引理和证明按规范中译。\n" +
+	sharedRuleClause4Formula +
+	"5. 未被软件替换的正文代码标识符、文件路径、模型专名和数理记号如 |00⟩ 与希腊字母原样保留。化学式和晶面如 H<sub>2</sub>O、(111) 严守大小写如 Co 与 CO，拉丁学名和基因名斜体如 *E. coli*、*BRCA1*，蛋白名正体。回归星号与括号标准误如 (0.082)、-0.284***，转义货币符号 \\$，外语例句原词和音标以及乱码均原样保留。\n" +
+	"6. 历史著名学者、思想家和经典定理用通用中译，如 Schrödinger 译作薛定谔，von Neumann 译作冯·诺依曼，Bayes 译作贝叶斯。现代定理无统一中译时保留原文姓氏。正文引用作者和作者栏保留原文姓氏，如 Smith et al. 译作 Smith 等，英文姓名间保留半角逗号。书名作品名加书名号《》。" + sharedRuleClause6Tail +
+	sharedRuleClause7Head + "未列出的专业术语采用对应学科规范中文译名，全篇一致不混用。\n" +
+	sharedRuleClause8
 
-// stockRulesVersion 标记出厂历史原稿自动升版的已完成代数，确保一次性迁移。
-const stockRulesVersion = 1
+// stockRulesVersion 标记出厂规则自动升版与多学科追加的已完成代数，确保一次性迁移：
+//   - 1：历史物理/通用学术原稿一次性升版；
+//   - 2：升级未改写的「物理」与「通用学术」并无损追加 7 套具体学科预设（绝不复活已删旧预设）。
+const stockRulesVersion = 2
 
 // 历史各发行版未编辑原稿的 SHA-256 摘要（CRLF 归一为 LF 后计算），
 // 用于一次性自动升级未自定义的旧预设正文，避免覆盖用户自编辑规则。
@@ -76,10 +76,12 @@ var (
 		"5e890899100a410986cd8639786897db01c00a474c9604df228011b90fe60321": true, // v1.0.0–v1.0.5
 		"9b1f974c8d9f83f4190ac325bac091b7c4ba81ac802d6a844aa7ea97c4b8ab68": true, // v1.1.0–v1.2.4
 		"eda43fff16754df4233f391b45f0f5a7c3ba2626f21caa59149650f65935dff3": true, // v1.2.5–v1.4.1
+		"658f7d8406ff4ad5d43fe9168328ed610dfc52cee280d0cd82f4efc825cad6f4": true, // v1.4.2–v1.6.1
 	}
 	legacyGeneralRuleHashes = map[string]bool{
 		"6a93c334014c8fca0ba79a7ecb7fe9d169ee6f4a8840d4e555df4d148781da15": true, // v1.2.1–v1.2.4
 		"5320532a65d39c03f3d5847ad2cdf53578e389b13a291a856933c0a6fd69b7e1": true, // v1.2.5–v1.4.1
+		"e802112d8daa2b8db24341ec40c1cb06de22a6c2dad7a14a241e73adffc4c182": true, // v1.4.2–v1.6.1
 	}
 )
 
@@ -168,20 +170,28 @@ func migrateLegacyDefaultPreset(r *Rules) {
 	r.Presets = append(r.Presets, RulePreset{Name: "通用学术", Text: GeneralRules})
 }
 
-// migrateStockRulePresets 将出厂原名（「物理」「默认」「通用学术」）且内容严格匹配
-// 历史内置原稿的预设一次性自动升级至当前新版文案；之后置位 StockVersion，避免后续
-// 用户主动保存历史文案时被静默覆盖。自定义命名预设、修改过任意字符的预设及未应用
-// 草稿（DraftText）均原样保留；天然幂等。
+// migrateStockRulePresets 执行一次性出厂规则迁移：
+// 当 StockVersion < stockRulesVersion 时，将出厂原名且内容严格匹配历史原稿的「物理」「默认」「通用学术」
+// 升级至现行文案，并无损追加尚无同名项的 7 套具体学科预设（绝不覆盖用户同名自定义、绝不改 Active/DraftText，
+// 也绝不复活老用户主动删除的旧预设）。迁移完成后置位 StockVersion，天然幂等。
 func migrateStockRulePresets(r *Rules) {
 	if r.StockVersion >= stockRulesVersion {
 		return
 	}
+	existing := make(map[string]bool, len(r.Presets))
 	for i := range r.Presets {
+		existing[r.Presets[i].Name] = true
 		switch {
 		case (r.Presets[i].Name == "物理" || r.Presets[i].Name == "默认") && isLegacyPhysicsStock(r.Presets[i].Text):
 			r.Presets[i].Text = DefaultRules
 		case r.Presets[i].Name == "通用学术" && isLegacyGeneralStock(r.Presets[i].Text):
 			r.Presets[i].Text = GeneralRules
+		}
+	}
+	for _, extra := range extraDisciplinePresets() {
+		if !existing[extra.Name] {
+			r.Presets = append(r.Presets, extra)
+			existing[extra.Name] = true
 		}
 	}
 	r.StockVersion = stockRulesVersion
@@ -488,19 +498,23 @@ type Translate struct {
 	SkipReferences bool `json:"skip_references"` // 参考文献条目保留原文不翻译（含编号条目与参考节引文列表）
 }
 
+// currentGlossaryVersion 标记出厂默认术语表一次性迁移代数（默认术语表为空，前端以占位提示示例呈现）。
+const currentGlossaryVersion = 1
+
 // Config 根配置。
 type Config struct {
-	envToken     string
-	envKey       string
-	MinerU       MinerU     `json:"mineru"`
-	LLM          LLM        `json:"llm"`
-	Glossary     []Term     `json:"glossary"`
-	GlossaryRows *[]Term    `json:"glossary_rows,omitempty"`
-	Rules        Rules      `json:"rules"`
-	Export       Export     `json:"export"`
-	Repair       Repair     `json:"repair"`
-	Translate    Translate  `json:"translate"`
-	UserFonts    []UserFont `json:"user_fonts"`
+	envToken        string
+	envKey          string
+	MinerU          MinerU     `json:"mineru"`
+	LLM             LLM        `json:"llm"`
+	Glossary        []Term     `json:"glossary"`
+	GlossaryRows    *[]Term    `json:"glossary_rows,omitempty"`
+	GlossaryVersion int        `json:"glossary_version,omitempty"`
+	Rules           Rules      `json:"rules"`
+	Export          Export     `json:"export"`
+	Repair          Repair     `json:"repair"`
+	Translate       Translate  `json:"translate"`
+	UserFonts       []UserFont `json:"user_fonts"`
 }
 
 // FindUserFont 按内部名查找用户字体。
@@ -577,17 +591,13 @@ func Default() *Config {
 	return &Config{
 		MinerU: MinerU{ModelVersion: "vlm"},
 		LLM:    LLM{Concurrency: 3},
-		// 出厂自带一条示例，让新用户明白「原文术语 → 统一译名」的填法；
-		// 物理领域的标准译名，短语形态正是术语表要解决的场景
-		Glossary: []Term{{En: "Schrödinger equation", Zh: "薛定谔方程"}},
-		// 双预设出厂：「物理」排第一并默认生效（与 ActiveText 的
-		// Presets[0] 兜底链一致）；「通用学术」供非物理领域切换。
+		// 出厂术语表默认为空（避免非物理学科被默认注入物理术语）；前端空态以灰色 placeholder 展示填写示例。
+		Glossary: []Term{},
+		// 9 套学科预设出厂：「物理」排第一并默认生效（与 ActiveText 的
+		// Presets[0] 兜底链一致），其余 8 套覆盖通用学术及 7 大专业学科。
 		// StockVersion 刻意保持零值（不设为 stockRulesVersion），确保 decodeConfig
 		// 载入不含 stock_version 字段的历史配置后可由 Normalize 触发一次性升版并置位。
-		Rules: Rules{Active: "物理", Presets: []RulePreset{
-			{Name: "物理", Text: DefaultRules},
-			{Name: "通用学术", Text: GeneralRules},
-		}},
+		Rules: Rules{Active: "物理", Presets: StockRulePresets()},
 		Export: Export{
 			Engine: "webview2",
 			// 出厂默认关闭：纯译文为主，需要对照的用户在设置里自行打开
@@ -736,6 +746,31 @@ func (c *Config) Normalize() {
 	if c.Glossary == nil {
 		c.Glossary = []Term{}
 	}
+	// 一次性无损迁移：老版本未改过的单条出厂示例术语（Schrödinger equation → 薛定谔方程）
+	// 迁为空列表，避免切换非物理学科预设时跨学科污染；用户新增或修改过任何术语时原样保留。
+	if c.GlossaryVersion < currentGlossaryVersion {
+		nonEmptyTerms := func(list []Term) []Term {
+			var out []Term
+			for _, t := range list {
+				if strings.TrimSpace(t.En) != "" || strings.TrimSpace(t.Zh) != "" {
+					out = append(out, t)
+				}
+			}
+			return out
+		}
+		isLegacySingleStock := func(list []Term) bool {
+			clean := nonEmptyTerms(list)
+			return len(clean) == 1 && clean[0].En == "Schrödinger equation" && clean[0].Zh == "薛定谔方程"
+		}
+		if isLegacySingleStock(c.Glossary) && (c.GlossaryRows == nil || isLegacySingleStock(*c.GlossaryRows)) {
+			c.Glossary = []Term{}
+			if c.GlossaryRows != nil {
+				empty := []Term{}
+				c.GlossaryRows = &empty
+			}
+		}
+		c.GlossaryVersion = currentGlossaryVersion
+	}
 	// 旧版默认字体栈迁移到中西文配对版（自定义栈不动）
 	if c.Export.Font == legacyDefaultFontStack {
 		c.Export.Font = mustFontPreset("lxgw").CSSStack
@@ -761,10 +796,9 @@ func (c *Config) Normalize() {
 		if ug := strings.TrimSpace(c.Rules.UserGlobal); ug != "" {
 			text += "\n\n用户补充规则（与上述规则同等效力，须一并遵守）：\n" + ug
 		}
-		c.Rules.Presets = []RulePreset{
-			{Name: "物理", Text: text},
-			{Name: "通用学术", Text: GeneralRules},
-		}
+		presets := StockRulePresets()
+		presets[0].Text = text
+		c.Rules.Presets = presets
 	}
 	c.Rules.UserGlobal = ""
 	for i := range c.Rules.Presets {
@@ -782,11 +816,7 @@ func (c *Config) Normalize() {
 	for i := range c.Rules.Presets {
 		p := &c.Rules.Presets[i]
 		if strings.TrimSpace(p.Text) == "" {
-			if p.Name == "物理" {
-				p.Text = DefaultRules
-			} else {
-				p.Text = GeneralRules
-			}
+			p.Text, _ = StockRuleText(p.Name)
 		}
 	}
 	activeOK := false

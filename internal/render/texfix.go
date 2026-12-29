@@ -40,6 +40,16 @@ var texSynonymCmds = map[string]string{
 	"displaylimits": "limits",
 }
 
+// 仅在活动数学模式（!inText）下生效的替换：
+// - \textless/\textgreater：KaTeX 0.16.22 仅在文本模式支持，数学模式裸用必报错；
+// - \mathbbm/\mathds：bbm/dsfont 常用黑板粗体宏，等价映射到双引擎支持的 \mathbb。
+var texMathOnlyReplace = map[string]string{
+	"textless":    "<",
+	"textgreater": ">",
+	"mathbbm":     `\mathbb`,
+	"mathds":      `\mathbb`,
+}
+
 // 数学模式内语义空转的命令：不携带字形内容，剥除零视觉损失
 // （KaTeX 均未实现，裸用必抛 ParseError）。
 var texNullCmds = map[string]bool{
@@ -451,12 +461,14 @@ func (f *texFixer) fix(tex string) string {
 	return out
 }
 
-// sanitizeTex 清洗主入口。三步流水：命令级改写 → 多 \tag 收敛 →
-// 结构配对修补（编辑列表统一应用）；迭代至不动点以消除级联暴露（如 \end&{} → \end{} → ""），保证单次调用即幂等。
+// sanitizeTex 清洗主入口。五步流水：命令级改写 → 文本模式上标补 $ → 兼容环境等价归一 →
+// 多 \tag 收敛 → 结构配对修补（编辑列表统一应用）；迭代至不动点以消除级联暴露（如 \end&{} → \end{} → ""），保证单次调用即幂等。
 func sanitizeTex(tex string) (string, TexFixStats) {
 	stats := TexFixStats{}
 	for pass := 0; pass < 64; pass++ {
 		next := rewriteKnownCmds(tex, stats)
+		next = wrapTextSuperscripts(next, stats)
+		next = normalizeCompatEnvs(next, stats)
 		next = deduplicateTags(next, stats)
 		next = fixStructure(next, stats)
 		if next == tex {
@@ -467,18 +479,204 @@ func sanitizeTex(tex string) (string, TexFixStats) {
 	return tex, stats
 }
 
-// rewriteKnownCmds 基于词法器应用同义映射与空转命令剥除，跳过 \\、% 注释、\verb、原样参数及 \TextOrMath 未生效分支。
+// wrapTextSuperscripts 在文本模式（\text{...} 等）下，仅为明确带花括号指数的上标 X^{Y}
+// 补齐行内数学定界符 $X^{Y}$。严格不触碰含下划线 _ 的标识符（如 \text{model_v1}），
+// 并跳过 \ce/\pu/\SI/\tag 等原生或化学参数组与宏定义公式。
+func wrapTextSuperscripts(tex string, stats TexFixStats) string {
+	if !strings.ContainsRune(tex, '^') || !strings.ContainsRune(tex, '\\') {
+		return tex
+	}
+	toks := scanTexTokens(tex)
+	if hasMacroDef(tex, toks) {
+		return tex
+	}
+	var edits []texEdit
+	walkTeXModes(tex, toks, func(tk texTok, inText bool, _ int) int {
+		if tk.kind == tokCmd {
+			argCount := 0
+			switch tex[tk.s+1 : tk.e] {
+			case "ce", "pu", "si", "unit", "num", "ang", "tag", "label", "ref", "eqref",
+				"url", "includegraphics":
+				argCount = 1
+			case "SI", "qty", "href", "htmlClass", "htmlId", "htmlStyle", "htmlData":
+				argCount = 2
+			case "SIrange", "qtyrange":
+				argCount = 3
+			}
+			if argCount > 0 {
+				pos := skipSpaceAndComments(tex, tk.e)
+				if pos < len(tex) && tex[pos] == '*' {
+					pos = skipSpaceAndComments(tex, pos+1)
+				}
+				if pos < len(tex) && tex[pos] == '[' {
+					if endOpt := skipOptionalBracket(tex, pos); endOpt > pos {
+						pos = skipSpaceAndComments(tex, endOpt)
+					}
+				}
+				end := pos
+				for a := 0; a < argCount; a++ {
+					j := skipSpaceAndComments(tex, end)
+					e := matchBrace(tex, j)
+					if e <= j {
+						break
+					}
+					end = e
+				}
+				if end > pos {
+					return end
+				}
+				return 0
+			}
+			return 0
+		}
+		if !inText {
+			return 0
+		}
+		if tk.kind != tokOther || tex[tk.s:tk.e] != "^" {
+			return 0
+		}
+		j := tk.e
+		for j < len(tex) && (tex[j] == ' ' || tex[j] == '\t') {
+			j++
+		}
+		if j >= len(tex) || tex[j] != '{' {
+			return 0
+		}
+		supEnd := matchBrace(tex, j)
+		if supEnd < 0 {
+			return 0
+		}
+		supInner := tex[j+1 : supEnd-1]
+		if strings.TrimSpace(supInner) == "" || !safeTextSupInner(supInner) {
+			return supEnd
+		}
+		k := supEnd
+		for k < len(tex) && (tex[k] == ' ' || tex[k] == '\t') {
+			k++
+		}
+		if k < len(tex) && (tex[k] == '^' || tex[k] == '_') {
+			return supEnd
+		}
+		p := tk.s
+		hadGap := false
+		for p > 0 && (tex[p-1] == ' ' || tex[p-1] == '\t') {
+			p--
+			hadGap = true
+		}
+		if p > 0 && tex[p-1] == '}' {
+			// 基底为花括号组时可能本身是 A_{i} 或复杂分组，保守跳过以免误拆。
+			return supEnd
+		}
+		q := p
+		for q > 0 && isASCIIAlnumByte(tex[q-1]) {
+			q--
+		}
+		if q > 0 && (tex[q-1] == '_' || tex[q-1] == '^' || tex[q-1] == '\\') {
+			return supEnd
+		}
+		if hadGap {
+			if q == p {
+				q = tk.s
+			} else {
+				base := tex[q:p]
+				if len(base) > 1 && !allASCIIDigits(base) {
+					q = tk.s
+				}
+			}
+		}
+		if len(edits) > 0 && q <= edits[len(edits)-1].e {
+			prev := &edits[len(edits)-1]
+			if q == prev.e {
+				prev.e = supEnd
+				prev.r = "$" + tex[prev.s:supEnd] + "$"
+				stats["文本模式上标补 $"]++
+				return supEnd
+			}
+			return supEnd
+		}
+		edits = append(edits, texEdit{q, supEnd, "$" + tex[q:supEnd] + "$"})
+		stats["文本模式上标补 $"]++
+		return supEnd
+	})
+	if len(edits) == 0 {
+		return tex
+	}
+	return applyTexEdits(tex, edits)
+}
+
+func safeTextSupInner(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '$', '_', '\n', '\r', '%', '&':
+			return false
+		case '\\':
+			if i+1 < len(s) && (s[i+1] == '(' || s[i+1] == ')' || s[i+1] == '[' || s[i+1] == ']') {
+				return false
+			}
+			for _, kw := range []string{"verb", "TextOrMath", "begin", "end", "text"} {
+				if strings.HasPrefix(s[i+1:], kw) {
+					n := i + 1 + len(kw)
+					if n >= len(s) || !isASCIILetterByte(s[n]) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+func isASCIIAlnumByte(b byte) bool {
+	return isASCIILetterByte(b) || (b >= '0' && b <= '9')
+}
+
+func allASCIIDigits(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// rewriteKnownCmds 基于词法器应用同义映射、数学模式比较/黑板宏与 \prescript 等价清洗及空转命令剥除，
+// 跳过 \\、% 注释、\verb、原样参数及 \TextOrMath 未生效分支。
 func rewriteKnownCmds(tex string, stats TexFixStats) string {
 	if !strings.ContainsRune(tex, '\\') {
 		return tex
 	}
 	toks := scanTexTokens(tex)
+	if hasMacroDef(tex, toks) {
+		return tex
+	}
 	var edits []texEdit
-	walkActiveTexTokens(tex, toks, func(tk texTok) int {
+	walkTeXModes(tex, toks, func(tk texTok, inText bool, _ int) int {
 		if tk.kind != tokCmd {
 			return 0
 		}
 		name := tex[tk.s+1 : tk.e]
+		if !inText {
+			if name == "prescript" {
+				if rep, end, ok := expandPrescript(tex, tk.e); ok {
+					stats["展开 \\prescript"]++
+					edits = append(edits, texEdit{tk.s, end, rep})
+					return end
+				}
+				return 0
+			}
+			if name == "boldsymbol" || name == "bm" {
+				if rep, end, ok := wrapNestedBoldFontArg(tex, name, tk.e); ok {
+					stats["补齐 \\"+name+" 内嵌字体花括号"]++
+					edits = append(edits, texEdit{tk.s, end, rep})
+					return end
+				}
+			}
+			if rep, ok := texMathOnlyReplace[name]; ok {
+				stats["数学模式 \\"+name+"→"+rep]++
+				edits = append(edits, texEdit{tk.s, tk.e, rep})
+				return 0
+			}
+		}
 		if rep, ok := texSynonymCmds[name]; ok {
 			stats["映射 \\"+name+"→\\"+rep]++
 			edits = append(edits, texEdit{tk.s, tk.e, `\` + rep})
@@ -487,6 +685,278 @@ func rewriteKnownCmds(tex string, stats TexFixStats) string {
 			edits = append(edits, texEdit{tk.s, tk.e, ""})
 		}
 		return 0
+	})
+	if len(edits) == 0 {
+		return tex
+	}
+	return applyTexEdits(tex, edits)
+}
+
+// expandPrescript 仅在 3 个平衡花括号参数齐全时将 \prescript{sup}{sub}{base}
+// 展开为双引擎一致支持的 {}^{sup}_{sub}{base}；参数残缺时保守不动。
+func expandPrescript(tex string, afterCmd int) (string, int, bool) {
+	j1 := skipSpaceAndComments(tex, afterCmd)
+	if j1 >= len(tex) || tex[j1] != '{' {
+		return "", 0, false
+	}
+	e1 := matchBrace(tex, j1)
+	if e1 < 0 {
+		return "", 0, false
+	}
+	j2 := skipSpaceAndComments(tex, e1)
+	if j2 >= len(tex) || tex[j2] != '{' {
+		return "", 0, false
+	}
+	e2 := matchBrace(tex, j2)
+	if e2 < 0 {
+		return "", 0, false
+	}
+	j3 := skipSpaceAndComments(tex, e2)
+	if j3 >= len(tex) || tex[j3] != '{' {
+		return "", 0, false
+	}
+	e3 := matchBrace(tex, j3)
+	if e3 < 0 {
+		return "", 0, false
+	}
+	sup := trimPrescriptArg(tex[j1+1 : e1-1])
+	sub := trimPrescriptArg(tex[j2+1 : e2-1])
+	base := tex[j3+1 : e3-1]
+	var b strings.Builder
+	if sup != "" || sub != "" {
+		b.WriteString("{}")
+		if sup != "" {
+			b.WriteString("^{" + sup + "}")
+		}
+		if sub != "" {
+			b.WriteString("_{" + sub + "}")
+		}
+	}
+	b.WriteString("{" + base + "}")
+	return b.String(), e3, true
+}
+
+// trimPrescriptArg 去除参数首尾空白；若有效内容含未转义 % 注释且原本以换行结尾，保留末尾换行，
+// 防止展开后的闭括号 } 被注释行吞掉。
+func trimPrescriptArg(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if hasUnescapedComment(trimmed) && strings.ContainsAny(raw[strings.LastIndex(raw, trimmed)+len(trimmed):], "\r\n") {
+		return trimmed + "\n"
+	}
+	return trimmed
+}
+
+func hasUnescapedComment(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+			continue
+		}
+		if s[i] == '%' {
+			return true
+		}
+	}
+	return false
+}
+
+func skipOptionalBracket(tex string, pos int) int {
+	if pos >= len(tex) || tex[pos] != '[' {
+		return pos
+	}
+	depth := 0
+	for i := pos; i < len(tex); i++ {
+		if tex[i] == '\\' {
+			i++
+			continue
+		}
+		switch tex[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+		}
+	}
+	return pos
+}
+
+// wrapNestedBoldFontArg 在活动数学模式下把缺外层花括号的双层粗体字体修饰
+// （如 \boldsymbol \mathcal{W}、\bm \mathbb{E}）规整为 \boldsymbol{\mathcal{W}}，
+// 仅在紧随的字体命令自带完整平衡花括号参数时触发，避免猜测残缺语法。
+func wrapNestedBoldFontArg(tex, boldCmd string, afterCmd int) (string, int, bool) {
+	j := skipSpaceAndComments(tex, afterCmd)
+	if j >= len(tex) || tex[j] != '\\' {
+		return "", 0, false
+	}
+	k := j + 1
+	for k < len(tex) && isASCIILetterByte(tex[k]) {
+		k++
+	}
+	inner := tex[j+1 : k]
+	switch inner {
+	case "mathcal", "mathbb", "mathrm", "mathbf", "mathsf", "mathfrak", "mathscr",
+		"mathit", "mathtt", "text", "textrm", "textbf", "textit":
+	default:
+		return "", 0, false
+	}
+	argStart := skipSpaceAndComments(tex, k)
+	if argStart >= len(tex) {
+		return "", 0, false
+	}
+	if tex[argStart] == '{' {
+		argEnd := matchBrace(tex, argStart)
+		if argEnd < 0 {
+			return "", 0, false
+		}
+		return `\` + boldCmd + `{` + tex[j:argEnd] + `}`, argEnd, true
+	}
+	if isASCIILetterByte(tex[argStart]) && (argStart+1 >= len(tex) || !isASCIILetterByte(tex[argStart+1])) {
+		argEnd := argStart + 1
+		return `\` + boldCmd + `{\` + inner + `{` + tex[argStart:argEnd] + `}}`, argEnd, true
+	}
+	return "", 0, false
+}
+
+// normalizeCompatEnvs 仅对 KaTeX 0.16.22 不原生支持但存在唯一等价映射的环境做安全归一：
+//   - flalign / flalign* → align / align*（配对完整时）
+//   - multline* → gather*（配对完整且本层不含 & 时）
+//   - multline → 若含顶层显式 \tag 则映射为 gather*；否则映射为 gather 并在非末行补 \nonumber，
+//     保持 multline 整块仅产生单个方程编号的语义（配对完整且本层不含 & 时）
+//
+// 不猜测 eqnarray（3 列语义不同）与 subequations（子编号语义）。
+func normalizeCompatEnvs(tex string, stats TexFixStats) string {
+	if !strings.Contains(tex, "multline") && !strings.Contains(tex, "flalign") {
+		return tex
+	}
+	toks := scanTexTokens(tex)
+	if hasMacroDef(tex, toks) {
+		return tex
+	}
+	type multRowBreak struct {
+		pos      int
+		hasNoNum bool
+	}
+	type envOpen struct {
+		name           string
+		target         string
+		openStart      int
+		openEnd        int
+		openDepth      int
+		hasAmp         bool
+		hasExplicitTag bool
+		curRowNoNum    bool
+		rowBreaks      []multRowBreak
+	}
+	var stack []envOpen
+	var edits []texEdit
+	walkTeXModes(tex, toks, func(tk texTok, inText bool, depth int) int {
+		if inText {
+			return 0
+		}
+		if tk.kind == tokAmp {
+			if len(stack) > 0 {
+				stack[len(stack)-1].hasAmp = true
+			}
+			return 0
+		}
+		if tk.kind == tokCtrlSym && tex[tk.s:tk.e] == `\\` {
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if top.name == "multline" && depth == top.openDepth {
+					top.rowBreaks = append(top.rowBreaks, multRowBreak{pos: tk.s, hasNoNum: top.curRowNoNum})
+					top.curRowNoNum = false
+				}
+			}
+			return 0
+		}
+		if tk.kind != tokCmd {
+			return 0
+		}
+		cmd := tex[tk.s+1 : tk.e]
+		if len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.name == "multline" && depth == top.openDepth {
+				switch cmd {
+				case "cr", "newline":
+					top.rowBreaks = append(top.rowBreaks, multRowBreak{pos: tk.s, hasNoNum: top.curRowNoNum})
+					top.curRowNoNum = false
+					return 0
+				case "nonumber", "notag":
+					top.curRowNoNum = true
+					return 0
+				case "tag":
+					top.hasExplicitTag = true
+					return 0
+				}
+			}
+		}
+		if cmd != "begin" && cmd != "end" {
+			return 0
+		}
+		j := skipSpaceAndComments(tex, tk.e)
+		if j >= len(tex) || tex[j] != '{' {
+			return 0
+		}
+		e := matchBrace(tex, j)
+		if e < 0 {
+			return 0
+		}
+		envName := strings.TrimSpace(tex[j+1 : e-1])
+		if cmd == "begin" {
+			target := ""
+			switch envName {
+			case "flalign":
+				target = "align"
+			case "flalign*":
+				target = "align*"
+			case "multline":
+				target = "gather"
+			case "multline*":
+				target = "gather*"
+			}
+			stack = append(stack, envOpen{name: envName, target: target, openStart: tk.s, openEnd: e, openDepth: depth})
+			return e
+		}
+		if len(stack) == 0 {
+			return e
+		}
+		top := stack[len(stack)-1]
+		if top.name != envName {
+			return e
+		}
+		stack = stack[:len(stack)-1]
+		if top.target != "" {
+			if (top.name == "multline" || top.name == "multline*") && top.hasAmp {
+				return e
+			}
+			target := top.target
+			if top.name == "multline" {
+				if top.hasExplicitTag {
+					target = "gather*"
+				} else {
+					for _, br := range top.rowBreaks {
+						if !br.hasNoNum {
+							ins := ` \nonumber `
+							if br.pos > 0 && (tex[br.pos-1] == ' ' || tex[br.pos-1] == '\t' || tex[br.pos-1] == '\n') {
+								ins = `\nonumber `
+							}
+							edits = append(edits, texEdit{br.pos, br.pos, ins})
+						}
+					}
+				}
+			}
+			edits = append(edits,
+				texEdit{top.openStart, top.openEnd, `\begin{` + target + `}`},
+				texEdit{tk.s, e, `\end{` + target + `}`},
+			)
+			stats["映射环境 {"+top.name+"}→{"+target+"}"]++
+		}
+		return e
 	})
 	if len(edits) == 0 {
 		return tex
@@ -642,7 +1112,7 @@ func fixStructure(tex string, stats TexFixStats) string {
 					flushScopeLefts(&scopes[len(scopes)-1])
 					scopes = scopes[:len(scopes)-1]
 				}
-			case "begin", "end":
+			case "begin", "end", "qend":
 				j := skipSpaceAndComments(tex, tk.e)
 				if j >= len(tex) || tex[j] != '{' {
 					return 0
@@ -665,17 +1135,28 @@ func fixStructure(tex string, stats TexFixStats) string {
 					}
 				}
 				if envIdx < 0 {
+					if name == "qend" {
+						// 无匹配的未闭合 \begin{env} 时，保守不动 \qend{...}
+						return 0
+					}
 					edits = append(edits, texEdit{tk.s, e, ""})
 					stats["孤立 \\end 剥除"]++
 					return e
 				}
+				topName := scopes[envIdx].name
+				if name == "qend" && envName != topName {
+					// \qend 仅在闭合栈顶同名 \begin{env} 时视为 \end OCR 误识
+					return 0
+				}
 				for k := len(scopes) - 1; k >= envIdx; k-- {
 					flushScopeLefts(&scopes[k])
 				}
-				topName := scopes[envIdx].name
 				scopes = scopes[:envIdx]
 				envDepth--
-				if envName != topName {
+				if name == "qend" {
+					edits = append(edits, texEdit{tk.s, e, `\end{` + topName + `}`})
+					stats["OCR \\qend→\\end 修复"]++
+				} else if envName != topName {
 					edits = append(edits, texEdit{tk.s, e, `\end{` + topName + `}`})
 					stats["环境名对齐 \\end"]++
 				}
@@ -749,6 +1230,164 @@ func applyTexEdits(tex string, edits []texEdit) string {
 // isASCIILetterByte 判断字节是否为 ASCII 英文字母（用于识别可能拼接为命令的边界）。
 func isASCIILetterByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// HasResidualFormulaDamage 基于 TeX 词法与文本/数学模式识别，检查活动数学区内是否仍残留
+// 空分式、截断控制词、孤立/非法数学定界符、连写重复上下标、未闭合环境或失衡花括号，以及 U+FFFD。
+// 会跳过宏定义公式、\verb、% 注释、\text 等文本参数（含合法同组内嵌 \(...\)）及 \label/\ref/\url/\href 等原样参数。
+func HasResidualFormulaDamage(tex string) bool {
+	if tex == "" {
+		return false
+	}
+	if strings.ContainsRune(tex, '\uFFFD') {
+		return true
+	}
+	toks := scanTexTokens(tex)
+	if hasMacroDef(tex, toks) {
+		return false
+	}
+	depth := 0
+	for _, tk := range toks {
+		switch tk.kind {
+		case tokLBrace:
+			depth++
+		case tokRBrace:
+			depth--
+			if depth < 0 {
+				return true
+			}
+		case tokCmd:
+			switch tex[tk.s+1 : tk.e] {
+			case "bgroup":
+				depth++
+			case "egroup":
+				depth--
+				if depth < 0 {
+					return true
+				}
+			}
+		}
+	}
+	if depth != 0 {
+		return true
+	}
+
+	var envStack []string
+	braceIDs := []int{0}
+	nextBraceID := 0
+	var parenStack []int
+	damaged := false
+	walkTeXModes(tex, toks, func(tk texTok, inText bool, _ int) int {
+		if damaged {
+			return len(tex)
+		}
+		if tk.kind == tokComment || tk.kind == tokVerb || tk.kind == tokSpace {
+			return 0
+		}
+		switch tk.kind {
+		case tokLBrace:
+			nextBraceID++
+			braceIDs = append(braceIDs, nextBraceID)
+			return 0
+		case tokRBrace:
+			if len(braceIDs) > 1 {
+				braceIDs = braceIDs[:len(braceIDs)-1]
+			}
+			return 0
+		case tokCtrlSym:
+			curGroup := braceIDs[len(braceIDs)-1]
+			switch tex[tk.s:tk.e] {
+			case `\(`:
+				parenStack = append(parenStack, curGroup)
+			case `\)`:
+				// 合法 \(...\) 必须在文本模式内开启并在同一花括号组内闭合（闭合后 walkTeXModes 恢复 inText=true）。
+				if !inText || len(parenStack) == 0 || parenStack[len(parenStack)-1] != curGroup {
+					damaged = true
+					return len(tex)
+				}
+				parenStack = parenStack[:len(parenStack)-1]
+			}
+			return 0
+		}
+		if inText {
+			return 0
+		}
+		switch tk.kind {
+		case tokCmd:
+			name := tex[tk.s+1 : tk.e]
+			switch name {
+			case "q", "equivq":
+				damaged = true
+				return len(tex)
+			case "frac", "dfrac", "tfrac":
+				j1 := skipSpaceAndComments(tex, tk.e)
+				if j1 < len(tex) && tex[j1] == '{' {
+					if e1 := matchBrace(tex, j1); e1 > j1 && strings.TrimSpace(tex[j1+1:e1-1]) == "" {
+						j2 := skipSpaceAndComments(tex, e1)
+						if j2 < len(tex) && tex[j2] == '{' {
+							if e2 := matchBrace(tex, j2); e2 > j2 && strings.TrimSpace(tex[j2+1:e2-1]) == "" {
+								damaged = true
+								return len(tex)
+							}
+						}
+					}
+				}
+			case "begin", "end":
+				j := skipSpaceAndComments(tex, tk.e)
+				if j < len(tex) && tex[j] == '{' {
+					if e := matchBrace(tex, j); e > j {
+						envName := strings.TrimSpace(tex[j+1 : e-1])
+						if name == "begin" {
+							envStack = append(envStack, envName)
+						} else if len(envStack) == 0 || envStack[len(envStack)-1] != envName {
+							damaged = true
+							return len(tex)
+						} else {
+							envStack = envStack[:len(envStack)-1]
+						}
+						return e
+					}
+				}
+			case "label", "ref", "eqref":
+				j := skipSpaceAndComments(tex, tk.e)
+				if j < len(tex) && tex[j] == '*' {
+					j = skipSpaceAndComments(tex, j+1)
+				}
+				if j < len(tex) && tex[j] == '{' {
+					if e := matchBrace(tex, j); e > j {
+						return e
+					}
+				}
+			}
+		case tokOther:
+			ch := tex[tk.s:tk.e]
+			if ch == "_" || ch == "^" {
+				argStart := skipSpaceAndComments(tex, tk.e)
+				if argStart >= len(tex) {
+					return 0
+				}
+				var argEnd int
+				if tex[argStart] == '{' {
+					argEnd = matchBrace(tex, argStart)
+				} else if tex[argStart] == '\\' {
+					_, next, _ := repair.ReadTeXCtrlWord(tex, argStart)
+					argEnd = next
+				} else {
+					_, sz := utf8.DecodeRuneInString(tex[argStart:])
+					argEnd = argStart + sz
+				}
+				if argEnd > argStart {
+					afterArg := skipSpaceAndComments(tex, argEnd)
+					if afterArg < len(tex) && tex[afterArg:afterArg+1] == ch {
+						damaged = true
+						return len(tex)
+					}
+				}
+			}
+		}
+		return 0
+	})
+	return damaged || len(parenStack) > 0 || len(envStack) > 0
 }
 
 // isStructuralTok 判断候选定界符是否为自身带结构语义的控制 token（避免被 \left/\right 吞并）。

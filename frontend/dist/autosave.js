@@ -386,12 +386,21 @@ function bindAutosave() {
       el.addEventListener("blur", () => update(true));
     } else el.addEventListener("change", () => update(true));
   }
-  $("g-add").addEventListener("click", () => { CFG.glossary.push({en:"",zh:""}); renderGlossary(); saveGlossary(); });
+  $("g-add").addEventListener("click", () => {
+    const idx = CFG.glossary.length;
+    CFG.glossary.push({en:"",zh:""});
+    renderGlossary();
+    saveGlossary();
+    document.querySelector(`#glossary-box input[data-gi="${idx}"][data-gk="en"]`)?.focus();
+  });
   // 恢复默认：后端已落盘，本地同步状态并挂撤销（误操作可一键还原自定义术语）
   $("g-reset").addEventListener("click", async () => {
     // 只统计两端填全的行（与后端下发引擎的过滤一致），空行视为草稿不计入
     const n = (CFG.glossary || []).filter((g) => g.en.trim() && g.zh.trim()).length;
-    if ((await showModal({icon:"warn", title:"恢复默认术语表？", body:`将清除当前 ${n} 条术语，还原为默认示例。术语表变化会使任务指纹改变，进行中任务的断点随之失效。`, buttons:[{label:"取消",kind:"ghost"},{label:"恢复默认",kind:"danger"}]})) !== 1) return;
+    const body = n > 0
+      ? `将清除当前 ${n} 条术语，恢复为默认空术语表。术语表变化会使任务指纹改变，进行中任务的断点随之失效。`
+      : "将清除当前未填完的草稿行，恢复为默认空术语表。";
+    if ((await showModal({icon:"warn", title:"恢复默认术语表？", body, buttons:[{label:"取消",kind:"ghost"},{label:"恢复默认",kind:"danger"}]})) !== 1) return;
     const prev = copySettings(CFG.glossary);
     try {
       const saved = await App.ResetGlossaryToDefault();
@@ -614,8 +623,9 @@ async function checkConfigRecovery() {
   const panel = $("config-recovery");
   panel.hidden = state.ready;
   $("config-recovery-message").textContent = state.message || "";
-  for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button:not(.info-tip, #btn-fetch-models)')) el.disabled = settingsRecoveryBlocked;
+  for (const el of document.querySelectorAll('.set-card[data-section] input,.set-card[data-section] textarea,.set-card[data-section] select,.set-card[data-section] button:not(.info-tip, #btn-fetch-models, [data-gexample="1"] .g-del)')) el.disabled = settingsRecoveryBlocked;
   if (typeof syncTwoColumnForEngine === "function") syncTwoColumnForEngine();
+  if (typeof syncGlossaryResetBtn === "function") syncGlossaryResetBtn();
   syncRuleControls();
   modelPicker.setRecoveryBlocked(settingsRecoveryBlocked);
   panel.querySelector('[data-recover="restore_backup"]').disabled = !state.has_backup;

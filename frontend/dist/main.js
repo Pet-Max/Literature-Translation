@@ -1059,6 +1059,12 @@ async function loadSettings(config = null) {
   syncEnBgRow();
   DEFAULT_RULES_TEXT = await App.IronRules();
   GENERAL_RULES_TEXT = await App.GeneralRules();
+  if (typeof App.StockRulePresets === "function") {
+    try {
+      const stock = await App.StockRulePresets();
+      if (Array.isArray(stock) && stock.length) STOCK_RULE_PRESETS = stock;
+    } catch {}
+  }
   await loadFontSection();
   refreshTypstEngineHint();
   renderGlossary();
@@ -1066,23 +1072,49 @@ async function loadSettings(config = null) {
   syncOverflowFields();
 }
 
+function syncGlossaryResetBtn() {
+  const btn = $("g-reset");
+  if (!btn) return;
+  if (settingsRecoveryBlocked) {
+    btn.disabled = true;
+    return;
+  }
+  const list = CFG.glossary || [];
+  if (list.length === 0) {
+    btn.disabled = true;
+    btn.title = "当前已是默认空术语表";
+    return;
+  }
+  App.DefaultGlossary().then((def) => {
+    if (settingsRecoveryBlocked) {
+      btn.disabled = true;
+      return;
+    }
+    const cur = CFG.glossary || [];
+    const same = cur.length === def.length && def.every((d, i) => cur[i] && cur[i].en === d.en && cur[i].zh === d.zh);
+    btn.disabled = same;
+    btn.title = same ? "当前已是默认空术语表" : "清除全部术语，恢复为默认空术语表";
+  }).catch(() => {});
+}
+
 function renderGlossary() {
-  const rows = (CFG.glossary || []).map(
-    (g, i) => `<div class="g-row">
-      <input data-gi="${i}" data-gk="en" value="${escAttr(g.en)}">
-      <input class="zh" data-gi="${i}" data-gk="zh" value="${escAttr(g.zh)}">
+  const cur = CFG.glossary || [];
+  // 空表时渲染带 placeholder 的示例占位行；任意单元格输入非空内容后自动转正为正式术语行。
+  const rows = cur.length > 0
+    ? cur.map(
+      (g, i) => `<div class="g-row">
+      <input data-gi="${i}" data-gk="en" value="${escAttr(g.en)}" placeholder="原文术语">
+      <input class="zh" data-gi="${i}" data-gk="zh" value="${escAttr(g.zh)}" placeholder="统一译名">
       <button class="g-del" data-gdel="${i}" aria-label="删除">✕</button></div>`
-  ).join("");
+    ).join("")
+    : `<div class="g-row" data-gexample="1">
+      <input data-gi="0" data-gk="en" value="" placeholder="例如：Schrödinger equation">
+      <input class="zh" data-gi="0" data-gk="zh" value="" placeholder="例如：薛定谔方程">
+      <button class="g-del" data-gdel="0" aria-label="删除" disabled style="visibility:hidden">✕</button></div>`;
   $("glossary-box").innerHTML =
     `<div class="g-row head"><span>原文术语</span><span>统一译名</span><span></span></div>` + rows;
   bindGlossary();
-  // 恢复默认按钮：与出厂示例完全一致时置灰，防「点了没变化」的错觉
-  App.DefaultGlossary().then((def) => {
-    const cur = CFG.glossary || [];
-    const same = cur.length === def.length && def.every((d, i) => cur[i] && cur[i].en === d.en && cur[i].zh === d.zh);
-    const btn = $("g-reset");
-    if (btn) { btn.disabled = same; btn.title = same ? "当前已是默认术语表" : "清除全部术语，还原为出厂示例"; }
-  }).catch(() => {});
+  syncGlossaryResetBtn();
 }
 
 function bindGlossary() {
@@ -1090,10 +1122,21 @@ function bindGlossary() {
     const update = (delay) => {
       if (settingsComposing.has(inp)) return;
       const i = +inp.dataset.gi, k = inp.dataset.gk;
-      if (CFG.glossary[i]) {
-        CFG.glossary[i][k] = inp.value;
-        saveGlossary(delay);
+      if (!CFG.glossary) CFG.glossary = [];
+      if (!CFG.glossary[i]) {
+        if (!inp.value) return;
+        CFG.glossary[i] = { en: "", zh: "" };
+        const row = inp.closest(".g-row");
+        if (row) {
+          delete row.dataset.gexample;
+          const del = row.querySelector("[data-gdel]");
+          if (del) { del.disabled = false; del.style.visibility = ""; }
+        }
+        const resetBtn = $("g-reset");
+        if (resetBtn) { resetBtn.disabled = false; resetBtn.title = "清除全部术语，恢复为默认空术语表"; }
       }
+      CFG.glossary[i][k] = inp.value;
+      saveGlossary(delay);
     };
     inp.addEventListener("compositionstart", () => settingsComposing.add(inp));
     inp.addEventListener("compositionend", () => { settingsComposing.delete(inp); update(600); });
@@ -1293,10 +1336,12 @@ function bindSwatches() {
 }
 
 let DEFAULT_RULES_TEXT = ""; // 「物理」出厂文案（App.IronRules）
-let GENERAL_RULES_TEXT = ""; // 「通用学术」出厂文案：非物理预设「恢复本条默认」的还原源、新建预设的初始底稿
+let GENERAL_RULES_TEXT = ""; // 「通用学术」出厂文案：自定义预设「恢复本条默认」的还原源、新建预设的初始底稿
+let STOCK_RULE_PRESETS = []; // 全部 9 套出厂学科预设（App.StockRulePresets 单一真相源）
 const RULES_MAX = 4000;
 let ruleOpen = -1;       // 展开中的预设下标，-1 = 全部折叠
 let ruleEditing = false; // 展开中的卡是否处于编辑态
+let rulesExpanded = false; // 临时视图态：默认折叠只展示 2 套，不写盘
 // 显式规则写入期间锁定规则区，启动和退出也要等待这次写入。
 let ruleWritePending = false;
 let lastRuleWrite = null;
@@ -1304,10 +1349,63 @@ let ruleRenderDeferred = false;
 const canWriteRules = () => settingsReady && !settingsRecoveryBlocked && !ruleWritePending;
 
 function defaultRulePresets() {
-  return {active: "物理", presets: [
-    {name: "物理", text: DEFAULT_RULES_TEXT},
-    {name: "通用学术", text: GENERAL_RULES_TEXT},
-  ]};
+  const list = STOCK_RULE_PRESETS.length
+    ? STOCK_RULE_PRESETS.map(p => ({name: p.name, text: p.text}))
+    : [
+      {name: "物理", text: DEFAULT_RULES_TEXT},
+      {name: "通用学术", text: GENERAL_RULES_TEXT},
+    ];
+  return {active: list[0]?.name || "物理", presets: list};
+}
+
+// 计算当前应展示的预设真实下标列表：默认折叠仅展示 2 套（生效项在第 3–N 套时展示「生效中 + 通用学术」）。
+function visibleRuleIndices(ps) {
+  if (rulesExpanded || ps.length <= 2) return ps.map((_, i) => i);
+  let activeIdx = ps.findIndex(p => p.name === CFG.rules?.active);
+  if (activeIdx < 0) activeIdx = 0;
+  if (activeIdx <= 1) return [0, 1];
+  const genIdx = ps.findIndex(p => p.name === "通用学术");
+  const second = (genIdx >= 0 && genIdx !== activeIdx) ? genIdx : 0;
+  return [activeIdx, second];
+}
+
+function syncRuleToggleBtn() {
+  const btn = $("btn-rule-toggle");
+  if (!btn) return;
+  const ps = presets();
+  if (ps.length <= 2) {
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  if (rulesExpanded) {
+    btn.textContent = "收起显示";
+    btn.setAttribute("aria-expanded", "true");
+    return;
+  }
+  const vis = new Set(visibleRuleIndices(ps));
+  let hiddenDrafts = 0;
+  for (let i = 0; i < ps.length; i++) {
+    if (!vis.has(i) && ps[i].draft_text !== undefined) hiddenDrafts++;
+  }
+  btn.textContent = hiddenDrafts > 0
+    ? `展开全部预设（共 ${ps.length} 套 · ${hiddenDrafts} 项有草稿）`
+    : `展开全部预设（共 ${ps.length} 套）`;
+  btn.setAttribute("aria-expanded", "false");
+}
+
+function toggleRulesExpanded() {
+  if (rulesExpanded) {
+    rulesExpanded = false;
+    const vis = visibleRuleIndices(presets());
+    if (ruleOpen >= 0 && !vis.includes(ruleOpen)) {
+      ruleOpen = -1;
+      ruleEditing = false;
+    }
+  } else {
+    rulesExpanded = true;
+  }
+  renderRules();
 }
 
 function syncRuleControls() {
@@ -1318,6 +1416,9 @@ function syncRuleControls() {
       return p.name === name && p.text === text && p.draft_text === undefined;
     });
   const blocked = !canWriteRules();
+  const toggleBtn = $("btn-rule-toggle");
+  if (toggleBtn) toggleBtn.disabled = ruleWritePending;
+  syncRuleToggleBtn();
   $("btn-rule-add").disabled = blocked;
   $("btn-rule-reset").disabled = blocked || !rules || isDefault;
   const list = $("rule-list"), undo = $("undo-rules");
@@ -1352,7 +1453,12 @@ function renderRules() {
   const ps = presets();
   if (!CFG.rules.active && ps.length) CFG.rules.active = ps[0].name;
   if (ruleOpen >= ps.length) ruleOpen = -1;
-  $("rule-list").innerHTML = ps.map((p, i) => ruleCardHTML(p, i)).join("");
+  const vis = visibleRuleIndices(ps);
+  if (ruleOpen >= 0 && !vis.includes(ruleOpen)) {
+    ruleOpen = -1;
+    ruleEditing = false;
+  }
+  $("rule-list").innerHTML = vis.map((i) => ruleCardHTML(ps[i], i)).join("");
   syncRuleControls();
   const ta = document.querySelector("#rule-list [data-rtext]");
   if (ta) updateRuleCount(ta);
@@ -1377,6 +1483,14 @@ function updateRuleView(next) {
   if (!changed) return;
   ruleOpen = next.presets.findIndex(p => p.name === openName);
   if (ruleOpen < 0) ruleEditing = false;
+  if (!rulesExpanded && ruleOpen >= 0 && !visibleRuleIndices(next.presets).includes(ruleOpen)) {
+    if (ruleEditing || rename) rulesExpanded = true;
+    else { ruleOpen = -1; ruleEditing = false; }
+  }
+  if (!rulesExpanded && rename?.name) {
+    const renameIdx = next.presets.findIndex(p => p.name === rename.name);
+    if (renameIdx >= 0 && !visibleRuleIndices(next.presets).includes(renameIdx)) rulesExpanded = true;
+  }
   if (composing) {
     if (!ruleRenderDeferred) {
       ruleRenderDeferred = true;
@@ -1388,6 +1502,10 @@ function updateRuleView(next) {
         const openIdx = CFG.rules.presets.findIndex(p => p.name === openName);
         if (openIdx >= 0) ruleOpen = openIdx;
         else { ruleOpen = -1; ruleEditing = false; }
+        if (!rulesExpanded && targetName) {
+          const tIdx = CFG.rules.presets.findIndex(p => p.name === targetName);
+          if (tIdx >= 0 && !visibleRuleIndices(CFG.rules.presets).includes(tIdx)) rulesExpanded = true;
+        }
         if (active.matches(".prename")) active.dataset.rebuilding = "1";
         renderRules();
         if (targetName) {
@@ -1462,6 +1580,7 @@ function ruleCardHTML(p, i) {
 
 // bindRulesStatic 用事件委托绑 #rule-list（卡片随渲染重建，容器只绑一次）。
 function bindRulesStatic() {
+  $("btn-rule-toggle")?.addEventListener("click", toggleRulesExpanded);
   $("btn-rule-add").addEventListener("click", addRulePreset);
   $("btn-rule-reset").addEventListener("click", resetRulePresets);
   const list = $("rule-list");
@@ -1593,12 +1712,19 @@ async function applyRulePreset(i) {
   document.querySelector(`[data-rrow="${index}"]`)?.focus();
 }
 
-// 按预设当前名称选用还原正文：「物理」使用物理规则，其他名称使用通用学术规则。
+// 按预设当前名称选用还原正文：9 套内置学科名各自还原为本学科出厂规则，自定义命名还原为「通用学术」。
 function restoreSourceFor(name) {
+  const stock = STOCK_RULE_PRESETS.find(p => p.name === name);
+  if (stock) {
+    return {
+      text: stock.text,
+      tip: `还原为「${stock.name}」出厂规则`,
+    };
+  }
   const physics = name === "物理";
   return {
     text: physics ? DEFAULT_RULES_TEXT : GENERAL_RULES_TEXT,
-    tip: physics ? "还原为物理出厂规则" : "还原为通用学术出厂规则",
+    tip: physics ? "还原为「物理」出厂规则" : "还原为「通用学术」出厂规则",
   };
 }
 
@@ -1645,22 +1771,26 @@ async function restoreRuleDraft(i) {
   document.querySelector(`[data-redit="${ruleOpen}"]`)?.focus();
 }
 
+// 重置为内置学科预设列表并激活首项（写入列表直接取自 defaultRulePresets，与弹框计数同源）。
 async function resetRulePresets() {
+  const defaults = defaultRulePresets();
+  const stockCount = defaults.presets.length;
   const choice = await showModal({
     icon: "warn",
     title: "恢复默认预设？",
-    body: "将还原为内置的「物理」和「通用学术」，并启用「物理」。自建预设将被清除。",
+    body: `将还原为内置的 ${stockCount} 套学科预设，并启用「${esc(defaults.active)}」。自建预设将被清除。`,
     buttons: [{label: "取消", kind: "ghost"}, {label: "确认", kind: "danger"}],
     focusIndex: 0,
   });
   if (choice !== 1) return;
-  try { await withRuleWrite(() => commitRuleSettings(() => ({patch:defaultRulePresets()}))); }
+  try { await withRuleWrite(() => commitRuleSettings(() => ({patch:defaults}))); }
   catch (e) {
     await showModal({icon: "warn", title: "无法恢复默认预设", body: `当前预设和草稿已保留。<br>${esc(formatError(e))}`});
     return;
   }
   ruleOpen = -1;
   ruleEditing = false;
+  rulesExpanded = false;
   $("undo-rules")?.remove();
   renderRules();
 }
@@ -1728,6 +1858,10 @@ async function deleteRulePreset(i) {
       rulePendingRenames.set(removed.name, removedOrigin);
     }
     if (oldActive === removed.name) CFG.rules.active = removed.name;
+    const restoredIdx = presets().findIndex(p => p.name === removed.name);
+    if (!rulesExpanded && restoredIdx >= 0 && !visibleRuleIndices(presets()).includes(restoredIdx)) {
+      rulesExpanded = true;
+    }
     renderRules(); saveRulesDraft();
   });
   syncRuleControls();
@@ -1741,6 +1875,7 @@ function addRulePreset() {
   while (names.has(`预设${n}`)) n++;
   // 新建以「通用学术」为底稿：普适基线，与「恢复本条默认」的兜底源一致
   ps.push({ name: `预设${n}`, text: GENERAL_RULES_TEXT });
+  rulesExpanded = true;
   ruleEditing = true;
   ruleOpen = ps.length - 1;
   renderRules(); saveRulesDraft();
@@ -2742,7 +2877,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     await loadSettings();
     initSettingsBaseline();
     await checkConfigRecovery();
-    settingsReady = !settingsRecoveryBlocked; syncRuleControls();
+    settingsReady = !settingsRecoveryBlocked; syncRuleControls(); syncGlossaryResetBtn();
     if (App.FrontendReady) await App.FrontendReady();
     renderQueue();
     const tail = await App.GetLogTail();

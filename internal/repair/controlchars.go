@@ -14,7 +14,7 @@ import (
 // 按 PDF 文本层锚定还原：OT1 编码里 \x03=Λ、\x08=Φ 等（"three-level Λ
 // system" 在 MD 里是 "three-level \x03 system"）。取损伤处前后各 2 个词
 // 在原文中定位间隙字符；间隙是字母则回填，原文该处为空则删除；无法锚定的
-// NUL (U+0000) 直接清除（防破坏内部哨兵），其余无法锚定的控制码保持原样并记录。
+// 控制码一律剥除并记录警告，防止 NUL 或脏控制码残留污染下游流程。
 func fixControlChars(md, orig string, st *Stats) string {
 	ctrlRe := regexp.MustCompile(`[\x00-\x08\x0b\x0c\x0e-\x1f]`)
 	locs := ctrlRe.FindAllStringIndex(md, -1)
@@ -47,9 +47,16 @@ func fixControlChars(md, orig string, st *Stats) string {
 			// NUL 字节在任何 Markdown 中都不合法，且会破坏 freeze 的 \x00 哨兵
 			repls = append(repls, repl{l[0], l[1], "",
 				"控制码 U+0000 清除（无法锚定，防 NUL 泄漏）"})
+		case md[l[0]] == '\x0b' || md[l[0]] == '\x0c' || (md[l[0]] >= '\x1c' && md[l[0]] <= '\x1f'):
+			// 垂直制表/换页/分隔符仅为版式控制符，无法锚定时直接清除（如 <sup>\x0c1,2</sup>）
+			repls = append(repls, repl{l[0], l[1], "",
+				fmt.Sprintf("控制码 U+%04X 清除（版式/分隔控制符）", md[l[0]])})
 		default:
-			st.detail(fmt.Sprintf("跳过: 控制码 U+%04X（原文锚 %v|%v 命中 %d 处）",
-				md[l[0]], before, after, n))
+			// 其余无法唯一锚定的 C0 控制字节同样非法于 Markdown/XML/Typst，
+			// 清空字节本身（绝不注入 [?] 破坏句意）并保留疑缺符号诊断以供核对原 PDF。
+			repls = append(repls, repl{l[0], l[1], "",
+				fmt.Sprintf("控制码 U+%04X 清除（无法唯一锚定，疑有 PDF 字符映射缺失，锚 %v|%v 命中 %d 处）",
+					md[l[0]], before, after, n)})
 		}
 	}
 	for i := len(repls) - 1; i >= 0; i-- {

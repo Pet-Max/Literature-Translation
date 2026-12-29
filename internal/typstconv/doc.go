@@ -334,7 +334,20 @@ func (c *docCtx) preamble(docTitle string) string {
 	if len(families) == 0 {
 		families = []string{"Times New Roman", "SimSun"}
 	}
-	fontTuple := typstStringTuple(families)
+	textFamilies := append([]string(nil), families...)
+	for _, fallbackFam := range []string{"New Computer Modern Math", "DejaVu Sans Mono"} {
+		found := false
+		for _, fam := range textFamilies {
+			if fam == fallbackFam {
+				found = true
+				break
+			}
+		}
+		if !found {
+			textFamilies = append(textFamilies, fallbackFam)
+		}
+	}
+	fontTuple := typstStringTuple(textFamilies)
 	mathFamilies := append([]string{"New Computer Modern Math"}, families...)
 	mathTuple := typstStringTuple(mathFamilies)
 
@@ -419,13 +432,31 @@ func (c *docCtx) preamble(docTitle string) string {
     }
   })
 }
+// #fitcode 对超宽代码块先等比缩小至 7.5pt；若仍溢出则按最宽不可折断词项再缩容，
+// 避免单个长标识符冲出边距或让多字节 UTF-8 短词误判最宽词宽。
 #let fitcode(body) = context {
   let base = 9.9pt
   layout(avail => {
     set text(font: ("Consolas", "DejaVu Sans Mono"), size: base)
     let innerw = avail.width - 22pt
     let w = measure(body).width
-    let fs = if w > innerw and innerw > 0pt { base * (innerw / w) } else { base }
+    let fs = base
+    if innerw <= 0pt {
+      fs = 0pt
+    } else if w > innerw {
+      let singlefs = base * (innerw / w)
+      if singlefs >= 7.5pt {
+        fs = singlefs
+      } else {
+        let seen = (:)
+        for ln in body.text.split("\n") { for t in ln.split(regex("[\s\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}]+")) { if t != "" and t not in seen { seen.insert(t, true) } } }
+        let toks = seen.keys()
+        let cands = (toks.sorted(key: t => -t.clusters().len()).slice(0, calc.min(8, toks.len())) + toks.sorted(key: t => -t.len()).slice(0, calc.min(4, toks.len()))).dedup()
+        let maxtok = 0pt
+        for t in cands { maxtok = calc.max(maxtok, measure(raw(t)).width) }
+        fs = if maxtok > innerw { calc.min(8.5pt, base * (innerw / maxtok)) } else { 8.5pt }
+      }
+    }
     if fs < 4.5pt {
       panic("LIT-CODE-OVERFLOW")
     }
@@ -2084,6 +2115,16 @@ func escapeTypstMarkup(s string) string {
 	return b.String()
 }
 
+// embeddedMathFallbackCovers 报告码点是否由 Typst 0.15.1 随引擎内嵌的
+// New Computer Modern Math 与 DejaVu Sans Mono（追加在正文字体栈末尾）实测覆盖。
+// 绝不包含 U+262F(☯)、U+FFFD 或私用区等上游脏字符，确保缺字告警诚实准确。
+func embeddedMathFallbackCovers(r rune) bool {
+	return (r >= 0x2200 && r <= 0x22FF) ||
+		(r >= 0x2190 && r <= 0x21FF) ||
+		r == 0x2020 || r == 0x2021 || r == 0x2022 || r == 0x2026 ||
+		r == 0x2713 || r == 0x2717 || r == 0x2714 || r == 0x2718
+}
+
 func (c *docCtx) recordGlyphCoverage(plain string) {
 	if c.stack == nil || !c.stack.HasVerifiedCoverage() {
 		return
@@ -2092,7 +2133,7 @@ func (c *docCtx) recordGlyphCoverage(plain string) {
 		if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Mn, r) || (r >= 0xFE00 && r <= 0xFE0F) || r == 0x200D {
 			continue
 		}
-		if !c.stack.CoversRune(r) {
+		if !c.stack.CoversRune(r) && !embeddedMathFallbackCovers(r) {
 			c.stats.MissingGlyphCount++
 			s := string(r)
 			seen := false

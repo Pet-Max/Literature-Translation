@@ -172,10 +172,10 @@ func (a *App) updateConfigWithRollback(edit func(*config.Config) error, rollback
 	return next.Clone(), nil
 }
 
-// DefaultGlossary 返回出厂示例术语，供「恢复默认」按钮的置灰判断。
+// DefaultGlossary 返回出厂默认空术语表，供「恢复默认」按钮的置灰判断。
 func (a *App) DefaultGlossary() []config.Term { return config.Default().Glossary }
 
-// ResetGlossaryToDefault 将术语表整体还原为出厂示例，复用术语行保存通道。
+// ResetGlossaryToDefault 将术语表清空还原为出厂默认状态，复用术语行保存通道。
 func (a *App) ResetGlossaryToDefault() (*config.Config, error) {
 	rows := config.Default().Glossary
 	return a.UpdateSettings(SettingsPatch{GlossaryRows: &rows})

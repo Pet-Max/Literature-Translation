@@ -517,12 +517,13 @@ func executeWorker(ctx context.Context, req workerRequest, logf func(string)) (E
 	prepStart := time.Now()
 	md, repairs := repair.NormalizeStructure(string(data))
 	normMS := time.Since(prepStart).Milliseconds()
-	if repairs.Tables+repairs.Syms+repairs.SupSub > 0 {
-		logf(fmt.Sprintf("排版前结构还原：表格 %d，公式 %d，上下标 %d", repairs.Tables, repairs.Syms, repairs.SupSub))
+	if repairs.Tables+repairs.AlgoBlocks+repairs.Syms+repairs.SupSub > 0 {
+		logf(fmt.Sprintf("排版前结构还原：表格 %d，算法块 %d，公式 %d，上下标 %d", repairs.Tables, repairs.AlgoBlocks, repairs.Syms, repairs.SupSub))
 	}
 	if rejErr := report.CheckTableInput(repairs); rejErr != nil {
 		return failMarkdown(rejErr)
 	}
+	applySourceDamageDiagnostics(md, &report, warn)
 	planStart := time.Now()
 	plan, err := render.BuildPrintPlan(ctx, md, req.Options.Render, render.DefaultPrintLimits())
 	report.Scientific = &plan.Stats.Scientific
@@ -659,6 +660,9 @@ func executeWorker(ctx context.Context, req workerRequest, logf func(string)) (E
 	}
 	if err := ctx.Err(); err != nil {
 		return failMarkdown(err)
+	}
+	if report.FormulaErrors > 0 {
+		warnFormulaDamageCoords(md, warn)
 	}
 	// 跨分段累加若导致 GPU 退出次数越过告警阈值，向导出警告补充一条摘要（避免日志停留在纯 info）。
 	for _, d := range report.Diagnostics {
