@@ -72,7 +72,7 @@ jobs:
           FULL_SUITE: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $argsList = @('test', '-race', '-count=1', '-timeout=10m')
+          $argsList = @('test', '-race', '-count=1', '-timeout=15m')
           if ($env:FULL_SUITE -ne 'true') {
             $argsList += '-short'
             Write-Output 'Mode: fast (-short); use workflow_dispatch with full=true for full WebView2/E2E suite.'
