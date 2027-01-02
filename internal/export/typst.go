@@ -31,6 +31,7 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/api"
 	"golang.org/x/image/webp"
 
+	"literature-translation/internal/pdftext"
 	"literature-translation/internal/render"
 	"literature-translation/internal/repair"
 	"literature-translation/internal/typstconv"
@@ -49,6 +50,8 @@ const (
 	typstMaxDataImgBytes  = 32 * 1024 * 1024
 )
 
+// allowedControlledCodes 为受控溢出诊断码集合。typstconv 中按 96 DPI 换算，
+// 4.5pt 字号下限对应此处的 6 px 最小缩放可读字号。
 var allowedControlledCodes = map[string]string{
 	"LIT-DISP-OVERFLOW":     "行间公式过宽，缩至 6 px 下限仍无法容纳",
 	"LIT-CODE-OVERFLOW":     "代码块单行过长，缩至 6 px 下限仍无法容纳",
@@ -150,12 +153,14 @@ type typstCmdResult struct {
 }
 
 var (
-	typstExecPathFn = os.Executable
-	typstLookPathFn = exec.LookPath
-	typstVerifyFn   = verifyTypstBinary
-	typstCompileTo  = typstCompileTimeout
-	typstRunCmdFn   = runTypstSubprocess
-	typstPageCount  = api.PageCountFile
+	typstExecPathFn      = os.Executable
+	typstLookPathFn      = exec.LookPath
+	typstVerifyFn        = verifyTypstBinary
+	typstCompileTo       = typstCompileTimeout
+	typstRunCmdFn        = runTypstSubprocess
+	typstPageCount       = api.PageCountFile
+	typstCheckTextBounds = pdftext.CheckTextBounds
+	typstOverflowRuns    = pdftext.OverflowRuns
 )
 
 // FindTypstBin 查找并校验随包或测试环境指定的 Typst 可执行文件（版本与 SHA-256 双锁定）。
@@ -626,8 +631,9 @@ func prepareTypstFontBridge(ctx context.Context, typstBin, rootDir string, opts 
 				}
 			}
 		}
-		stack = typstconv.DefaultFontStack("songti", "", "")
-		applyEngineVariantsToStack(stack, installed)
+		baseStack := typstconv.DefaultFontStack("songti", "", "")
+		applyEngineVariantsToStack(baseStack, installed)
+		stack = filterInstalledFontStack(baseStack, installed)
 	case "heiti":
 		for _, reqFam := range []string{"Arial", "SimHei"} {
 			if installed[strings.ToLower(reqFam)] == nil {
@@ -638,20 +644,30 @@ func prepareTypstFontBridge(ctx context.Context, typstBin, rootDir string, opts 
 				}
 			}
 		}
-		stack = typstconv.DefaultFontStack("heiti", "", "")
-		applyEngineVariantsToStack(stack, installed)
+		baseStack := typstconv.DefaultFontStack("heiti", "", "")
+		applyEngineVariantsToStack(baseStack, installed)
+		stack = filterInstalledFontStack(baseStack, installed)
 	case "custom":
 		baseStack := typstconv.DefaultFontStack("songti", "", "")
 		applyEngineVariantsToStack(baseStack, installed)
 		faces := []typstconv.FontFace{customFace}
-		for _, fb := range baseStack.Faces {
-			if installed[strings.ToLower(fb.Family)] != nil {
-				faces = append(faces, fb)
-			}
-		}
+		faces = append(faces, filterInstalledFontStack(baseStack, installed).Faces...)
 		stack = &typstconv.FontStack{Faces: faces}
 	}
 	return preset, customFamily, stack, nil
+}
+
+func filterInstalledFontStack(stack *typstconv.FontStack, installed map[string]*typstFontVariantInfo) *typstconv.FontStack {
+	if stack == nil {
+		return nil
+	}
+	faces := make([]typstconv.FontFace, 0, len(stack.Faces))
+	for _, fb := range stack.Faces {
+		if installed[strings.ToLower(fb.Family)] != nil {
+			faces = append(faces, fb)
+		}
+	}
+	return &typstconv.FontStack{Faces: faces}
 }
 
 func decodeDataImage(src string) (string, []byte, *TypstError) {
@@ -1296,6 +1312,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 	typRep := &TypstReport{}
 	report.Typst = typRep
 	failWith := func(te *TypstError) (ExportReport, error) {
+		report.FormulaErrorsKnown = false
 		if te != nil {
 			typRep.ErrorCategory = te.Category
 			typRep.AllowManualRetry = te.AllowManualRetry
@@ -1400,13 +1417,13 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 	var landscapeWarns []string
 
 	const maxAdaptivePasses = 16
-	for attempt := 0; attempt < maxAdaptivePasses; attempt++ {
-		pendingWarns = pendingWarns[:0]
+	// compileArgs 保留最后一次编译的完整命令：文字边界门禁拒绝后的两遍法重排须用同一命令重编译。
+	var compileArgs []string
+	convertMD := func(breakTokens map[string]bool) (typstconv.DocResult, error) {
 		copied := make(map[string]string)
 		dataSeq := 0
 		var imageErr error
-		var convErr error
-		convRes, convErr = typstconv.Convert(normalizedMD, typstconv.DocOptions{
+		res, convErr := typstconv.Convert(normalizedMD, typstconv.DocOptions{
 			FormulaFallback:      tOpts.FormulaFallback,
 			Render:               req.Options.Render,
 			FontPreset:           preset,
@@ -1415,6 +1432,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			LandscapeTables:      landscapeTables,
 			PreferReadableTables: true,
 			CellMathRawFallback:  cellMathRawFallback,
+			BreakTokens:          breakTokens,
 			ResolveImage: func(src string) (typstconv.ImageResolved, error) {
 				lower := strings.ToLower(strings.TrimSpace(src))
 				if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "//") {
@@ -1462,6 +1480,12 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 		if imageErr != nil && convErr == nil {
 			convErr = imageErr
 		}
+		return res, convErr
+	}
+	for attempt := 0; attempt < maxAdaptivePasses; attempt++ {
+		pendingWarns = pendingWarns[:0]
+		var convErr error
+		convRes, convErr = convertMD(nil)
 		// 无论转换成功与否，先回填已采集的统计与字体核查结论，不因提前失败而丢失报告上下文。
 		report.Scientific = &convRes.Stats.Scientific
 		report.FormulaErrors = convRes.Stats.FormulaErrors
@@ -1496,7 +1520,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			if unsupportedNow[tidx] {
 				continue
 			}
-			landscapeWarns = append(landscapeWarns, fmt.Sprintf("第 %d 张表格含超宽公式，已局部切换为横向宽页保留完整性", tidx+1))
+			landscapeWarns = append(landscapeWarns, fmt.Sprintf("第 %d 张表格超出竖页可用宽度，已局部切换为横向宽页保留完整性", tidx+1))
 		}
 		pendingWarns = append(pendingWarns, convRes.Stats.Warnings...)
 
@@ -1545,7 +1569,7 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			})
 		}
 
-		compileArgs := []string{"compile", "--root", workStaging}
+		compileArgs = []string{"compile", "--root", workStaging}
 		if preset == "custom" {
 			compileArgs = append(compileArgs, "--font-path", filepath.Join(req.Root, "typst-fonts"))
 		}
@@ -1657,6 +1681,38 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			Cause:            pageErr,
 		})
 	}
+	if err := typstCheckTextBounds(ctx, req.OutPDF); err != nil {
+		// 两遍法：文字越界被拒绝后，仅对越界的纯文本长串补换行机会并用同一命令重编译一次，
+		// 第二次仍由同一门禁判定；其余拒绝原因（超时、取消）不重试。
+		var overflow *pdftext.TextBoundsError
+		if errors.As(err, &overflow) && ctx.Err() == nil {
+			if retried, secondErr := typstSecondPassWithBreaks(ctx, req, typstBin, mainTyp, compileArgs, env, convertMD, report, warn, err); retried {
+				err = secondErr
+			}
+		}
+		if err != nil {
+			reportLandscapeContainer(nil)
+			_ = os.Remove(req.OutPDF)
+			te := &TypstError{
+				Category:         "compile_crash_or_bad_pdf",
+				Message:          fmt.Sprintf("自研成品文字边界校验未通过：%v", err),
+				AllowManualRetry: true,
+				Cause:            err,
+			}
+			if ctx.Err() != nil {
+				te.Cause = ctx.Err()
+			}
+			switch {
+			case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
+				te.Category, te.Message = "compile_timeout", "导出总预算超时"
+			case errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled):
+				te.Category, te.Message, te.AllowManualRetry = "canceled_or_guard", "导出已取消", false
+			case errors.As(err, &overflow):
+				te.Category, te.Message = "controlled_overflow", fmt.Sprintf("自研成品存在文字裁切，已拒绝交付：%v", err)
+			}
+			return failWith(te)
+		}
+	}
 	// 仅在 PDF 编译与完印校验通过后才记录“已局部切换为横向宽页”，避免失败或超时路径误报。
 	for _, lw := range landscapeWarns {
 		warn(lw)
@@ -1673,10 +1729,9 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 	if convRes.Stats.DisplayFormulas == 0 && convRes.Stats.Tables == 0 {
 		typRep.SmallFormulasKnown = true
 	} else {
-		// One bounded query. Deduplicate repeated headers and rows sharing a source ID.
-		// 第三项带回字号偏小的表内公式编号：导出层据此把这些公式归回所在的表，
-		// 判断它们是不是落在切不了横页的容器内表里。
-		evalArgs := []string{"eval", "--format", "json", "(query(<lit-small-formula>).len(), query(<lit-small-cell>).map(it => it.value).dedup().len(), query(<lit-small-cell>).map(it => it.value).dedup())", "--in", mainTyp, "--root", workStaging}
+		// 单次有界查询；共享同一编号的多页重复表头或跨行单元格按源码 ID 去重。
+		// 第三项带回字号偏小的表内公式编号，第四项带回过宽降级为红色源码的行间公式条数。
+		evalArgs := []string{"eval", "--format", "json", "(query(<lit-small-formula>).len(), query(<lit-small-cell>).map(it => it.value).dedup().len(), query(<lit-small-cell>).map(it => it.value).dedup(), query(<lit-disp-fallback>).len())", "--in", mainTyp, "--root", workStaging}
 		if preset == "custom" {
 			evalArgs = append(evalArgs, "--font-path", filepath.Join(req.Root, "typst-fonts"))
 		}
@@ -1712,11 +1767,19 @@ func runTypstMarkdownWorker(ctx context.Context, req workerRequest, report *Expo
 			typRep.SmallFormulasKnown = true
 			typRep.SmallFormulas = sizes.Display + sizes.Small
 			quality.Small = sizes.Small
+			if sizes.DispFallbacks > 0 {
+				report.FormulaErrors += sizes.DispFallbacks
+				typRep.FormulaFallbacks += sizes.DispFallbacks
+				warn(fmt.Sprintf("Typst 过宽公式降级导出：%d 条过宽行间公式已用红色标记并保留源码，请核对原文", sizes.DispFallbacks))
+			}
 			if sizes.Display > 0 {
 				warn(fmt.Sprintf("有 %d 条过宽行间公式已缩放到 55%% 以下（建议复核可读性）", sizes.Display))
 			}
 		} else {
 			quality.Unknown = convRes.Stats.TableMath
+			if tOpts.FormulaFallback && convRes.Stats.DisplayFormulas > 0 {
+				report.FormulaErrorsKnown = false
+			}
 			warn("公式缩放比例统计未完成，未能确认是否存在小字号公式")
 		}
 		quality.report(report, warn)
@@ -1839,20 +1902,21 @@ func reportTypstLandscapeContainer(report *ExportReport, convRes typstconv.DocRe
 	warn(fmt.Sprintf("%s（共 %d 张表）", typstLandscapeContainerSummary, len(ids)))
 }
 
-// formulaSizeReport 是一次 eval 查询的完整读数：过宽行间公式数、字号偏小的表内公式数，
-// 以及这些偏小公式的编号（Typst 源码里 fitcellmath 的 mid，已去重）。
+// formulaSizeReport 是一次 eval 查询的完整读数：过宽行间公式数、字号偏小的表内公式数、
+// 这些偏小公式的编号（Typst 源码里 fitcellmath 的 mid，已去重），以及过宽降级为源码的行间公式数。
 type formulaSizeReport struct {
-	Display    int
-	Small      int
-	SmallCells []int
+	Display       int
+	Small         int
+	SmallCells    []int
+	DispFallbacks int
 }
 
-// parseFormulaSizeReport 解析 eval 的三元组输出。前两项沿用 parseFormulaSizes 的全部校验；
-// 第三项必须与第二项的自相一致（个数相同、编号在范围内、不重复），任何一处不规范都整体不采信，
-// 宁可报“未能确认表内公式字号”，也不拿残缺的编号去归因。
+// parseFormulaSizeReport 解析 eval 的四元组输出。前两项沿用 parseFormulaSizes 的全部校验；
+// 第三项必须与第二项自洽（个数相同、编号在范围内、不重复）；第四项为非负整数。
+// 任何一处不规范都整体不采信，按“未能确认表内公式字号”处理。
 func parseFormulaSizeReport(res typstCmdResult, cellCount int) (formulaSizeReport, bool) {
 	var tuple []json.RawMessage
-	if json.Unmarshal([]byte(res.stdout), &tuple) != nil || len(tuple) != 3 {
+	if json.Unmarshal([]byte(res.stdout), &tuple) != nil || len(tuple) != 4 {
 		return formulaSizeReport{}, false
 	}
 	pair := res
@@ -1865,8 +1929,17 @@ func parseFormulaSizeReport(res typstCmdResult, cellCount int) (formulaSizeRepor
 	if json.Unmarshal(tuple[2], &cells) != nil || len(cells) != small {
 		return formulaSizeReport{}, false
 	}
+	var dispFallbacks *int
+	if json.Unmarshal(tuple[3], &dispFallbacks) != nil || dispFallbacks == nil || *dispFallbacks < 0 {
+		return formulaSizeReport{}, false
+	}
 	seen := make(map[int]bool, len(cells))
-	out := formulaSizeReport{Display: display, Small: small, SmallCells: make([]int, 0, len(cells))}
+	out := formulaSizeReport{
+		Display:       display,
+		Small:         small,
+		SmallCells:    make([]int, 0, len(cells)),
+		DispFallbacks: *dispFallbacks,
+	}
 	for _, cell := range cells {
 		if cell == nil || *cell < 0 || *cell >= cellCount || seen[*cell] {
 			return formulaSizeReport{}, false

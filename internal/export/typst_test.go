@@ -508,12 +508,15 @@ func TestTypstWarningsAndEvalUnknownAndCustomFamilyMismatch(t *testing.T) {
 	// 校验 executeWorker 收集到的报告 Warnings 与事件告警一致；eval 失败时 SmallFormulasKnown=false 且保留警告；转换失败保留已采集统计。
 	origRun := typstRunCmdFn
 	origPages := typstPageCount
+	origBounds := typstCheckTextBounds
 	origVerify := typstVerifyFn
 	defer func() {
 		typstRunCmdFn = origRun
 		typstPageCount = origPages
+		typstCheckTextBounds = origBounds
 		typstVerifyFn = origVerify
 	}()
+	typstCheckTextBounds = func(context.Context, string) error { return nil }
 
 	fakeBin := filepath.Join(t.TempDir(), "typst.exe")
 	_ = os.WriteFile(fakeBin, []byte("stub"), 0o600)
@@ -577,6 +580,33 @@ func TestTypstWarningsAndEvalUnknownAndCustomFamilyMismatch(t *testing.T) {
 	}
 	if failRep.FormulaErrors != 1 || failRep.FormulaErrorsKnown || failRep.Typst == nil || len(failRep.Typst.FontDecisions) == 0 {
 		t.Fatalf("partial stats lost on conversion failure: rep=%+v typst=%+v", failRep, failRep.Typst)
+	}
+}
+
+func TestTypstCompileFailureClearsFormulaErrorsKnown(t *testing.T) {
+	// 编译失败时同样必须将 FormulaErrorsKnown 置回 false（不得残留转换阶段写入的 true），同时保留已采集统计与字体决策。
+	dir := t.TempDir()
+	okMD := filepath.Join(dir, "ok.md")
+	if err := os.WriteFile(okMD, []byte("# Title\n\n$a + b = c$\n\n$\\equivq$\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = fakeTypstForLandscape(t, nil, typstCmdResult{})
+	prevRun := typstRunCmdFn
+	typstRunCmdFn = func(ctx context.Context, bin string, args []string, env []string, workDir string) typstCmdResult {
+		if len(args) > 0 && args[0] == "compile" {
+			return typstCmdResult{stderr: "simulated compile error", err: errors.New("exit 1")}
+		}
+		return prevRun(ctx, bin, args, env, workDir)
+	}
+	compFailRep, compFailErr := runTypstMarkdownWorker(context.Background(), workerRequest{
+		Kind: "markdown", Input: okMD, WorkDir: dir, OutPDF: filepath.Join(dir, "out.pdf"), Root: dir,
+		Options: MarkdownOptions{Engine: EngineTypst, Typst: &TypstOptions{FontPreset: "songti"}},
+	}, nil, func(string) {}, func(string) {})
+	if compFailErr == nil {
+		t.Fatal("expected compile failure")
+	}
+	if compFailRep.FormulaErrorsKnown || compFailRep.FormulaErrors != 1 || compFailRep.Typst == nil || len(compFailRep.Typst.FontDecisions) == 0 {
+		t.Fatalf("compile failure must clear FormulaErrorsKnown while keeping FormulaErrors/FontDecisions: rep=%+v typst=%+v", compFailRep, compFailRep.Typst)
 	}
 }
 
@@ -788,12 +818,15 @@ func TestTypstEndToEndRealEngine(t *testing.T) {
 func TestTypstImageStagingIsolationAndIOClassification(t *testing.T) {
 	origRun := typstRunCmdFn
 	origPages := typstPageCount
+	origBounds := typstCheckTextBounds
 	origVerify := typstVerifyFn
 	defer func() {
 		typstRunCmdFn = origRun
 		typstPageCount = origPages
+		typstCheckTextBounds = origBounds
 		typstVerifyFn = origVerify
 	}()
+	typstCheckTextBounds = func(context.Context, string) error { return nil }
 
 	fakeBin := filepath.Join(t.TempDir(), "typst.exe")
 	_ = os.WriteFile(fakeBin, []byte("stub"), 0o600)
@@ -912,12 +945,15 @@ func TestTypstFontListTruncationAndEvalTimeouts(t *testing.T) {
 
 	origRun := typstRunCmdFn
 	origPages := typstPageCount
+	origBounds := typstCheckTextBounds
 	origVerify := typstVerifyFn
 	defer func() {
 		typstRunCmdFn = origRun
 		typstPageCount = origPages
+		typstCheckTextBounds = origBounds
 		typstVerifyFn = origVerify
 	}()
+	typstCheckTextBounds = func(context.Context, string) error { return nil }
 
 	// 1. 系统字体列表截断 -> 明确返回 engine_unavailable（即使已有部分内容）
 	typstRunCmdFn = func(context.Context, string, []string, []string, string) typstCmdResult {

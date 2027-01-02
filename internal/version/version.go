@@ -6,6 +6,6 @@
 // 并按 scripts/build.bat 中的说明重新生成 .syso。
 package version
 
-const Version = "v1.6.2"
+const Version = "v1.6.3"
 
 func Display() string { return Version }

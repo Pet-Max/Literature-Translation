@@ -532,18 +532,22 @@ func (p *texParser) emit(c texCmd, t token) texVal {
 		return atomv(c.payload + "(" + argOf(x) + ")")
 	case kBrace:
 		x := p.readOne(t, modeMath, what+" 的内容")
-		return atomv(c.payload + "(" + argOf(x) + ")")
+		// \overbrace / \underbrace 在 TeX 中总是把上下标居中叠在花括号正上方/正下方；
+		// ctrl: false 保持与 KaTeX 一致（KaTeX 拒绝 \overbrace{x}\limits / \nolimits）。
+		op := texOp{code: c.payload + "(" + argOf(x) + ")", limits: true, always: true}
+		return texVal{code: op.code, atom: true, op: &op}
 	case kAttach:
 		mark := p.readOne(t, modeMath, what+" 放在上面的内容")
 		base := p.readOne(t, modeMath, what+" 的底")
 		// Typst 数学模式里方括号会作为字面量印出，不能用 [...] 包附注；空内容用 #h(0pt)（argOf）占位。
+		// Typst 对非 limits 基座会把 attach(..., t:/b:) 排到右上/右下，必须先包 limits(...) 强制上下堆叠。
 		arg := "t"
 		if c.payload == "b" {
 			arg = "b"
 		}
-		code := "attach(" + argOf(base) + ", " + arg + ": " + argOf(mark) + ")"
+		code := "attach(limits(" + argOf(base) + "), " + arg + ": " + argOf(mark) + ")"
 		if c.payload == "stackrel" {
-			return atomv(`#math.class("relation", $ ` + code + ` $)`)
+			return texVal{code: `#math.class("relation", $ ` + code + ` $)`, atom: true, cls: "rel"}
 		}
 		return atomv(code)
 	case kArrow:
@@ -938,28 +942,53 @@ func (p *texParser) emitOperatorname(c texCmd, t token) texVal {
 	return texVal{code: op.code, atom: true, op: &op}
 }
 
-// operatornameHasMathStyle 检查 \operatorname 参数是否包含数学字体/样式命令（如 \mathbb、\mathcal、\mathbf 等）。
-// 仅在包含这些合法样式命令时转交数学解析器输出 op(upright(...))，普通纯文本算子继续走 op("...") 快速路径。
+// operatornameHasMathStyle 检查 \operatorname 参数是否超出纯文本快速路径的能力范围
+// （包含上下标 ^/_、非字母的非 ASCII 符号、快速路径未涵盖的 KaTeX 控制符号，或非常规文本/符号的合法命令）。
+// 若超出，则转交数学解析器输出 op(upright(...))；普通纯文本算子继续走 op("...") 快速路径。
 func operatornameHasMathStyle(raw string) bool {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '\\' || i+1 >= len(raw) {
-			continue
-		}
-		if !isTeXLetter(raw[i+1]) {
-			i++
-			continue
-		}
-		j := i + 1
-		for j < len(raw) && isTeXLetter(raw[j]) {
-			j++
-		}
-		switch raw[i+1 : j] {
-		case "mathbb", "Bbb", "mathcal", "mathbf", "bold", "boldsymbol", "bm",
-			"mathsf", "mathfrak", "mathscr", "mathit", "mathtt",
-			"textbf", "textit", "textsf", "texttt", "textnormal":
+	for i := 0; i < len(raw); {
+		if raw[i] == '^' || raw[i] == '_' {
 			return true
 		}
-		i = j - 1
+		if raw[i] == '\\' {
+			if i+1 >= len(raw) {
+				i++
+				continue
+			}
+			if !isTeXLetter(raw[i+1]) {
+				_, sz := utf8.DecodeRuneInString(raw[i+1:])
+				if sz == 1 {
+					switch raw[i+1] {
+					case '#', '%', '&', '$':
+						return true
+					}
+				}
+				i += 1 + sz
+				continue
+			}
+			j := i + 1
+			for j < len(raw) && isTeXLetter(raw[j]) {
+				j++
+			}
+			cmd := raw[i+1 : j]
+			switch cmd {
+			case "quad", "qquad", "enspace", "relax", "mathrm", "textrm", "text":
+				// 快速路径直接支持
+			default:
+				if s, ok := katexSymbolMap[cmd]; ok && utf8.RuneCountInString(s.text) == 1 && !s.op {
+					// 快速路径可直接拼入字符串
+				} else if katexMathSet[cmd] || katexTextSet[cmd] {
+					return true
+				}
+			}
+			i = j
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(raw[i:])
+		if r >= 0x80 && !unicode.IsLetter(r) {
+			return true
+		}
+		i += sz
 	}
 	return false
 }

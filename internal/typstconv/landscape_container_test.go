@@ -58,10 +58,10 @@ func tokensInOrder(src string, tokens []string) bool {
 }
 
 // sameLayout 判断两份 Typst 源码的排法是否相同：忽略只取决于“是否请求过横页”的参数
-// （fitcellmath 的 flipped 和可读性 goal），以及不产生版面的空行。
+// （fitcellmath 的 flipped 和可读性 goal，以及 autotbl 的横页重试许可），以及不产生版面的空行。
 func sameLayout(a, b string) bool {
 	flatten := func(src string) string {
-		for _, flag := range []string{", flipped: true", ", flipped: false", ", goal: 0.72", ", goal: 0.95"} {
+		for _, flag := range []string{", flipped: true", ", flipped: false", ", goal: 0.72", ", goal: 0.95", ", can-widen: true", ", can-widen: false"} {
 			src = strings.ReplaceAll(src, flag, "")
 		}
 		var kept []string
@@ -188,6 +188,9 @@ func TestLandscapeTableTopLevelUnaffectedByContainerRule(t *testing.T) {
 			narrow, err := Convert(md, DocOptions{PreferReadableTables: true})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !strings.Contains(out, "), tbl: 0, can-widen: false)") || !strings.Contains(narrow.Typst, "), tbl: 0, can-widen: true)") {
+				t.Fatal("顶层竖表应允许横页重试，已经横排的表不应再次请求横页")
 			}
 			if !sameLayout(landscapeFree(out), narrow.Typst) {
 				t.Fatalf("顶层宽表去掉横页块后应与窄页排法一致。\n%s\n--- 横页 ---\n%s\n--- 窄页 ---\n%s", firstDivergence(landscapeFree(out), narrow.Typst), out, narrow.Typst)

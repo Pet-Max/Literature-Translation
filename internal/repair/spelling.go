@@ -9,8 +9,8 @@ import (
 // ---------------------------------------------------------------- 拼写校准
 
 // repairProse 逐词处理。合并规则需要看前一个输出词，因此一趟扫完。
-// origPairs 为原文相邻词对集合（可为 nil），仅在非 nil 时启用有锚点的末尾大写变量拆分。
-func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bool, st *Stats) string {
+// origPairs 为原文相邻词对集合（可为 nil），仅在非 nil 时启用有锚点的末尾大写变量拆分与单字母连字符前缀拆分。
+func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bool, protect map[string]string, st *Stats) string {
 	locs := wordRe.FindAllStringIndex(text, -1)
 	if len(locs) == 0 {
 		return text
@@ -30,6 +30,10 @@ func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bo
 	for i := 0; i < len(words); i++ {
 		if _, ok := vocab[lower[i]]; ok {
 			continue // 原样
+		}
+		if isAdjacentNonASCIILetter(text, locs[i][0], locs[i][1]) ||
+			isAdjacentSupSubFragment(text, locs[i][0], locs[i][1], protect, vocab) {
+			continue // 欧洲重音词残段或零空白 <sup>/<sub> 拆分的合法词，原样保留
 		}
 		// 1) 与前一输出词合并
 		//   a. 两者都不在词表、拼接成词（configura+tion→configuration）
@@ -122,7 +126,7 @@ func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bo
 						if origPairs != nil && !origPairs[a+"\x00"+b] {
 							continue
 						}
-						out[i] = applyCase(words[i], a+" "+b)
+						out[i] = words[i][:k] + " " + words[i][k:]
 						st.Split++
 						break
 					}
@@ -138,14 +142,43 @@ func repairProse(text string, vocab map[string]struct{}, origPairs map[string]bo
 			st.detail(words[i] + " → " + split)
 			continue
 		}
+		// 2b) 单字符连字符前缀粘连拆分（有原文二元组强锚定，防 edit1 误删首字母如 npoints→points、xdirection→direction）：
+		//     仅在 origPairs 确含 "c + tail"、tail 为非功能词的词表词（≥3 字母）且含元音
+		//     （豁免无元音晶体学空间群如 Pbcm/Pnnm，并阻止 ethe→e the、eand→e and 类功能词误拆）时拆分。
+		if origPairs != nil && len(lower[i]) >= 4 && !isProtectedIdentifier(words[i]) {
+			a, b := lower[i][:1], lower[i][1:]
+			if hasASCIIVowel(b) {
+				if _, bFunc := functionWords[b]; !bFunc {
+					if _, ok := vocab[b]; ok && origPairs[a+"\x00"+b] {
+						// 若存在同长或更长的 edit1 词表候选（如 anormal→abnormal），优先交由拼写校正，避免误拆为 "a normal"。
+						hasSameOrLonger := false
+						for _, cand := range edit1Candidates(lower[i], vocab) {
+							if len(cand) >= len(lower[i]) {
+								hasSameOrLonger = true
+								break
+							}
+						}
+						if !hasSameOrLonger {
+							out[i] = words[i][:1] + " " + words[i][1:]
+							st.Split++
+							st.detail(words[i] + " → " + out[i])
+							continue
+						}
+					}
+				}
+			}
+		}
 		// 3) 编辑距离 ≤1 且候选唯一。≥3 字母才适用，且保护学科驼峰标识符
 		//    （PyTorch、mRNA）与全大写缩写（CRISPR、TLS）不被误改；
 		//    禁止 3 字母词盲改为 ≤3 字母词（如 sub→sum、sys→ss、par→per、rep→re），
 		//    同时保留 3→4 真实补字（如 hav→have）。
 		if len(lower[i]) >= 3 && !isProtectedIdentifier(words[i]) {
 			cands := edit1Candidates(lower[i], vocab)
-			if len(cands) == 1 && (blockedTarget(cands[0]) || (len(lower[i]) < 4 && len(cands[0]) < 4) || (len(cands[0]) < len(lower[i]) && !hasASCIIVowel(cands[0]))) {
-				cands = nil // 高频短词、3→≤3 短词碰撞或删字落入无元音辅音簇（如空间群拆出的 bcm/nnm）不做盲改
+			if len(cands) == 1 && (blockedTarget(cands[0]) ||
+				(len(lower[i]) < 4 && len(cands[0]) < 4) ||
+				(len(cands[0]) < len(lower[i]) && !hasASCIIVowel(cands[0])) ||
+				isMathOrAffixGlue(text, locs[i], protect, lower[i], cands[0], false)) {
+				cands = nil // 高频短词、3→≤3 短词碰撞、无元音辅音簇或紧邻公式/角标粘连不做盲改
 			}
 			switch len(cands) {
 			case 1:

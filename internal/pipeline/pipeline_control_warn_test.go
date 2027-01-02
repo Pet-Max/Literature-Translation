@@ -33,3 +33,45 @@ func TestPipelineWarnUnanchoredControlChars(t *testing.T) {
 		t.Fatalf("clean calibration unexpectedly warned: %v", logs)
 	}
 }
+
+func TestPipelineWarnReplacementChars(t *testing.T) {
+	var logs []string
+	p := &Pipeline{
+		CB: Callbacks{
+			Log: func(level, msg string) {
+				if level == "warn" {
+					logs = append(logs, msg)
+				}
+			},
+		},
+	}
+	p.warnReplacementChars(0)
+	if len(logs) != 0 {
+		t.Fatalf("expected no warning for 0 replacement chars, got %v", logs)
+	}
+	p.warnReplacementChars(42)
+	if len(logs) != 1 || !strings.Contains(logs[0], "42") || !strings.Contains(logs[0], "U+FFFD") {
+		t.Fatalf("unexpected replacement-char warning: %v", logs)
+	}
+}
+
+func TestPipelineWarnPUAChars(t *testing.T) {
+	var logs []string
+	p := &Pipeline{
+		CB: Callbacks{
+			Log: func(level, msg string) {
+				if level == "warn" {
+					logs = append(logs, msg)
+				}
+			},
+		},
+	}
+	p.warnPUAChars(0)
+	if len(logs) != 0 {
+		t.Fatalf("expected no warning for 0 PUA chars, got %v", logs)
+	}
+	p.warnPUAChars(7)
+	if len(logs) != 1 || !strings.Contains(logs[0], "7") || !strings.Contains(logs[0], "PUA") {
+		t.Fatalf("unexpected PUA warning: %v", logs)
+	}
+}

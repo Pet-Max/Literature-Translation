@@ -48,6 +48,9 @@ type FontFace struct {
 }
 
 func (f FontFace) coversRegular(r rune) bool {
+	if isPUARune(r) {
+		return false
+	}
 	if f.CoversRegular != nil {
 		return f.CoversRegular(r)
 	}
@@ -58,6 +61,9 @@ func (f FontFace) coversRegular(r rune) bool {
 }
 
 func (f FontFace) coversBold(r rune) bool {
+	if isPUARune(r) {
+		return false
+	}
 	if f.CoversBold != nil {
 		return f.CoversBold(r)
 	}
@@ -149,9 +155,9 @@ func (s *FontStack) HasVerifiedCoverage() bool {
 	return false
 }
 
-// CoversRune 检查堆栈里任一已完成覆盖分析的常规体字体是否覆盖指定码点。
+// CoversRune 检查堆栈里任一已完成覆盖分析的常规体字体是否覆盖指定码点（私用区码点恒返回 false）。
 func (s *FontStack) CoversRune(r rune) bool {
-	if s == nil {
+	if s == nil || isPUARune(r) {
 		return false
 	}
 	for _, f := range s.Faces {
@@ -511,11 +517,31 @@ func DefaultFontStack(preset, customFamily, customFilePath string) *FontStack {
 	if preset == "heiti" {
 		faces = append(faces, inspectSystemFamily("Arial", "arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"))
 		faces = append(faces, inspectSystemFamily("SimHei", "simhei.ttf"))
+		faces = appendMathSymbolFallbacks(faces)
 		return &FontStack{Faces: faces}
 	}
 	faces = append(faces, inspectSystemFamily("Times New Roman", "times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"))
 	faces = append(faces, inspectSystemFamily("SimSun", "simsun.ttc"))
+	faces = appendMathSymbolFallbacks(faces)
 	return &FontStack{Faces: faces}
+}
+
+// appendMathSymbolFallbacks 在中英文字体栈末尾追加系统数学符号回退字体（仅在磁盘可读到对应字体文件时加入），
+// 覆盖 ⟦ ⟧ ⟨ ⟩ ⌈ ⌉ ▷ ⪯ ⩽ 等常见数学/逻辑 Unicode 字符，不影响正常中英文排版。
+func appendMathSymbolFallbacks(faces []FontFace) []FontFace {
+	for _, spec := range []struct {
+		family string
+		files  []string
+	}{
+		{"Cambria Math", []string{"cambria.ttc"}},
+		{"Segoe UI Symbol", []string{"seguisym.ttf"}},
+	} {
+		f := inspectSystemFamily(spec.family, spec.files...)
+		if f.CoversRegular != nil {
+			faces = append(faces, f)
+		}
+	}
+	return faces
 }
 
 func inspectSystemFamily(family string, fileNames ...string) FontFace {
@@ -595,7 +621,7 @@ func splitBoldRuns(text string, stack *FontStack) []boldRun {
 
 func isClusterSpace(cluster string) bool {
 	for _, r := range cluster {
-		if !unicode.IsSpace(r) {
+		if !unicode.IsSpace(r) && r != '\u200B' {
 			return false
 		}
 	}

@@ -14,7 +14,7 @@ var (
 	chemCharge    = regexp.MustCompile(`\^(?:\{([1-9][0-9]?[+-]|[+-])\}|([1-9][0-9]?[+-]|[+-]))$`)
 	chemCount     = regexp.MustCompile(`^[1-9][0-9]{0,3}`)
 	chemElement   = regexp.MustCompile(`^[A-Z][a-z]?`)
-	chemIsoScript = regexp.MustCompile(`^([\^_])(?:\{([0-9]{1,3})\}|([0-9]))`)
+	chemIsoScript = regexp.MustCompile(`^([\^_])(?:\{([0-9]{1,3})\}|([0-9]{1,3}))`)
 	chemPlainNote = regexp.MustCompile(`^[A-Za-z0-9.,°+\- ]{1,24}$`)
 )
 
@@ -296,6 +296,44 @@ func chemicalSingleTerm(s string) string {
 			stack = stack[:len(stack)-1]
 			b.WriteByte(s[0])
 			s = s[1:]
+		case '^':
+			// 物种内部元素的同位素前上下标（须质量数上标 ^ 在前、可选原子序数下标 _Z 在后，如 H^13CN、CH3^13CHO、H^{13}_6CN）；
+			// 以 `_` 开头时不按前下标处理，避免将 H_2^13CO 中的氢下标 _2 错接为 C 的前下标。
+			isoSupIn, isoSubIn := "", ""
+			rem := s
+			for len(rem) > 0 && (rem[0] == '^' || rem[0] == '_') {
+				m := chemIsoScript.FindStringSubmatch(rem)
+				if m == nil {
+					return ""
+				}
+				val := m[2] + m[3]
+				if m[1] == "^" {
+					if isoSupIn != "" {
+						return ""
+					}
+					isoSupIn = val
+				} else {
+					if isoSubIn != "" {
+						return ""
+					}
+					isoSubIn = val
+				}
+				rem = rem[len(m[0]):]
+			}
+			if isoSupIn == "" {
+				return ""
+			}
+			el := chemElement.FindString(rem)
+			if el == "" || !strings.Contains(elements, " "+el+" ") {
+				return ""
+			}
+			b.WriteString("{}")
+			b.WriteString("^{" + isoSupIn + "}")
+			if isoSubIn != "" {
+				b.WriteString("_{" + isoSubIn + "}")
+			}
+			s = rem
+			continue
 		default:
 			el := chemElement.FindString(s)
 			if el == "" || !strings.Contains(elements, " "+el+" ") {

@@ -682,3 +682,35 @@ func TestCellCurrencyAndTeXScannerEdges(t *testing.T) {
 		t.Errorf("SkipTeXVerb must reject astral delimiter")
 	}
 }
+
+func TestTagReDoesNotSwallowProseInequalities(t *testing.T) {
+	vocab := testVocab()
+	// 跨行/单行散文比较表达式（含 "<word ... >"）不得被 tagRe 冻结，中间的连字拼写损伤必须正常修复。
+	in := strings.Join([]string{
+		"Subgroup order <junior high school (SMD=0.31)",
+		"",
+		"shows diferent timescales and difusion behavior (SMD=0.619)>.",
+		"",
+		"Dose <LD50 ≤ 2000 mg/kg",
+		"with diferent threshold>.",
+		"",
+		`Valid tags stay frozen: <span class="diferent">ok</span> <a href="https://diferent.org">x</a> <https://diferent.org> <www.diferent.org> <sup>1</sup> difusion.`,
+	}, "\n")
+	got, err := Markdown(in, vocab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"shows different timescales and diffusion behavior (SMD=0.619)>.",
+		"with different threshold>.",
+		`<span class="diferent">ok</span>`,
+		`<a href="https://diferent.org">x</a>`,
+		`<https://diferent.org>`,
+		`<www.diferent.org>`,
+		`<sup>1</sup> diffusion.`,
+	} {
+		if !strings.Contains(got.Text, want) {
+			t.Errorf("missing %q in:\n%s", want, got.Text)
+		}
+	}
+}

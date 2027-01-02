@@ -23,6 +23,9 @@ func fakeTypstForLandscape(t *testing.T, needLandscape []int, evalOut typstCmdRe
 	t.Helper()
 	origRun, origPages, origVerify := typstRunCmdFn, typstPageCount, typstVerifyFn
 	t.Cleanup(func() { typstRunCmdFn, typstPageCount, typstVerifyFn = origRun, origPages, origVerify })
+	origBounds := typstCheckTextBounds
+	t.Cleanup(func() { typstCheckTextBounds = origBounds })
+	typstCheckTextBounds = func(context.Context, string) error { return nil }
 	fakeBin := filepath.Join(t.TempDir(), "typst.exe")
 	_ = os.WriteFile(fakeBin, []byte("stub"), 0o600)
 	t.Setenv("LIT_TYPST_BIN", fakeBin)
@@ -108,19 +111,19 @@ func TestTypstLandscapeContainerDiagnostic(t *testing.T) {
 		wantUnknown    int  // table_math_size_unknown 的数量
 		wantSwitchText bool // 日志里应有“已局部切换为横向宽页”
 	}{
-		{name: "container-small-math", md: lcContainerTable, eval: typstCmdResult{stdout: "[0,1,[0]]"}, wantCompiles: 1,
+		{name: "container-small-math", md: lcContainerTable, eval: typstCmdResult{stdout: "[0,1,[0],0]"}, wantCompiles: 1,
 			wantCount: 1, wantSmall: 1},
-		{name: "container-requested-landscape", md: lcContainerTable, needLandscape: []int{0}, eval: typstCmdResult{stdout: "[0,1,[0]]"}, wantCompiles: 2,
+		{name: "container-requested-landscape", md: lcContainerTable, needLandscape: []int{0}, eval: typstCmdResult{stdout: "[0,1,[0],0]"}, wantCompiles: 2,
 			wantCount: 1, wantSmall: 1},
-		{name: "container-requested-landscape-without-small", md: lcContainerTable, needLandscape: []int{0}, eval: typstCmdResult{stdout: "[0,0,[]]"}, wantCompiles: 2,
+		{name: "container-requested-landscape-without-small", md: lcContainerTable, needLandscape: []int{0}, eval: typstCmdResult{stdout: "[0,0,[],0]"}, wantCompiles: 2,
 			wantCount: 1},
-		{name: "top-level-wide", md: lcTopLevelTable, needLandscape: []int{0}, eval: typstCmdResult{stdout: "[0,0,[]]"}, wantCompiles: 2,
+		{name: "top-level-wide", md: lcTopLevelTable, needLandscape: []int{0}, eval: typstCmdResult{stdout: "[0,0,[],0]"}, wantCompiles: 2,
 			wantLandscape: 1, wantSwitchText: true},
-		{name: "top-level-small-math", md: lcTopLevelTable, eval: typstCmdResult{stdout: "[0,1,[0]]"}, wantCompiles: 1, wantSmall: 1},
-		{name: "plain-narrow-in-container", md: lcContainerTable, eval: typstCmdResult{stdout: "[0,0,[]]"}, wantCompiles: 1},
-		{name: "mixed-top-level-and-container", md: lcTopLevelTable + "\n" + lcContainerTable, eval: typstCmdResult{stdout: "[0,2,[0,1]]"}, wantCompiles: 1,
+		{name: "top-level-small-math", md: lcTopLevelTable, eval: typstCmdResult{stdout: "[0,1,[0],0]"}, wantCompiles: 1, wantSmall: 1},
+		{name: "plain-narrow-in-container", md: lcContainerTable, eval: typstCmdResult{stdout: "[0,0,[],0]"}, wantCompiles: 1},
+		{name: "mixed-top-level-and-container", md: lcTopLevelTable + "\n" + lcContainerTable, eval: typstCmdResult{stdout: "[0,2,[0,1],0]"}, wantCompiles: 1,
 			wantCount: 1, wantSmall: 2},
-		{name: "mixed-both-requested", md: lcTopLevelTable + "\n" + lcContainerTable, needLandscape: []int{0, 1}, eval: typstCmdResult{stdout: "[0,0,[]]"}, wantCompiles: 2,
+		{name: "mixed-both-requested", md: lcTopLevelTable + "\n" + lcContainerTable, needLandscape: []int{0, 1}, eval: typstCmdResult{stdout: "[0,0,[],0]"}, wantCompiles: 2,
 			wantCount: 1, wantLandscape: 1, wantSwitchText: true},
 		{name: "eval-unknown", md: lcContainerTable, eval: typstCmdResult{stderr: "warning: eval failed", err: errors.New("exit 1")}, wantCompiles: 1,
 			wantUnknown: 1},
@@ -171,39 +174,42 @@ func TestTypstLandscapeContainerDiagnostic(t *testing.T) {
 	}
 }
 
-// eval 三元组的解析从严：前两项沿用旧读法的校验，第三项的编号必须与第二项自洽。
+// eval 四元组的解析从严：前两项沿用 parseFormulaSizes 的校验，第三项的编号必须与第二项自洽，第四项为非负整数。
 func TestParseFormulaSizeReport(t *testing.T) {
-	if r, ok := parseFormulaSizeReport(typstCmdResult{stdout: "[2,1,[0]]"}, 1); !ok || r.Display != 2 || r.Small != 1 || !reflect.DeepEqual(r.SmallCells, []int{0}) {
+	if r, ok := parseFormulaSizeReport(typstCmdResult{stdout: "[2,1,[0],3]"}, 1); !ok || r.Display != 2 || r.Small != 1 || !reflect.DeepEqual(r.SmallCells, []int{0}) || r.DispFallbacks != 3 {
 		t.Fatalf("good report rejected: %+v ok=%v", r, ok)
 	}
-	if r, ok := parseFormulaSizeReport(typstCmdResult{stdout: "[0,0,[]]"}, 0); !ok || r.Small != 0 || len(r.SmallCells) != 0 {
+	if r, ok := parseFormulaSizeReport(typstCmdResult{stdout: "[0,0,[],0]"}, 0); !ok || r.Small != 0 || len(r.SmallCells) != 0 || r.DispFallbacks != 0 {
 		t.Fatalf("empty report rejected: %+v ok=%v", r, ok)
 	}
 	for _, bad := range []struct {
 		stdout string
 		cells  int
 	}{
-		{"[0,1,[0,1]]", 2},   // 偏小个数与编号个数不一致
-		{"[0,1,[]]", 1},      // 同上
-		{"[0,1,[5]]", 1},     // 编号越界
-		{"[0,1,[-1]]", 1},    // 编号为负
-		{"[0,1,[null]]", 1},  // 编号缺失
-		{"[0,1,[0],[1]]", 1}, // 多余元素
-		{"[0,1,0]", 1},       // 第三项不是数组
-		{"[0,1]", 1},         // 旧的二元组不是这份报告
-		{"[0,2,[0,1]]", 1},   // 偏小数超过表内公式总数
-		{"[-1,0,[]]", 1},     // 行间数为负
-		{"[0,null,[]]", 1},   // 第二项缺失
-		{"[0,0,[]", 1},       // 不是合法 JSON
+		{"[0,1,[0,1],0]", 2},  // 偏小个数与编号个数不一致
+		{"[0,1,[],0]", 1},     // 同上
+		{"[0,1,[5],0]", 1},    // 编号越界
+		{"[0,1,[-1],0]", 1},   // 编号为负
+		{"[0,1,[null],0]", 1}, // 编号缺失
+		{"[0,1,[0],-1]", 1},   // 降级数为负
+		{"[0,1,[0],null]", 1}, // 降级数缺失
+		{"[0,1,[0],0,1]", 1},  // 多余元素
+		{"[0,1,0,0]", 1},      // 第三项不是数组
+		{"[0,1,[0]]", 1},      // 旧的三元组不是这份报告
+		{"[0,1]", 1},          // 旧的二元组不是这份报告
+		{"[0,2,[0,1],0]", 1},  // 偏小数超过表内公式总数
+		{"[-1,0,[],0]", 1},    // 行间数为负
+		{"[0,null,[],0]", 1},  // 第二项缺失
+		{"[0,0,[],0", 1},      // 不是合法 JSON
 	} {
 		if _, ok := parseFormulaSizeReport(typstCmdResult{stdout: bad.stdout}, bad.cells); ok {
 			t.Errorf("accepted invalid report %q (cells=%d)", bad.stdout, bad.cells)
 		}
 	}
 	for _, res := range []typstCmdResult{
-		{stdout: "[0,0,[]]", stdioTruncated: true},
-		{stdout: "[0,0,[]]", stderr: "warning"},
-		{stdout: "[0,0,[]]", err: errors.New("exit 1")},
+		{stdout: "[0,0,[],0]", stdioTruncated: true},
+		{stdout: "[0,0,[],0]", stderr: "warning"},
+		{stdout: "[0,0,[],0]", err: errors.New("exit 1")},
 	} {
 		if _, ok := parseFormulaSizeReport(res, 1); ok {
 			t.Errorf("accepted report from failed or truncated eval: %+v", res)

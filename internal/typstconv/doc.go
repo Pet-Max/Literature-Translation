@@ -36,6 +36,7 @@ type DocOptions struct {
 	LandscapeTables      map[int]bool
 	PreferReadableTables bool // 仅支持局部横页重试的导出器开启。
 	CellMathRawFallback  map[int]bool
+	BreakTokens          map[string]bool // 两遍法重排时允许在纯文本节点补零宽换行机会的独立长串集合。
 	ResolveImage         func(src string) (ImageResolved, error)
 }
 
@@ -64,40 +65,41 @@ func (e *ConvertError) Unwrap() error { return e.Cause }
 
 // ConvertStats 记录一次文档转换的全部核对统计。
 type ConvertStats struct {
-	Scientific            render.ScientificAudit `json:"scientific"`
-	RestrictedFormulas    int                    `json:"restricted_formulas,omitempty"`
-	FormulaFallbacks      int                    `json:"formula_fallbacks"` // FormulaErrors 的子集
-	InputBytes            int                    `json:"input_bytes"`
-	OutputBytes           int                    `json:"output_bytes"`
-	TexFixes              render.TexFixStats     `json:"tex_fixes,omitempty"`
-	TexAffected           int                    `json:"tex_affected"`
-	RawHTMLOmitted        int                    `json:"raw_html_omitted"`
-	DisplayFormulas       int                    `json:"display_formulas"`
-	InlineFormulas        int                    `json:"inline_formulas"`
-	TaggedFormulas        int                    `json:"tagged_formulas"`
-	AutoNumberedFormulas  int                    `json:"auto_numbered_formulas"`
-	FormulaErrors         int                    `json:"formula_errors"`
-	FormulaErrorsKnown    bool                   `json:"formula_errors_known"`
-	TableMath             int                    `json:"table_math,omitempty"`
-	Tables                int                    `json:"tables"`
-	CodeBlocks            int                    `json:"code_blocks"`
-	Images                int                    `json:"images"`
-	NetworkImagesSkipped  int                    `json:"network_images_skipped"`
-	DataImages            int                    `json:"data_images"`
-	MarkersSkipped        int                    `json:"markers_skipped"`
-	BoldStrokedRuns       int                    `json:"bold_stroked_runs"`
-	BoldStrokedChars      int                    `json:"bold_stroked_chars"`
-	BoldTrueRuns          int                    `json:"bold_true_runs"`
-	BoldUncoveredChars    int                    `json:"bold_uncovered_chars"`
-	MissingGlyphCount     int                    `json:"missing_glyph_count,omitempty"`
-	MissingGlyphSamples   []string               `json:"missing_glyph_samples,omitempty"`
-	FontDecisions         []FontDecision         `json:"font_decisions,omitempty"`
-	SpanCheckTotal        int                    `json:"span_check_total"`
-	SpanCheckAccounted    int                    `json:"span_check_accounted"`
-	TableIncomplete       bool                   `json:"table_incomplete,omitempty"`
-	FigureWarnings        []string               `json:"figure_warnings,omitempty"`
-	TableDegradedWarnings []string               `json:"table_degraded_warnings,omitempty"`
-	Warnings              []string               `json:"warnings,omitempty"`
+	Scientific                 render.ScientificAudit `json:"scientific"`
+	RestrictedFormulas         int                    `json:"restricted_formulas,omitempty"`
+	FormulaFallbacks           int                    `json:"formula_fallbacks"` // FormulaErrors 的子集
+	InputBytes                 int                    `json:"input_bytes"`
+	OutputBytes                int                    `json:"output_bytes"`
+	TexFixes                   render.TexFixStats     `json:"tex_fixes,omitempty"`
+	TexAffected                int                    `json:"tex_affected"`
+	RawHTMLOmitted             int                    `json:"raw_html_omitted"`
+	DisplayFormulas            int                    `json:"display_formulas"`
+	InlineFormulas             int                    `json:"inline_formulas"`
+	TaggedFormulas             int                    `json:"tagged_formulas"`
+	AutoNumberedFormulas       int                    `json:"auto_numbered_formulas"`
+	FormulaErrors              int                    `json:"formula_errors"`
+	FormulaErrorsKnown         bool                   `json:"formula_errors_known"`
+	TableMath                  int                    `json:"table_math,omitempty"`
+	Tables                     int                    `json:"tables"`
+	CodeBlocks                 int                    `json:"code_blocks"`
+	Images                     int                    `json:"images"`
+	NetworkImagesSkipped       int                    `json:"network_images_skipped"`
+	DataImages                 int                    `json:"data_images"`
+	MarkersSkipped             int                    `json:"markers_skipped"`
+	BoldStrokedRuns            int                    `json:"bold_stroked_runs"`
+	BoldStrokedChars           int                    `json:"bold_stroked_chars"`
+	BoldTrueRuns               int                    `json:"bold_true_runs"`
+	BoldUncoveredChars         int                    `json:"bold_uncovered_chars"`
+	MissingGlyphCount          int                    `json:"missing_glyph_count,omitempty"`
+	MissingGlyphSamples        []string               `json:"missing_glyph_samples,omitempty"`
+	FontDecisions              []FontDecision         `json:"font_decisions,omitempty"`
+	SpanCheckTotal             int                    `json:"span_check_total"`
+	SpanCheckAccounted         int                    `json:"span_check_accounted"`
+	BreakOpportunitiesInserted int                    `json:"break_opportunities_inserted,omitempty"`
+	TableIncomplete            bool                   `json:"table_incomplete,omitempty"`
+	FigureWarnings             []string               `json:"figure_warnings,omitempty"`
+	TableDegradedWarnings      []string               `json:"table_degraded_warnings,omitempty"`
+	Warnings                   []string               `json:"warnings,omitempty"`
 }
 
 // DocResult 是一次文档转换的产出。
@@ -214,10 +216,11 @@ func Convert(md string, opt DocOptions) (res DocResult, err error) {
 		out.WriteString(sharedAlignment)
 	}
 	if res.Stats.FormulaFallbacks > 0 {
-		// Literal text, never evaluated as Typst. Allow long tokens to wrap in narrow cells.
+		// 按字面文本输出，不作为 Typst 代码求值；通过公共 litrawsrc 辅助函数分段包装，
+		// 使超长记号在窄单元格内顺畅换行且无需逐字符建盒。
 		out.WriteString(`
 #let formulasource(src) = text(fill: rgb("#b42318"), size: 0.88em)[
-  #strong[【公式未排版 · 原始源码】]#src.split("\n").map(line => line.clusters().map(c => box(text(c))).join()).join(linebreak())
+  #strong[【公式未排版 · 原始源码】]#litrawsrc(src)
 ]
 `)
 	}
@@ -225,7 +228,7 @@ func Convert(md string, opt DocOptions) (res DocResult, err error) {
 		// FormulaRed 必须保留用户原始冻结公式（含定界符），非可执行文本且允许长串折行。
 		out.WriteString(`
 #let formulaerror(src) = text(fill: rgb("#b42318"), size: 0.88em)[
-  #strong[公式渲染失败：]#src.split("\n").map(line => line.clusters().map(c => box(text(c))).join()).join(linebreak())
+  #strong[公式渲染失败：]#litrawsrc(src)
 ]
 `)
 	}
@@ -398,7 +401,9 @@ func (c *docCtx) preamble(docTitle string) string {
   #show heading: set heading(outlined: false, bookmarked: false)
   #body
 ]
-#let fitdisp(body, tag: none) = context {
+// litrawsrc：按换行拆行后每 6 个字素集群封装为不可断小盒，使红框兜底源码在窄列内稳妥折行。
+#let litrawsrc(src) = src.split("\n").map(line => line.clusters().chunks(6).map(ch => box(text(ch.join()))).join()).join(linebreak())
+#let fitdisp(body, tag: none, raw: none) = context {
   let base = text.size
   layout(avail => {
     let tagbox = if tag == none { none } else { pad(left: 8pt)[#tag] }
@@ -407,6 +412,9 @@ func (c *docCtx) preamble(docTitle string) string {
     let w = measure(body).width
     let ratio = if maxw <= 0pt { 0.0 } else if w > maxw { maxw / w } else { 1.0 }
     if maxw <= 0pt or ratio * base < 4.5pt {
+      if raw != none {
+        return block(width: 100%%, above: 0.7em, below: 0.7em)[#metadata("lit-disp-fallback")<lit-disp-fallback>#text(fill: rgb("#b42318"), size: 0.88em)[#strong[【公式过宽 · 原始源码】]#litrawsrc(raw)]]
+      }
       panic("LIT-DISP-OVERFLOW")
     }
     let warnmeta = if ratio < 0.55 { [#metadata("lit-small-formula")<lit-small-formula>] } else { none }
@@ -429,6 +437,31 @@ func (c *docCtx) preamble(docTitle string) string {
         align: (center + horizon, right + horizon),
         fitted, tagbox,
       )]
+    }
+  })
+}
+#let fitdisprows(rows, raw) = context {
+  let base = text.size
+  layout(avail => {
+    let overflow = false
+    for item in rows {
+      let tw = if item.tag == none { 0pt } else { measure(pad(left: 8pt)[#item.tag]).width }
+      let maxw = avail.width - tw
+      let w = measure(item.body).width
+      let ratio = if maxw <= 0pt { 0.0 } else if w > maxw { maxw / w } else { 1.0 }
+      if maxw <= 0pt or ratio * base < 4.5pt {
+        overflow = true
+        break
+      }
+    }
+    if overflow {
+      block(width: 100%%, above: 0.7em, below: 0.7em)[#metadata("lit-disp-fallback")<lit-disp-fallback>#text(fill: rgb("#b42318"), size: 0.88em)[#strong[【公式过宽 · 原始源码】]#litrawsrc(raw)]]
+    } else {
+      for item in rows {
+        item.before
+        fitdisp(item.body, tag: item.tag)
+        item.after
+      }
     }
   })
 }
@@ -484,6 +517,7 @@ func (c *docCtx) preamble(docTitle string) string {
     align(center, block(breakable: false, scale(x: s * 100%%, y: s * 100%%, reflow: true)[#img]))
   }
 })
+#let needlandscape(tbl) = panic("LIT-TBL-NEED-LANDSCAPE:" + str(tbl))
 #let fitcellmath(body, maxw, tbl: 0, mid: 0, flipped: false, goal: 0.0, frac-inline: false) = context {
   let base = text.size
   let w = measure(body).width
@@ -493,7 +527,7 @@ func (c *docCtx) preamble(docTitle string) string {
     let ratio = maxw / w
     if ratio * base < 4.5pt or (not flipped and ratio < goal) {
       if not flipped {
-        panic("LIT-TBL-NEED-LANDSCAPE:" + str(tbl))
+        needlandscape(tbl)
       } else {
         panic("LIT-TBL-MATH-OVERFLOW:" + str(tbl) + ":" + str(mid))
       }
@@ -518,8 +552,11 @@ func (c *docCtx) preamble(docTitle string) string {
   }
   body
 })
-#let autotbl(cols, pad, samples, bodyFn) = layout(avail => {
+#let autotbl(cols, pad, samples, bodyFn, tbl: 0, can-widen: false) = layout(avail => {
   if cols > 0 and avail.width / cols < 18pt {
+    if can-widen {
+      needlandscape(tbl)
+    }
     return fittbl(cols, [])
   }
   let ideal = range(cols).map(_ => 20pt)
@@ -1003,6 +1040,8 @@ func (c *docCtx) emitTable(b *strings.Builder, tbl *extast.Table, indent string)
 	// flipped 只表示“局部横页已请求过，不要再要”：表内公式低于 4.5pt 时按 LIT-TBL-MATH-OVERFLOW
 	// 处理（开启「异常公式标红继续导出」时据此退回源码），而不是再次请求横页。它不等于表格真的排进了横页块。
 	c.curTableFlipped = flipped
+	// curTableCanWiden 仅在顶层表格、允许横页重试且尚未请求横页时为 true；
+	// 处于引用块/列表等容器内或已切换横页的表不再触发 LIT-TBL-NEED-LANDSCAPE。
 	c.curTableCanWiden = topLevel && c.opt.PreferReadableTables && !flipped
 	if !topLevel {
 		c.containerTables = append(c.containerTables, tblID)
@@ -1179,7 +1218,7 @@ func (c *docCtx) emitTable(b *strings.Builder, tbl *extast.Table, indent string)
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString(blockIndent + "  ))\n")
+	b.WriteString(blockIndent + "  ), tbl: " + strconv.Itoa(tblID) + ", can-widen: " + strconv.FormatBool(c.curTableCanWiden) + ")\n")
 	b.WriteString(blockIndent + "]\n\n")
 	if flipped && topLevel && !c.inLandscapePage {
 		b.WriteString(indent + "]\n\n")
@@ -1534,6 +1573,11 @@ func (c *docCtx) pushTextOrWrite(b *strings.Builder, plain string) {
 		return
 	}
 	c.recordGlyphCoverage(plain)
+	if len(c.opt.BreakTokens) > 0 {
+		var inserted int
+		plain, inserted = insertBreakOpportunitiesInPlain(plain, c.opt.BreakTokens)
+		c.stats.BreakOpportunitiesInserted += inserted
+	}
 	c.writeSamplePlain(plain)
 	if c.inBold && !c.inHeader {
 		for _, r := range splitBoldRuns(plain, c.stack) {
@@ -1674,8 +1718,9 @@ func (c *docCtx) emitFrozenInline(b *strings.Builder, raw string) error {
 		if err != nil {
 			return err
 		}
-		b.WriteString("#" + fn + "[" + subBuf.String() + "]")
-		c.writeSample("#" + fn + "[" + subSample.String() + "]")
+		// 行尾分号终止函数调用，避免后续紧跟的 [ 被解析为第二个参数，或紧跟的 . 被解析为字段访问。
+		b.WriteString("#" + fn + "[" + subBuf.String() + "];")
+		c.writeSample("#" + fn + "[" + subSample.String() + "];")
 		return nil
 	}
 	if render.IsDisplayMathSpan(raw) {
@@ -1861,7 +1906,7 @@ func (c *docCtx) emitDisplayFormulaSpan(b *strings.Builder, indent, raw string) 
 		return nil
 	}
 	if res.Env != "" {
-		c.emitDisplayEnv(b, indent, res)
+		c.emitDisplayEnv(b, indent, res, raw)
 		return nil
 	}
 	tagArg := "none"
@@ -1873,7 +1918,11 @@ func (c *docCtx) emitDisplayFormulaSpan(b *strings.Builder, indent, raw string) 
 	if code == "" {
 		code = "#h(0pt)"
 	}
-	b.WriteString(indent + "#fitdisp($ " + code + " $, tag: " + tagArg + ")\n\n")
+	rawArg := ""
+	if c.opt.FormulaFallback && raw != "" {
+		rawArg = ", raw: " + typstStringPreserveLF(raw)
+	}
+	b.WriteString(indent + "#fitdisp($ " + code + " $, tag: " + tagArg + rawArg + ")\n\n")
 	return nil
 }
 
@@ -1892,11 +1941,59 @@ func emitEnvHlines(b *strings.Builder, indent string, lines []bool) {
 	b.WriteString(indent + "#block(width: 100%, above: 0.15em, below: 0.15em)[#context align(center, stack(dir: ttb, spacing: 0.15em, " + strings.Join(strokes, ", ") + "))]\n")
 }
 
-func (c *docCtx) emitDisplayEnv(b *strings.Builder, indent string, res FormulaResult) {
+// hasEnvHlines 报告多行环境的 \hline 记录中是否有任一非空（即环境至少带一条横线）。
+func hasEnvHlines(hlines [][]bool) bool {
+	for _, group := range hlines {
+		if len(group) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *docCtx) emitDisplayEnv(b *strings.Builder, indent string, res FormulaResult, raw string) {
 	e := texEnvs[res.Env]
 	e.pairGap = e.pairGap || res.PairGap
-	if c.emitAligned(b, indent, res, e) {
+	if c.emitAligned(b, indent, res, e, raw) {
 		return
+	}
+	if c.opt.FormulaFallback && raw != "" && len(res.Rows) > 0 && (len(res.Rows) > 1 || hasEnvHlines(res.Hlines)) {
+		b.WriteString(indent + "#fitdisprows((\n")
+		for idx, row := range res.Rows {
+			tagArg := c.rowTag(row)
+			var eq string
+			if len(row.Cells) <= 1 {
+				cell := "#h(0pt)"
+				if len(row.Cells) == 1 && strings.TrimSpace(row.Cells[0]) != "" {
+					cell = row.Cells[0]
+				}
+				eq = "$ " + cell + " $"
+			} else {
+				single := []texEnvRow{{cells: make([]texEnvCell, len(row.Cells))}}
+				for i, cell := range row.Cells {
+					single[0].cells[i] = texEnvCell{code: cell, node: strings.TrimSpace(cell) != ""}
+				}
+				eq = "$ " + envCode(e, nil, "c", single, nil) + " $"
+			}
+			b.WriteString(indent + "  (body: " + eq + ", tag: " + tagArg + ", before: [")
+			if idx < len(res.Hlines) {
+				emitEnvHlines(b, "", res.Hlines[idx])
+			}
+			b.WriteString("], after: [")
+			if idx+1 < len(res.Rows) && row.Gap != 0 {
+				b.WriteString("#v(" + emLength(row.Gap) + ")")
+			}
+			if idx+1 == len(res.Rows) && len(res.Rows) < len(res.Hlines) {
+				emitEnvHlines(b, "", res.Hlines[len(res.Rows)])
+			}
+			b.WriteString("]),\n")
+		}
+		b.WriteString(indent + "), " + typstStringPreserveLF(raw) + ")\n\n")
+		return
+	}
+	rawArg := ""
+	if c.opt.FormulaFallback && raw != "" {
+		rawArg = ", raw: " + typstStringPreserveLF(raw)
 	}
 	for idx, row := range res.Rows {
 		if idx < len(res.Hlines) {
@@ -1917,7 +2014,7 @@ func (c *docCtx) emitDisplayEnv(b *strings.Builder, indent string, res FormulaRe
 			}
 			eq = "$ " + envCode(e, nil, "c", single, nil) + " $"
 		}
-		b.WriteString(indent + "#fitdisp(" + eq + ", tag: " + tagArg + ")\n")
+		b.WriteString(indent + "#fitdisp(" + eq + ", tag: " + tagArg + rawArg + ")\n")
 		if idx+1 < len(res.Rows) && row.Gap != 0 {
 			b.WriteString(indent + "#v(" + emLength(row.Gap) + ")\n")
 		}
@@ -2087,6 +2184,15 @@ func (c *docCtx) markNodePlaceholdersOmitted(n ast.Node) {
 	}
 }
 
+// isPUARune 报告码点是否落入 Unicode 私用区（BMP PUA / Plane 15 / Plane 16）。
+// 私用区码点无跨字体通用语义，若直接传入 Typst 会回落到系统图标/符号回退字体印出乱码；
+// 统一替换为中性占位框 □，同时在字体覆盖检查中恒返回未覆盖以保留缺字告警。
+func isPUARune(r rune) bool {
+	return (r >= 0xE000 && r <= 0xF8FF) ||
+		(r >= 0xF0000 && r <= 0xFFFFD) ||
+		(r >= 0x100000 && r <= 0x10FFFD)
+}
+
 // escapeTypstMarkup 把任意用户文本安全转义为 Typst 标记文本，确保任何特殊字符序列
 // 都只能作为普通文字显示，不会触发脚本调用、注释、列表、标题或连字符替换。
 func escapeTypstMarkup(s string) string {
@@ -2095,6 +2201,10 @@ func escapeTypstMarkup(s string) string {
 	runes := []rune(s)
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
+		if isPUARune(r) {
+			b.WriteRune('□')
+			continue
+		}
 		switch r {
 		case '\\', '#', '$', '@', '<', '>', '[', ']', '(', ')', '*', '_', '`', '~', '/':
 			b.WriteByte('\\')

@@ -248,12 +248,16 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 		zhMD = filepath.Join(parseDir, stem+"_zh.md")
 	}
 
-	// [0/4] 先检查本地文字层；正文信息不足时，改用解析后的 Markdown 判断。
-	// 后续步骤复用已提取的文字，避免同一个 PDF 读取两遍。
+	// [0/4] 先检查本地文字层并抽样判定扫描件特征；正文信息不足时，改用解析后的 Markdown 判断。
+	// 后续步骤复用已提取的文字与扫描判定结果，避免同一个 PDF 读取两遍。
 	var srcText string
 	var languageKnown bool
-	if text, err := pdftext.ExtractText(input.Path); err == nil {
+	var scannedPDF bool
+	var scannedKnown bool
+	if text, scanned, err := pdftext.ExtractTextForRepair(input.Path); err == nil {
 		srcText = text
+		scannedPDF = scanned
+		scannedKnown = true
 		var chinese bool
 		chinese, languageKnown = PDFTextLanguage(text)
 		if chinese {
@@ -316,16 +320,31 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 			backupRaw()
 			p.stage("拼写校准")
 			if strings.TrimSpace(srcText) == "" {
-				if text, err := pdftext.ExtractText(input.Path); err == nil {
+				if text, scanned, err := pdftext.ExtractTextForRepair(input.Path); err == nil {
 					srcText = text
+					scannedPDF = scanned
+					scannedKnown = true
 				}
 			}
 			if strings.TrimSpace(srcText) == "" {
 				p.warnf("文本抽取失败，跳过词级/符号校准，仅执行无损结构还原")
 			} else {
 				repairedFull = true
+				spellingEnabled := cfg.Repair.Spelling
+				if spellingEnabled {
+					scanned := scannedPDF
+					if !scannedKnown {
+						var serr error
+						scanned, serr = pdftext.IsScannedPDF(input.Path)
+						scannedKnown = serr == nil
+					}
+					if scannedKnown && scanned {
+						spellingEnabled = false
+						p.warnf("检测到扫描件 PDF（内嵌 OCR 文本层噪声高），自动关闭词级拼写校准，仅保留结构还原与符号修复")
+					}
+				}
 				st, err := repair.Apply(res.MDPath, srcText, repair.Options{
-					Spelling: cfg.Repair.Spelling,
+					Spelling: spellingEnabled,
 					Symbols:  cfg.Repair.Symbols,
 				})
 				if reject := p.checkTableInput(st); reject != nil {
@@ -337,6 +356,8 @@ func (p *Pipeline) RunPDF(ctx context.Context, pdfPath, outDirOverride string, p
 					p.logf("拼写校准：修正 %d，合并 %d，拆分 %d，符号 %d，上下文 %d，表格 %d，算法块 %d，重音符 %d，控制码 %d，行间公式 %d，上下标 %d，数学区 %d",
 						st.Fixed, st.Merged, st.Split, st.Syms, st.Ctx, st.Tables, st.AlgoBlocks, st.Accents, st.Ctrl, st.Display, st.SupSub, st.MathFix)
 					p.warnUnanchoredControlChars(st.Details)
+					p.warnReplacementChars(st.ReplacementChars)
+					p.warnPUAChars(st.PUAChars)
 				}
 			}
 		} else {
@@ -459,9 +480,9 @@ func fileSize(path string) int64 {
 // Recalibrate 对已解析的英文 MD 离线重跑校准（不烧 MinerU 配额）：
 // 取原 PDF 文本层 → repair.Apply 原地改写（改写前备份 <名>.md.bak）。
 // 供存量文档在新版校准规则下重新加工，也用于人工抽查修复明细。
-// 显式的修复命令，始终跑全量（符号 + 词级），不受 repair 配置开关限制。
+// 显式的修复命令，默认跑全量（符号 + 词级），不受 repair 配置开关限制；PDF 判定为扫描件时关闭词级拼写校准。
 func (p *Pipeline) Recalibrate(ctx context.Context, mdPath, pdfPath string) (*repair.Stats, error) {
-	srcText, err := pdftext.ExtractText(pdfPath)
+	srcText, scanned, err := pdftext.ExtractTextForRepair(pdfPath)
 	if err != nil {
 		return nil, fmt.Errorf("文本抽取失败: %w", err)
 	}
@@ -477,7 +498,12 @@ func (p *Pipeline) Recalibrate(ctx context.Context, mdPath, pdfPath string) (*re
 			}
 		}
 	}
-	st, err := repair.Apply(mdPath, srcText, repair.Options{Spelling: true, Symbols: true})
+	spellingEnabled := true
+	if scanned {
+		spellingEnabled = false
+		p.warnf("检测到扫描件 PDF（内嵌 OCR 文本层噪声高），自动关闭词级拼写校准，仅保留结构还原与符号修复")
+	}
+	st, err := repair.Apply(mdPath, srcText, repair.Options{Spelling: spellingEnabled, Symbols: true})
 	if reject := p.checkTableInput(st); reject != nil {
 		return nil, reject
 	}
@@ -485,7 +511,25 @@ func (p *Pipeline) Recalibrate(ctx context.Context, mdPath, pdfPath string) (*re
 		return nil, err
 	}
 	p.warnUnanchoredControlChars(st.Details)
+	p.warnReplacementChars(st.ReplacementChars)
+	p.warnPUAChars(st.PUAChars)
 	return &st, nil
+}
+
+// warnReplacementChars 在解析文本残留 U+FFFD 替换符时输出非阻断来源校准提示。
+func (p *Pipeline) warnReplacementChars(n int) {
+	if p == nil || n <= 0 {
+		return
+	}
+	p.warnf("来源校准提示：解析文本包含 %d 处 U+FFFD 替换符（源 PDF 字体编码或上游 OCR 字符缺失），无法自动还原，请对照原 PDF 核对对应上下文", n)
+}
+
+// warnPUAChars 在解析文本残留 Unicode 私用区字符时输出非阻断来源校准提示。
+func (p *Pipeline) warnPUAChars(n int) {
+	if p == nil || n <= 0 {
+		return
+	}
+	p.warnf("来源校准提示：解析文本包含 %d 处 Unicode 私用区（PUA）字符（源 PDF 字体私有编码映射缺失），无法安全猜测原字符，请对照原 PDF 核对对应上下文", n)
 }
 
 var ctrlDetailCodeRe = regexp.MustCompile(`U\+[0-9A-F]{4}`)

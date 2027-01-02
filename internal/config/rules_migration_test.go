@@ -1,6 +1,6 @@
 // rules_migration_test.go — 9 套多学科预设出厂种子与存量无损迁移测试：
 // 现行原稿改名迁移不改正文（指纹零影响）、历史未编辑原稿一次性自动升版、
-// v1→v2 无损追加 7 套新增具体学科预设、绝不复活老用户主动删除的预设、
+// v0/v1 无损追加 7 套具体学科预设、v2→v3 全 9 套原稿就地升版、绝不复活老用户主动删除的预设、
 // 自定义同名预设与未应用草稿完整保留、严格幂等。
 package config
 
@@ -94,9 +94,10 @@ func TestMigrateLegacyEditedPreset(t *testing.T) {
 }
 
 // TestMigrateNoResurrectDeletedPreset
-//  1. v1 老用户已删掉「通用学术」（只剩物理、stock_version=1）：升 v2 时仅追加 7 套新增具体学科，
+//  1. v1 老用户已删掉「通用学术」（只剩物理、stock_version=1）：升 v3 时仅追加 7 套新增具体学科，
 //     绝不复活老用户已删的「通用学术」（总数=8）；
-//  2. v2 用户主动删掉部分学科预设后再次加载（stock_version=2）：绝不复活任何已删预设。
+//  2. v2 用户主动删掉部分学科预设后升级（stock_version=2）：仅就地升级保留项，绝不复活已删预设；
+//  3. v3 用户主动删掉部分学科预设后再次加载（stock_version=3）：绝不复活任何已删预设。
 func TestMigrateNoResurrectDeletedPreset(t *testing.T) {
 	c := Default()
 	if err := json.Unmarshal([]byte(`{"rules":{"active":"物理","stock_version":1,"presets":[{"name":"物理","text":`+quote(DefaultRules)+`}]}}`), c); err != nil {
@@ -104,7 +105,7 @@ func TestMigrateNoResurrectDeletedPreset(t *testing.T) {
 	}
 	c.Normalize()
 	if len(c.Rules.Presets) != 8 {
-		t.Fatalf("v1 升 v2 不应复活已删通用学术，期望 1+7=8 套，实际 %d", len(c.Rules.Presets))
+		t.Fatalf("v1 升 v3 不应复活已删通用学术，期望 1+7=8 套，实际 %d", len(c.Rules.Presets))
 	}
 	for _, p := range c.Rules.Presets {
 		if p.Name == "通用学术" {
@@ -115,19 +116,29 @@ func TestMigrateNoResurrectDeletedPreset(t *testing.T) {
 		t.Fatalf("StockVersion = %d, 期望 %d", c.Rules.StockVersion, stockRulesVersion)
 	}
 
-	// v2 完成后用户删除到只剩 1 套「物理」，重新加载绝不复活任何学科预设
+	// v2 用户删除到只剩 1 套「物理」，升 v3 时绝不复活任何已删学科预设
 	cV2 := Default()
 	if err := json.Unmarshal([]byte(`{"rules":{"active":"物理","stock_version":2,"presets":[{"name":"物理","text":`+quote(DefaultRules)+`}]}}`), cV2); err != nil {
 		t.Fatal(err)
 	}
 	cV2.Normalize()
-	if len(cV2.Rules.Presets) != 1 || cV2.Rules.Active != "物理" {
-		t.Fatalf("v2 已删预设被复活：presets=%d", len(cV2.Rules.Presets))
+	if len(cV2.Rules.Presets) != 1 || cV2.Rules.Active != "物理" || cV2.Rules.StockVersion != stockRulesVersion {
+		t.Fatalf("v2 升 v3 已删预设被复活：presets=%d ver=%d", len(cV2.Rules.Presets), cV2.Rules.StockVersion)
+	}
+
+	// v3 完成后用户删除到只剩 1 套「物理」，重新加载绝不复活任何学科预设
+	cV3 := Default()
+	if err := json.Unmarshal([]byte(`{"rules":{"active":"物理","stock_version":3,"presets":[{"name":"物理","text":`+quote(DefaultRules)+`}]}}`), cV3); err != nil {
+		t.Fatal(err)
+	}
+	cV3.Normalize()
+	if len(cV3.Rules.Presets) != 1 || cV3.Rules.Active != "物理" {
+		t.Fatalf("v3 已删预设被复活：presets=%d", len(cV3.Rules.Presets))
 	}
 }
 
 // TestMigrateV1ToV2PreservesUserSameNameAndDrafts v1 老用户已自建同名「计算机」并带草稿：
-// 升级到 v2 时 100% 保留用户「计算机」正文与草稿，仅追加其余 6 套新学科，且未编辑的 v1.6.1「通用学术」自动升版。
+// 升级至现行版本（v3）时 100% 保留用户「计算机」正文与草稿，仅追加其余 6 套新学科，且未编辑的 v1.6.1「通用学术」自动升版。
 func TestMigrateV1ToV2PreservesUserSameNameAndDrafts(t *testing.T) {
 	draft := "我的计算机草稿"
 	c := Default()
@@ -259,7 +270,7 @@ func TestMigrateStockPresetsAutoUpgrade(t *testing.T) {
 	if c.Rules.Presets[0].Text != DefaultRules {
 		t.Fatal("未编辑物理原稿（CRLF）应自动升级为新版 DefaultRules")
 	}
-	// 同步验证 v1.6.1 物理原稿（stock_version=1）升 v2 时同样自动升版为 DefaultRules
+	// 同步验证 v1.6.1 物理原稿（stock_version=1）升至现行版本（v3）时同样自动升版为 DefaultRules
 	cPhys := Default()
 	rawPhys := `{"rules":{"active":"物理","stock_version":1,"presets":[{"name":"物理","text":` + quote(v161PhysicsRules) + `}]}}`
 	if err := json.Unmarshal([]byte(rawPhys), cPhys); err != nil {
@@ -267,7 +278,7 @@ func TestMigrateStockPresetsAutoUpgrade(t *testing.T) {
 	}
 	cPhys.Normalize()
 	if cPhys.Rules.Presets[0].Text != DefaultRules {
-		t.Fatal("v1.6.1 未编辑物理原稿升 v2 时应自动升版为现行 DefaultRules")
+		t.Fatal("v1.6.1 未编辑物理原稿升至现行版本时应自动升版为现行 DefaultRules")
 	}
 	if c.Rules.Presets[0].DraftText == nil || *c.Rules.Presets[0].DraftText != draft {
 		t.Fatalf("迁移丢失或改动了未应用草稿: %v", c.Rules.Presets[0].DraftText)
@@ -305,6 +316,81 @@ func TestMigrateStockPresetsAutoUpgrade(t *testing.T) {
 	cReloaded.Normalize()
 	if cReloaded.Rules.Presets[0].Text != v141PhysicsRules {
 		t.Fatal("已完成一次性迁移后，用户主动写回的历史规则不应被再次覆盖")
+	}
+}
+
+// TestMigrateV2ToV3AllNinePresetsAndProtection v1.6.2 (stock_version=2) 升 v3：
+//   - 全部 9 套未编辑原稿（含 CRLF 换行）自动就地升版至现行文案；
+//   - 用户主动删掉的学科预设绝不复活；
+//   - 用户改过 1 字符的学科预设、自定义命名预设、Active 与未应用草稿完整保留。
+func TestMigrateV2ToV3AllNinePresetsAndProtection(t *testing.T) {
+	const (
+		v162Clause1       = "1. ⟦F1⟧ 这类 ⟦F数字⟧ 是软件预先替换的公式、代码、图片或表格数值，必须原样保留，不得增删改写或解读。独行占位符留在原位，行内占位符可随中文语序移动但不能错位。相邻占位符保持原顺序，若内部已带半边括号不要重复补括号，也不要擅自增删 $ 和 $$。\n"
+		v162Clause4Prefix = "4. 标题层级与 # 号数量、列表、引用块、链接和表格都与原文一一对应，标题译得简短准确。链接只译显示文字并保留原 URL，] 和 ( 间不加空格。加粗或斜体紧贴中文引号或括号时，把中文标点放在星号外。表格逐行保持 |、列数、分隔行和 \\| 不变，单元格内不换行，不新增 <br> 等 HTML 标签。<sup> 和 <sub> "
+	)
+	toV162 := func(curr string) string {
+		s := strings.Replace(curr, sharedRuleClause1, v162Clause1, 1)
+		s = strings.Replace(s, sharedRuleClause4Prefix, v162Clause4Prefix, 1)
+		if s == curr {
+			t.Fatal("构造 v1.6.2 历史预设失败")
+		}
+		return s
+	}
+
+	// 1. 全部 9 套未编辑的 v1.6.2 原稿（含 CRLF）在 stock_version=2 时全部就地升版至现行文案
+	stock := StockRulePresets()
+	v2Presets := make([]RulePreset, 0, len(stock))
+	for i, p := range stock {
+		oldText := toV162(p.Text)
+		if i%2 == 0 {
+			oldText = strings.ReplaceAll(oldText, "\n", "\r\n")
+		}
+		v2Presets = append(v2Presets, RulePreset{Name: p.Name, Text: oldText})
+	}
+	cAll := Default()
+	cAll.Rules = Rules{Active: "人文语言", StockVersion: 2, Presets: v2Presets}
+	cAll.Normalize()
+	if len(cAll.Rules.Presets) != 9 || cAll.Rules.StockVersion != stockRulesVersion {
+		t.Fatalf("v2→v3 全量升版后 presets=%d ver=%d", len(cAll.Rules.Presets), cAll.Rules.StockVersion)
+	}
+	for i, want := range stock {
+		if cAll.Rules.Presets[i].Text != want.Text {
+			t.Errorf("预设 %q 未从 v1.6.2 原稿自动升版", want.Name)
+		}
+	}
+	if cAll.Rules.Active != "人文语言" {
+		t.Fatalf("Active = %q, 期望保留 人文语言", cAll.Rules.Active)
+	}
+
+	// 2. v2 用户删除了 6 套预设、改动了「生物医学」1 个字符、保留「计算机」未改且带草稿、新增自定义备份
+	draft := "计算机草稿"
+	editedBio := toV162(BiomedicalRules) + " "
+	v162CS := toV162(ComputerScienceRules)
+	cPartial := Default()
+	cPartial.Rules = Rules{
+		Active:       "计算机",
+		StockVersion: 2,
+		Presets: []RulePreset{
+			{Name: "计算机", Text: v162CS, DraftText: &draft},
+			{Name: "生物医学", Text: editedBio},
+			{Name: "计算机旧版备份", Text: v162CS},
+		},
+	}
+	cPartial.Normalize()
+	if len(cPartial.Rules.Presets) != 3 {
+		t.Fatalf("v2→v3 不应复活已删预设，期望 3 套，实际 %d", len(cPartial.Rules.Presets))
+	}
+	if cPartial.Rules.Presets[0].Text != ComputerScienceRules {
+		t.Fatal("未编辑的 v1.6.2「计算机」原稿应就地升版")
+	}
+	if cPartial.Rules.Presets[0].DraftText == nil || *cPartial.Rules.Presets[0].DraftText != draft {
+		t.Fatalf("v2→v3 迁移丢失草稿: %v", cPartial.Rules.Presets[0].DraftText)
+	}
+	if cPartial.Rules.Presets[1].Text != editedBio {
+		t.Fatal("用户改动 1 字符的「生物医学」预设不应被覆盖")
+	}
+	if cPartial.Rules.Presets[2].Text != v162CS {
+		t.Fatal("自定义命名备份预设不应被自动升版覆盖")
 	}
 }
 

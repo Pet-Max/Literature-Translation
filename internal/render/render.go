@@ -61,7 +61,7 @@ func Build(md string, opt Options) string {
 
 // BuildStats 排版构建的完整统计：Scientific/RestrictedFormulas 为科学命令与受限命令审计，
 // TableAudit/FigureWarnings 为表格与图文防拆散告警，Fixes/Affected 为 TeX 窄清洗命中明细与公式数，
-// RawHTMLOmitted 为被 goldmark 默认安全配置省略的原始 HTML 数量。
+// RawHTMLOmitted 为正文及封面片段中被 goldmark 默认安全配置省略的原始 HTML 数量。
 type BuildStats struct {
 	Scientific         ScientificAudit
 	RestrictedFormulas int
@@ -328,6 +328,8 @@ pre code { padding:0; background:none; }
    拉高，打印后与邻行疏密不均 */
 sup, sub { line-height:0; }
 .ktx { white-space:nowrap; }
+.ktx-wrap, .ktx-wrap .katex, .ktx-wrap .katex-html, .ktx-wrap .katex .base, .ktx-wrap .katex .mord.text { white-space:normal; overflow-wrap:break-word; }
+.ktx-wrap .katex .base { display:inline; }
 .ktx-disp {
   display:block; text-align:center; margin:.7em 0; padding:.15em 0;
   overflow-x:auto; overflow-y:hidden;

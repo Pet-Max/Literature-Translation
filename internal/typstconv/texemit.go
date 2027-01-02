@@ -182,9 +182,13 @@ func typstClass(cls string) string {
 }
 
 // withClass 给一个记号套上它在内嵌 KaTeX里的间距类别。字母、数字与 Typst 的默认规则一致，不必套；
-// 由单个字符构成的定界符也不必套。
+// 由单个字符构成的定界符也不必套。竖线 | / ‖ 在 Typst 里默认是 fence 类（会带定界符间距），
+// 当 KaTeX 判为 ord（如 |x|、\|x\|）时必须显式套 normal 类别以还原紧凑间距。
 func withClass(code, text, cls string, class int) string {
 	c := typstClass(cls)
+	if c == "" && cls == "ord" && (text == "|" || text == "‖") {
+		c = "normal"
+	}
 	if c == "" || (cls == "ord" && class != leafOther) || (len(text) == 1 && strings.ContainsAny(text, "()[]{}")) {
 		return code
 	}

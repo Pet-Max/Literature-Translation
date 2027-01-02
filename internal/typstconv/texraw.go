@@ -9,7 +9,7 @@ import (
 // rawMath 处理数学模式下直接写进公式的字符 ch（连写的数字已经并成一个数）。
 func (p *texParser) rawMath(t token, ch string) texVal {
 	switch ch {
-	case "#", "&", "$":
+	case "#", "&", "$", "^", "_":
 		p.red(t.pos, "现有引擎不接受直接写在公式里的「"+ch+"」")
 	case "~":
 		// 不断开的空格

@@ -123,6 +123,7 @@ func isKnownDiagnosticCode(code string) bool {
 		"table_degraded",
 		"missing_asset",
 		"layout_overflow",
+		"layout_break_opportunities",
 		"engine_failed":
 		return true
 	default:
@@ -164,6 +165,8 @@ func rebuildKnownDiagnosticSummary(d *ContentDiagnostic) {
 		d.Summary = fmt.Sprintf("发现 %d 处字形缺失", d.Count)
 	case "typst_landscape_container_unsupported":
 		d.Summary = typstLandscapeContainerSummary
+	case "layout_break_opportunities":
+		d.Summary = fmt.Sprintf("%d 处无空白长串已补换行机会后重排导出", d.Count)
 	}
 }
 

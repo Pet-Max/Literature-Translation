@@ -90,6 +90,24 @@ func TeXCmdSpec(name string) []TeXArgKind {
 	return texCmdArgTable[name]
 }
 
+// TeXAccentWrapCmds 为需外包一层 {...} 才能修饰字体/文本命令的无括号单参重音与划线宏（由 repair 与 render 共用）。
+var TeXAccentWrapCmds = map[string]bool{
+	"mathring": true, "hat": true, "widehat": true, "bar": true,
+	"tilde": true, "widetilde": true, "vec": true,
+	"dot": true, "ddot": true, "dddot": true,
+	"check": true, "breve": true, "acute": true, "grave": true,
+	"overline": true, "underline": true,
+}
+
+// TeXAccentFontArgCmds 为紧跟在重音/划线宏之后接收单个 {...} 参数的字体与文本命令（由 repair 与 render 共用）。
+var TeXAccentFontArgCmds = map[string]bool{
+	"mathrm": true, "mathbf": true, "mathit": true, "mathsf": true,
+	"mathcal": true, "mathbb": true, "mathfrak": true, "mathscr": true, "mathtt": true,
+	"boldsymbol": true, "bm": true,
+	"text": true, "textrm": true, "textbf": true, "textit": true, "textsf": true, "texttt": true,
+	"operatorname": true,
+}
+
 // SkipTeXVerb 若 s[i:] 为合法 \verb[*]<sep>...<sep>，返回闭合分隔符之后的下标；
 // 规则与 KaTeX 0.16.22 一致：非星号允许 @ 等任意 BMP 单 UTF-16 码元（拒绝星号、ASCII 字母及非 BMP 字符），
 // 星号形式允许 ] 等任意 BMP 单 UTF-16 码元；行尾字符仅在未先遇到闭合分隔符时判定失败。
@@ -1909,6 +1927,11 @@ func cleanCell(s string) string {
 					i = end + 2
 					continue
 				}
+				// 单元格内未闭合的 `$$` 不可跨格并入后续公式，逐个转义为字面 `$`
+				flushPlain()
+				parts = append(parts, part{kind: partCurrDollar, text: "$"}, part{kind: partCurrDollar, text: "$"})
+				i += 2
+				continue
 			} else if end := scanTeXMathClose(s, i+1, "$"); end >= 0 {
 				if isCellCurrency(s, i, end+1) {
 					flushPlain()
@@ -1936,6 +1959,13 @@ func cleanCell(s string) string {
 					parts = append(parts, part{kind: partMarkup, text: "$" + inner + "$"})
 				}
 				i = end + 1
+				continue
+			} else {
+				// 单元格内未闭合的单 `$`（如 "$billion"）不可能是合法跨格公式；
+				// 转义为 `\$` 避免拼进管道表同一行后并入后续单元格公式。
+				flushPlain()
+				parts = append(parts, part{kind: partCurrDollar, text: "$"})
+				i++
 				continue
 			}
 		}
@@ -2260,6 +2290,17 @@ func scanTeXMathClose(s string, start int, closeDelim string) int {
 	for i := start; i < len(s); {
 		c := s[i]
 		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			// 单 `$` 行内公式允许单元格内的单行折行，但禁止跨越空行段落边界（\n\s*\n），
+			// 避免未闭合货币符号并入后续跨段内容。
+			if closeDelim == "$" && c == '\n' {
+				j := i + 1
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r') {
+					j++
+				}
+				if j < len(s) && s[j] == '\n' {
+					return -1
+				}
+			}
 			i++
 			continue
 		}
@@ -2269,7 +2310,7 @@ func scanTeXMathClose(s string, start int, closeDelim string) int {
 				j++
 			}
 			if j < len(s) {
-				i = j + 1
+				i = j
 				continue
 			}
 			return -1

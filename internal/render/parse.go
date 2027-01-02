@@ -369,7 +369,7 @@ func (d *Document) parse(md string) {
 		return key
 	}
 	add := func(s string) string {
-		if strings.Contains(s, "⟦M") {
+		if hasSentinel && strings.Contains(s, "⟦M") && renderPhRe.MatchString(s) {
 			return s
 		}
 		return freezeSpan(s)

@@ -357,7 +357,7 @@ function resetMathTables() {
     t.classList.add('tbl-math');
     t.querySelectorAll('.ktx, .ktx-disp').forEach(function (el) {
       el.style.fontSize = '';
-      el.classList.remove('ktx-disp-tag-left');
+      el.classList.remove('ktx-disp-tag-left', 'ktx-wrap');
       delete el.dataset.baseFs;
     });
     t.querySelectorAll('.ktx-disp .katex-html').forEach(function (v) { v.style.paddingRight = ''; });
@@ -655,7 +655,7 @@ function fitPrintFormulas() {
     }
     return parseFloat(el.dataset.baseFs) || 15;
   });
-  inlines.forEach(function (el) { el.style.fontSize = ""; });
+  inlines.forEach(function (el) { el.style.fontSize = ""; el.classList.remove("ktx-wrap"); });
   inlines.forEach(function (el, idx) {
     var base = baseSizes[idx];
     for (var i = 0; i < 10; i++) {
@@ -667,13 +667,33 @@ function fitPrintFormulas() {
       var over = Math.max(leftOver, rightOver);
       if (ink.width <= 0 || over <= 1) { return; }
       var cur = parseFloat(el.style.fontSize) || base;
-      if (cur <= 6.01) { return; }
+      if (cur <= 6.01) { break; }
       var target = ink.width > bounds.width ? bounds.width : Math.max(12, ink.width - over);
       var ratio = Math.min(0.92, target / ink.width);
       if (ink.width <= bounds.width && ratio < 0.72) { ratio = 0.72; }
       var next = Math.max(6, cur * ratio);
       el.style.fontSize = next + "px";
-      if (next <= 6) { return; }
+      if (next <= 6) { break; }
+    }
+    // 若极长行内公式（例如内嵌整句 \text{...}）缩至最小字号 6px 仍越界，仅对含 .mord.text 的文本混排公式放开软折行；
+    // 未晋升横页的表格内数学单元格禁用软折行，保留 6px 供 promoteNarrowMathTables 触发横页晋升；
+    // 折行后仍越界或纯符号公式越界时还原字号，越界由 ContentGate 报告。
+    var finalBounds = getContainerBounds(el);
+    var inUnpromotedMathTable = !!(el.closest && el.closest("table.tbl-math:not(.lit-table-wide-page)"));
+    if (!inUnpromotedMathTable && finalBounds && finalBounds.width > 0 && el.querySelector(".mord.text")) {
+      var finalInk = measureInlineInk(el);
+      if (finalInk.width > 0 && Math.max(finalBounds.left - finalInk.left, finalInk.right - finalBounds.right) > 2) {
+        var prevFs = el.style.fontSize;
+        el.classList.add("ktx-wrap");
+        el.style.fontSize = Math.min(base, Math.max(9.5, base * 0.88)) + "px";
+        var wrappedInk = measureInlineInk(el);
+        var wrappedBounds = getContainerBounds(el);
+        if (wrappedBounds && wrappedBounds.width > 0 && wrappedInk.width > 0 &&
+            Math.max(wrappedBounds.left - wrappedInk.left, wrappedInk.right - wrappedBounds.right) > 2) {
+          el.classList.remove("ktx-wrap");
+          el.style.fontSize = prevFs;
+        }
+      }
     }
   });
 }
@@ -711,6 +731,7 @@ function isolateWideTableFromColumns(t) {
       } else { after.push(ch); }
     }
     if (before.some(isMeaningfulNode)) {
+      topNode.classList.remove('lit-table-wide-quote');
       before.forEach(function (n) { topNode.appendChild(n); });
       var bqMid = topNode.cloneNode(false);
       bqMid.classList.add('lit-table-wide-quote');
@@ -722,6 +743,7 @@ function isolateWideTableFromColumns(t) {
     }
     if (after.some(isMeaningfulNode)) {
       trailingInside = topNode.cloneNode(false);
+      trailingInside.classList.remove('lit-table-wide-quote');
       after.forEach(function (n) { trailingInside.appendChild(n); });
     }
   }
@@ -773,8 +795,9 @@ function isolateWideTableFromColumns(t) {
 // 只根据已经完成字体加载、且有自然字号记录的公式做判断；尺寸未知继续走原有告警，
 // 避免因缺字体或异步布局把普通表格误切成横页。类名一旦加上就保留，保证重复打印准备稳定。
 function promoteNarrowMathTables() {
-  var count = 0;
+  var newlyPromoted = 0;
   document.querySelectorAll('.content table.tbl-math').forEach(function (t) {
+    if (t.classList.contains('lit-table-wide-page')) { return; }
     var needs = false;
     t.querySelectorAll('.ktx:not(.formula-error), .ktx-disp:not(.formula-error)').forEach(function (el) {
       var base = parseFloat(el.dataset.naturalFs);
@@ -785,45 +808,44 @@ function promoteNarrowMathTables() {
         needs = true;
       }
     });
-    if (needs) {
-      t.classList.add('lit-table-wide-page');
-      // 表格分段计划会将紧邻的连续标题、显式表注与表格作为一个语义单元。
-      // 一起切到命名页，避免标题或表注留在上一张纵页。
-      var intro = t.previousElementSibling;
-      if (intro && intro.classList.contains('lit-keep-next')) {
-        intro.classList.add('lit-table-wide-intro');
-        intro = intro.previousElementSibling;
-      }
-      while (intro && /^H[1-6]$/.test(intro.tagName)) {
-        intro.classList.add('lit-table-wide-intro');
-        intro = intro.previousElementSibling;
-      }
-      var ancestor = t.parentElement;
-      var content = t.closest ? t.closest('.content') : document.querySelector('.content');
-      while (ancestor && ancestor !== content) {
-        if (ancestor.tagName === 'BLOCKQUOTE') { ancestor.classList.add('lit-table-wide-quote'); }
-        ancestor = ancestor.parentElement;
-      }
-      isolateWideTableFromColumns(t);
+    if (!needs) { return; }
+    t.classList.add('lit-table-wide-page');
+    newlyPromoted++;
+    // 表格分段计划会将紧邻的连续标题、显式表注与表格作为一个语义单元。
+    // 一起切到命名页，避免标题或表注留在上一张纵页。
+    var intro = t.previousElementSibling;
+    if (intro && intro.classList.contains('lit-keep-next')) {
+      intro.classList.add('lit-table-wide-intro');
+      intro = intro.previousElementSibling;
     }
-    if (t.classList.contains('lit-table-wide-page')) { count++; }
+    while (intro && /^H[1-6]$/.test(intro.tagName)) {
+      intro.classList.add('lit-table-wide-intro');
+      intro = intro.previousElementSibling;
+    }
+    var ancestor = t.parentElement;
+    var content = t.closest ? t.closest('.content') : document.querySelector('.content');
+    while (ancestor && ancestor !== content) {
+      if (ancestor.tagName === 'BLOCKQUOTE') { ancestor.classList.add('lit-table-wide-quote'); }
+      ancestor = ancestor.parentElement;
+    }
+    isolateWideTableFromColumns(t);
   });
-  return count;
+  return newlyPromoted;
 }
 
-// prepareForPrint 统一打印准备入口：冻结后续异步回调，完成渲染与两阶段适配。
+// prepareForPrint 统一打印准备入口：冻结后续异步回调，完成渲染并迭代收敛横页宽表与公式适配。
 function prepareForPrint() {
   window.__printFrozen = true;
   renderAll();
-  fitWideFormulas();
-  fitWideOverflow();
-  fitPrintFormulas();
-  if (promoteNarrowMathTables() > 0) {
-    // 命名页改变打印分页上下文，强制同步一次布局后重新测量公式。
-    void document.documentElement.offsetHeight;
+  for (var pass = 0; pass < 8; pass++) {
     fitWideFormulas();
     fitWideOverflow();
     fitPrintFormulas();
+    if (promoteNarrowMathTables() === 0) {
+      break;
+    }
+    // 命名页及分栏隔离改变打印分页上下文，强制同步布局后重测直至不再有新表晋升。
+    void document.documentElement.offsetHeight;
   }
   return true;
 }
@@ -925,6 +947,7 @@ function collectRenderReport() {
   return {
     tableMath: tableMath,
     tableLandscape: document.querySelectorAll('.content table.lit-table-wide-page').length,
+    katexLoaded: (typeof katex !== "undefined" && typeof katex.render === "function"),
     rendered: st.rendered,
     errors: st.errors,
     copyErrors: st.copyErrors || 0,
@@ -948,6 +971,9 @@ function collectRenderReport() {
 }
 
 function renderAll() {
+  if (typeof katex === "undefined" || typeof katex.render !== "function") {
+    return;
+  }
   var strictSeen = Object.create(null);
   (window.__renderStats.strictWarnings || []).forEach(function (w) { strictSeen[w] = true; });
   document.querySelectorAll(".ktx, .ktx-disp").forEach(function (el) {

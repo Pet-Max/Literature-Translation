@@ -130,8 +130,7 @@ func (h *wv2Host) evalSTA(ctx context.Context, js string) (string, error) {
 	}
 }
 
-// ExecuteScript may report JS exceptions as JSON null. Require an explicit
-// envelope so a missing script or thrown exception cannot silently pass.
+// ExecuteScript 在 JS 抛异常时可能返回 JSON null；用显式信封包装以防脚本缺失或异常被静默放过。
 func (h *wv2Host) evalValue(ctx context.Context, expression string, out any) error {
 	raw, err := h.evalSTA(ctx, `(()=>{try{return {ok:true,value:(`+expression+`)}}catch(e){return {ok:false,error:String(e)}}})()`)
 	if err != nil {
@@ -410,6 +409,7 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 		}
 	}
 	var stats struct {
+		KatexLoaded             bool             `json:"katexLoaded"`
 		Rendered                *int             `json:"rendered"`
 		Errors                  *[]string        `json:"errors"`
 		CopyErrors              int              `json:"copyErrors"`
@@ -428,10 +428,13 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 		InlinePageOverflowCount int              `json:"inlinePageOverflowCount"`
 		InlinePageOverflow      []string         `json:"inlinePageOverflow"`
 	}
-	const reportJS = `(()=>{if(typeof collectRenderReport==='function'){return collectRenderReport();}if(!window.__renderStats)throw Error('缺少公式渲染统计');var ov=Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map((e,idx)=>'#'+(idx+1)+' cw='+Math.round(e.clientWidth)+'px over='+formulaOverflowPx(e).toFixed(1)+'px '+(e.getAttribute('data-tex')||'').slice(0,80));return {rendered:__renderStats.rendered,errors:__renderStats.errors,copyErrors:__renderStats.copyErrors||0,strictWarnings:__renderStats.strictWarnings||[],total:document.querySelectorAll('.ktx,.ktx-disp').length,missing:Array.from(document.images).filter(i=>!i.complete||i.naturalWidth===0).map(i=>i.getAttribute('src')).slice(0,10),fontErrors:document.fonts?Array.from(document.fonts).filter(f=>f.status==='error').map(f=>f.family).slice(0,10):[],htmlEqnCount:document.querySelectorAll('.doc-title .eqn-num,.content .eqn-num').length,mmlEqnCount:document.querySelectorAll('.doc-title .mml-eqn-num,.content .mml-eqn-num').length,overflowCount:ov.length,overflow:ov.slice(0,8),inlineOverflowCount:0,inlineOverflow:[],inlinePageOverflowCount:0,inlinePageOverflow:[]}})()`
+	const reportJS = `(()=>{if(typeof collectRenderReport==='function'){return collectRenderReport();}if(!window.__renderStats)throw Error('缺少公式渲染统计');var ov=Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map((e,idx)=>'#'+(idx+1)+' cw='+Math.round(e.clientWidth)+'px over='+formulaOverflowPx(e).toFixed(1)+'px '+(e.getAttribute('data-tex')||'').slice(0,80));return {katexLoaded:(typeof katex!=='undefined'&&typeof katex.render==='function'),rendered:__renderStats.rendered,errors:__renderStats.errors,copyErrors:__renderStats.copyErrors||0,strictWarnings:__renderStats.strictWarnings||[],total:document.querySelectorAll('.ktx,.ktx-disp').length,missing:Array.from(document.images).filter(i=>!i.complete||i.naturalWidth===0).map(i=>i.getAttribute('src')).slice(0,10),fontErrors:document.fonts?Array.from(document.fonts).filter(f=>f.status==='error').map(f=>f.family).slice(0,10):[],htmlEqnCount:document.querySelectorAll('.doc-title .eqn-num,.content .eqn-num').length,mmlEqnCount:document.querySelectorAll('.doc-title .mml-eqn-num,.content .mml-eqn-num').length,overflowCount:ov.length,overflow:ov.slice(0,8),inlineOverflowCount:0,inlineOverflow:[],inlinePageOverflowCount:0,inlinePageOverflow:[]}})()`
 	h.setStage("report")
 	err = h.evalValue(ctx, reportJS, &stats)
 	if err != nil {
+		return htmlPrintStats{}, err
+	}
+	if err := validateHTMLPrintAssets(stats.Total, stats.KatexLoaded, stats.Missing, stats.FontErrors); err != nil {
 		return htmlPrintStats{}, err
 	}
 	if stats.Rendered == nil || stats.Errors == nil {
@@ -440,12 +443,6 @@ func (h *wv2Host) renderHTML(ctx context.Context, url, out string, logf func(str
 	if *stats.Rendered+len(*stats.Errors)+stats.CopyErrors != stats.Total {
 		return htmlPrintStats{}, fmt.Errorf("公式渲染统计缺失或数量不符（rendered=%d, errors=%d, copyErrors=%d, total=%d）",
 			*stats.Rendered, len(*stats.Errors), stats.CopyErrors, stats.Total)
-	}
-	if len(stats.Missing) > 0 {
-		return htmlPrintStats{}, printBlocked("missing_asset", "图片缺失，拒绝交付残缺PDF", len(stats.Missing))
-	}
-	if len(stats.FontErrors) > 0 {
-		return htmlPrintStats{}, printBlocked("missing_asset", "本地字体加载失败", len(stats.FontErrors))
 	}
 	if len(stats.Overflow) > 0 || stats.OverflowCount > 0 ||
 		len(stats.InlinePageOverflow) > 0 || stats.InlinePageOverflowCount > 0 ||

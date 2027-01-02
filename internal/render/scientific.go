@@ -223,6 +223,19 @@ var literalUnits = map[string]string{
 	"GB": `\mathrm{GB}`, "MB": `\mathrm{MB}`, "KB": `\mathrm{KB}`, "TB": `\mathrm{TB}`, "FLOPs": `\mathrm{FLOPs}`,
 }
 
+// prefixableLiteralUnits 允许与 SI 前缀命令（如 \micro、\milli）组合的无前缀基础字面单位白名单；
+// 严格排除已带前缀单位（km、mm、kg、MHz 等）与不可加前缀单位（%、°C、Å、dB 等）。
+var prefixableLiteralUnits = map[string]string{
+	"m": `\mathrm{m}`, "A": `\mathrm{A}`, "s": `\mathrm{s}`, "g": `\mathrm{g}`,
+	"L": `\mathrm{L}`, "mol": `\mathrm{mol}`, "M": `\mathrm{M}`, "K": `\mathrm{K}`,
+	"Hz": `\mathrm{Hz}`, "N": `\mathrm{N}`, "Pa": `\mathrm{Pa}`, "bar": `\mathrm{bar}`,
+	"J": `\mathrm{J}`, "eV": `\mathrm{eV}`, "W": `\mathrm{W}`, "Wh": `\mathrm{Wh}`,
+	"V": `\mathrm{V}`, "VA": `\mathrm{VA}`, "F": `\mathrm{F}`, "H": `\mathrm{H}`,
+	"T": `\mathrm{T}`, "G": `\mathrm{G}`, "C": `\mathrm{C}`, "S": `\mathrm{S}`,
+	"rad": `\mathrm{rad}`, "sr": `\mathrm{sr}`, "Da": `\mathrm{Da}`, "Ω": `\Omega`,
+	"B": `\mathrm{B}`,
+}
+
 var literalUnitFactorRe = regexp.MustCompile(`^([A-Za-z°µμÅΩ%.]+)(?:\^(?:\{(-?[1-4])\}|(-?[1-4]))|(-[1-4]|[2-4]))?$`)
 
 // literalUnitExpression 按受控字面单位白名单解析复合单位，最多允许单个 '/' 划分分子与分母，绝不猜测未知单字母。
@@ -304,6 +317,43 @@ func unitExpression(s string) string {
 	per, negative, hasDenom := false, false, false
 	for len(s) > 0 {
 		if s[0] != '\\' {
+			// 支持常见「命令前缀 + 无前缀基础字面单位」混写，如 \SI{60}{\micro m}、\SI{10}{\milli s}
+			if prefix != "" {
+				j := 0
+				for j < len(s) && s[j] != ' ' && s[j] != '\t' && s[j] != '\r' && s[j] != '\n' && s[j] != '\\' && s[j] != '/' {
+					j++
+				}
+				litTok := s[:j]
+				if lit, ok := prefixableLiteralUnits[litTok]; ok {
+					if hasDenom && !per {
+						return ""
+					}
+					s = strings.TrimLeft(s[j:], " \r\n\t")
+					negative, per = per, false
+					hasDenom = hasDenom || negative
+					if prefix[0] != '\\' {
+						prefix = `\mathrm{` + prefix + "}"
+					}
+					u := prefix + lit
+					prefix = ""
+					power := "1"
+					for _, op := range []struct{ cmd, exp string }{{`\squared`, "2"}, {`\cubed`, "3"}} {
+						if strings.HasPrefix(s, op.cmd) && (len(s) == len(op.cmd) || !isASCIILetterByte(s[len(op.cmd)])) {
+							power = op.exp
+							s = strings.TrimLeft(s[len(op.cmd):], " \r\n\t")
+							break
+						}
+					}
+					if negative {
+						power = "-" + power
+					}
+					if power != "1" {
+						u = "{" + u + "}^{" + power + "}"
+					}
+					parts = append(parts, u)
+					continue
+				}
+			}
 			return ""
 		}
 		j := 1

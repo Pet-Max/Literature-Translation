@@ -113,12 +113,6 @@ func visibleTableSegments(cell string) []string {
 	return segs
 }
 
-// Preserve byte offsets so row markers never hide an empty cell or get
-// mistaken for the measurement inside that cell.
-func visibleTableText(cell string) string {
-	return strings.Join(visibleTableSegments(cell), " ")
-}
-
 // Used only at the LLM boundary. Keep the general Freeze API and the source
 // chunk (including its hash, row anchors and marker numbering) unchanged.
 func freezeForTranslation(text string) Frozen {

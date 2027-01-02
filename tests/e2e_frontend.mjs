@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { startOverlayServer, PREVIEW_PORT, readAppVersion } from "./overlay_server.mjs";
+import { checkInlineWrapBounds } from "./katex_print_layout.mjs";
 
 const APP_VERSION = readAppVersion();
 
@@ -43,6 +44,7 @@ async function until(fn, timeout = 5000, step = 100) {
 }
 
 // ------------------------------------------------ 主流程
+checkInlineWrapBounds(ok);
 const server = await startOverlayServer(PREVIEW_PORT);
 const browser = await pw.chromium.launch({
   executablePath: findBrowser() || undefined,
@@ -3371,6 +3373,62 @@ console.log("\n[32] 术语表空表示例行恢复保护与折叠规则重命名
   ok("折叠态重命名隐藏预设收到外部更新时自动展开并保活重命名输入框",
     renameCheck.expanded && renameCheck.hasInput, JSON.stringify(renameCheck));
   ok("第 32 组前端回归无运行时错误", errors.length === 0, errors.join(" | "));
+  await p.close();
+}
+
+// ============ [33] 双栏引文块拆分横页表格时仅中段横页引用块保留 lit-table-wide-quote ============
+console.log("\n[33] 双栏引文块拆分后竖页前后引用块不带 lit-table-wide-quote");
+{
+  const p = await browser.newPage({ viewport: { width: 850, height: 850 } });
+  const errors = []; p.on("pageerror", e => errors.push(String(e)));
+  const renderRoot = new URL("../internal/render/", import.meta.url);
+  const css = fs.readFileSync(new URL("render.go", renderRoot), "utf8").split("const css = \x60")[1].split("\x60")[0];
+  const line = Array(30).fill("x").join("+");
+  const html = String.raw`<!doctype html><meta charset=utf-8>
+    <link rel=stylesheet href="/assets/katex/katex.min.css"><style>${css}
+    .content{columns:2;column-gap:2.2em}</style>
+    <article class="content">
+      <blockquote id="split-quote">
+        <p id="q-before">Leading quote context before wide table.</p>
+        <p id="q-cap" class="lit-keep-next">Table 9. Narrow formula promoted inside blockquote</p>
+        <table class="tbl-math"><thead><tr><th>ID</th><th>Formula</th><th>Note</th></tr></thead>
+        <tbody><tr><td>R1</td><td><span class="ktx-disp" data-tex="\begin{align}z&amp;=${line}\tag{91}\end{align}"></span></td><td>OK</td></tr></tbody></table>
+        <p id="q-after">Trailing quote context after wide table.</p>
+      </blockquote>
+    </article>
+    <script src="/assets/katex/katex.min.js"></script><script src="/assets/katex/render.js"></script>`;
+  await p.route("**/*", route => {
+    const name = new URL(route.request().url()).pathname;
+    if (name === "/") return route.fulfill({ contentType: "text/html; charset=utf-8", body: html });
+    if (!/^\/assets\/katex\/(fonts\/)?[\w.-]+$/.test(name)) return route.abort();
+    return route.fulfill({ body: fs.readFileSync(new URL(name.slice(1), renderRoot)),
+      contentType: name.endsWith(".js") ? "application/javascript" : name.endsWith(".css") ? "text/css" : "font/woff2" });
+  });
+  await p.emulateMedia({ media: "print" });
+  await p.goto("http://localhost/");
+  await p.waitForFunction(() => window.__ktxDone && document.fonts.status === "loaded");
+  const split = await p.evaluate(() => {
+    prepareForPrint();
+    prepareForPrint();
+    const wideHost = document.querySelector(".lit-wide-host");
+    const wideQuote = wideHost ? wideHost.querySelector("blockquote") : null;
+    const beforeEl = document.getElementById("q-before");
+    const afterEl = document.getElementById("q-after");
+    const beforeQuote = beforeEl ? beforeEl.closest("blockquote") : null;
+    const afterQuote = afterEl ? afterEl.closest("blockquote") : null;
+    return {
+      wideCount: document.querySelectorAll("blockquote.lit-table-wide-quote").length,
+      wideInsideHost: !!(wideQuote && wideQuote.classList.contains("lit-table-wide-quote")),
+      beforeHasWide: !!(beforeQuote && beforeQuote.classList.contains("lit-table-wide-quote")),
+      afterHasWide: !!(afterQuote && afterQuote.classList.contains("lit-table-wide-quote")),
+      beforeSameAsAfter: beforeQuote === afterQuote,
+      tableLandscape: collectRenderReport().tableLandscape,
+    };
+  });
+  ok("双栏 blockquote 拆分后仅横页中段带 lit-table-wide-quote，竖页前后块均洁净",
+    split.wideCount === 1 && split.wideInsideHost && !split.beforeHasWide && !split.afterHasWide &&
+    !split.beforeSameAsAfter && split.tableLandscape === 1, JSON.stringify(split));
+  ok("第 33 组前端回归无运行时错误", errors.length === 0, errors.join(" | "));
   await p.close();
 }
 

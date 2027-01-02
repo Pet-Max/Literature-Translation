@@ -236,31 +236,35 @@ func composeAccents(md string, st *Stats) string {
 	}
 
 	// 2) 文档级确认为后置重音编码时，优先按“字母+音符”合成
-	if postMode {
-		locs := postAccentRe.FindAllStringIndex(md, -1)
-		if len(locs) > 0 {
-			var b strings.Builder
-			last, composed := 0, 0
-			for _, l := range locs {
-				s := md[l[0]:l[1]]
-				letter, lsz := decodeRuneAt(s, 0)
-				mark := s[lsz:]
-				r, ok := accentMap[mark+string(letter)]
-				if !ok {
-					continue
-				}
-				b.WriteString(md[last:l[0]])
-				b.WriteRune(r)
-				last = l[1]
-				composed++
-			}
-			if composed > 0 {
-				b.WriteString(md[last:])
-				md = b.String()
-				st.Accents += composed
-			}
+	applyPostAccents := func(s string) string {
+		locs := postAccentRe.FindAllStringIndex(s, -1)
+		if len(locs) == 0 {
+			return s
 		}
-		return md
+		var b strings.Builder
+		last, composed := 0, 0
+		for _, l := range locs {
+			seg := s[l[0]:l[1]]
+			letter, lsz := decodeRuneAt(seg, 0)
+			mark := seg[lsz:]
+			r, ok := accentMap[mark+string(letter)]
+			if !ok {
+				continue
+			}
+			b.WriteString(s[last:l[0]])
+			b.WriteRune(r)
+			last = l[1]
+			composed++
+		}
+		if composed == 0 {
+			return s
+		}
+		b.WriteString(s[last:])
+		st.Accents += composed
+		return b.String()
+	}
+	if postMode {
+		return applyPostAccents(md)
 	}
 
 	// 3) 默认前置重音模式（音符 + 字母）
@@ -290,7 +294,13 @@ func composeAccents(md string, st *Stats) string {
 	}
 	b.WriteString(md[last:])
 	st.Accents += composed
-	return b.String()
+	out := b.String()
+	// 混合重音文档收敛：若前置重音全部合成后，文档中剩余的分离重音符满足后置编码判据，
+	// 立即在同一趟完成剩余后置合成，保证单趟调用即满足严格幂等性（Calibrate(Calibrate(x)) == Calibrate(x)）。
+	if detectPostAccentDoc(out) {
+		out = applyPostAccents(out)
+	}
+	return out
 }
 
 // normalizeOrig 归一原文文本层（连字/软连字符/组合符/分离重音符），词表、上下文

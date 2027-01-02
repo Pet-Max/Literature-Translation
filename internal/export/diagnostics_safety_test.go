@@ -30,3 +30,17 @@ func TestReview02ConversionErrorHasNoSource(t *testing.T) {
 		t.Fatal(msg)
 	}
 }
+
+func TestValidateHTMLPrintAssetsKaTeXMissingGate(t *testing.T) {
+	if err := validateHTMLPrintAssets(0, false, nil, nil); err != nil {
+		t.Fatalf("total=0 without math should not fail when katexLoaded=false: %v", err)
+	}
+	err := validateHTMLPrintAssets(12, false, nil, nil)
+	var typed *printContentError
+	if !errors.As(err, &typed) || typed.diagnostic.Code != "missing_asset" || typed.diagnostic.Count != 12 {
+		t.Fatalf("expected missing_asset count=12 when katex failed to load, got: %v", err)
+	}
+	if err := validateHTMLPrintAssets(12, true, nil, nil); err != nil {
+		t.Fatalf("loaded assets should pass: %v", err)
+	}
+}

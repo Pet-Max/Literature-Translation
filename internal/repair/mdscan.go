@@ -1238,12 +1238,7 @@ func isCurrencyPairMD(s string, start, end int) bool {
 	return false
 }
 
-// Control-character repair removes NULs, so use visible, collision-checked keys here.
-func protectScientificSpans(md string) (string, func(string) string) {
-	out, _, restore := protectScientificSpansWithMap(md)
-	return out, restore
-}
-
+// 控制字符清理会移除 NUL，此处使用带碰撞检查的可见占位键。
 func protectScientificSpansWithMap(md string) (string, map[string]string, func(string) string) {
 	var out strings.Builder
 	kept := make(map[string]string)

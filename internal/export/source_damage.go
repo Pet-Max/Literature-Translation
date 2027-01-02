@@ -1,4 +1,4 @@
-// source_damage.go — 导出前检测上游 PDF 解析与公式清洗遗留的可见损伤（U+FFFD、PUA、C0 控制符与损坏公式），
+// source_damage.go — 导出前检测上游 PDF 解析与公式清洗遗留的可见损伤（U+FFFD、PUA、C0/DEL/C1 控制符与损坏公式），
 // 仅输出节/表/行等隐私安全位置线索与结构化诊断计数，绝不泄漏原文正文内容或本地路径。
 package export
 
@@ -161,12 +161,20 @@ func (tr mdLineTracker) coordAtOffset(off int) string {
 	}
 }
 
-// hasPotentialSourceDamage 零分配快路径：全篇不含 U+FFFD、非空白 C0 控制符或 PUA 私用区码位时直接跳过完整扫描。
+// isControlDamageRune 报告码点是否为异常控制符（非空白 C0、DEL 0x7F 或 C1 0x80–0x9F），
+// 与 repair.controlchars 的清理范围保持一致。
+func isControlDamageRune(r rune) bool {
+	return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') ||
+		r == 0x7F ||
+		(r >= 0x80 && r <= 0x9F)
+}
+
+// hasPotentialSourceDamage 零分配快路径：全篇不含 U+FFFD、异常控制符（非空白 C0/DEL/C1）或 PUA 私用区码位时直接跳过完整扫描。
 func hasPotentialSourceDamage(md string) bool {
 	for i := 0; i < len(md); {
 		b := md[i]
 		if b < 0x80 {
-			if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+			if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7F {
 				return true
 			}
 			i++
@@ -174,6 +182,7 @@ func hasPotentialSourceDamage(md string) bool {
 		}
 		r, sz := utf8.DecodeRuneInString(md[i:])
 		if r == '\uFFFD' ||
+			isControlDamageRune(r) ||
 			(r >= 0xE000 && r <= 0xF8FF) ||
 			(r >= 0xF0000 && r <= 0xFFFFD) ||
 			(r >= 0x100000 && r <= 0x10FFFD) {
@@ -184,7 +193,7 @@ func hasPotentialSourceDamage(md string) bool {
 	return false
 }
 
-// inspectUpstreamSourceDamage 扫描 Markdown 中的上游 PDF/OCR 损伤（U+FFFD、PUA、残余 C0 控制符），
+// inspectUpstreamSourceDamage 扫描 Markdown 中的上游 PDF/OCR 损伤（U+FFFD、PUA、残余 C0/DEL/C1 控制符），
 // 仅产出隐私安全的结构化坐标（节号/表号/行号与码位），绝不记录原文句子、路径或 URL；
 // 同时区分正文与数学区字形损伤，供自研引擎与字形覆盖核对联动去重与补缺。
 func inspectUpstreamSourceDamage(md string) sourceDamageSummary {
@@ -266,7 +275,7 @@ func inspectUpstreamSourceDamage(md string) sourceDamageSummary {
 				out.ProseGlyphCount++
 			}
 			addSample(off, r, true, fmt.Sprintf("PUA U+%04X", r))
-		case r < 0x20 && r != '\t' && r != '\n' && r != '\r':
+		case isControlDamageRune(r):
 			out.CtrlCount++
 			addSample(off, r, false, fmt.Sprintf("控制符 U+%04X", r))
 		}

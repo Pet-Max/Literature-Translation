@@ -471,7 +471,7 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 	var ktxStatsJSON string
 	var missingImages []string
 	const legacyPrepareJS = `typeof prepareForPrint==='function'?prepareForPrint():(window.__printFrozen=true,fitWideFormulas(),fitWideOverflow(),fitPrintFormulas(),true)`
-	const legacyReportJS = `(()=>{if(typeof collectRenderReport==='function'){return JSON.stringify(collectRenderReport());}if(!window.__renderStats||!Array.isArray(window.__renderStats.errors))return '';var ov=typeof formulaOverflowPx==='function'?Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map((e,i)=>'#'+(i+1)+' over='+formulaOverflowPx(e).toFixed(1)+'px '+(e.getAttribute('data-tex')||'').slice(0,80)):[];return JSON.stringify({rendered:window.__renderStats.rendered||0,errors:window.__renderStats.errors,copyErrors:window.__renderStats.copyErrors||0,total:document.querySelectorAll('.ktx,.ktx-disp').length,htmlEqnCount:document.querySelectorAll('.doc-title .eqn-num,.content .eqn-num').length,mmlEqnCount:document.querySelectorAll('.doc-title .mml-eqn-num,.content .mml-eqn-num').length,overflowCount:ov.length,overflow:ov.slice(0,8),inlineOverflowCount:0,inlineOverflow:[]})})()`
+	const legacyReportJS = `(()=>{if(typeof collectRenderReport==='function'){return JSON.stringify(collectRenderReport());}if(!window.__renderStats||!Array.isArray(window.__renderStats.errors))return '';var ov=typeof formulaOverflowPx==='function'?Array.from(document.querySelectorAll('.ktx-disp:not(.formula-error)')).filter(e=>formulaOverflowPx(e)>2).map((e,i)=>'#'+(i+1)+' over='+formulaOverflowPx(e).toFixed(1)+'px '+(e.getAttribute('data-tex')||'').slice(0,80)):[];return JSON.stringify({katexLoaded:(typeof katex!=='undefined'&&typeof katex.render==='function'),rendered:window.__renderStats.rendered||0,errors:window.__renderStats.errors,copyErrors:window.__renderStats.copyErrors||0,total:document.querySelectorAll('.ktx,.ktx-disp').length,htmlEqnCount:document.querySelectorAll('.doc-title .eqn-num,.content .eqn-num').length,mmlEqnCount:document.querySelectorAll('.doc-title .mml-eqn-num,.content .mml-eqn-num').length,overflowCount:ov.length,overflow:ov.slice(0,8),inlineOverflowCount:0,inlineOverflow:[]})})()`
 	err = chromedp.Run(runCtx,
 		// 本会话所有请求带上访问令牌（对应上方 HTTP 服务的校验）
 		network.Enable(),
@@ -500,6 +500,7 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 				return fmt.Errorf("缺少公式渲染结果")
 			}
 			var ktxStats struct {
+				KatexLoaded             bool             `json:"katexLoaded"`
 				Rendered                int              `json:"rendered"`
 				Errors                  []string         `json:"errors"`
 				CopyErrors              int              `json:"copyErrors"`
@@ -527,18 +528,15 @@ func printPDFLegacy(ctx context.Context, workDir, htmlContent, outPDF, userFonts
 				HTMLEqnCount:   ktxStats.HTMLEqnCount,
 				MMLEqnCount:    ktxStats.MMLEqnCount,
 			}
+			if err := validateHTMLPrintAssets(ktxStats.Total, ktxStats.KatexLoaded, ktxStats.Missing, ktxStats.FontErrors); err != nil {
+				return err
+			}
 			if ktxStats.Rendered+len(ktxStats.Errors)+ktxStats.CopyErrors != ktxStats.Total {
 				printStats.FormulaErrorsUnknown = true
 				if logf != nil {
 					logf(fmt.Sprintf("警告：legacy 路线公式渲染统计数量不符（rendered=%d, errors=%d, copyErrors=%d, total=%d）；不计为完整验收通过",
 						ktxStats.Rendered, len(ktxStats.Errors), ktxStats.CopyErrors, ktxStats.Total))
 				}
-			}
-			if len(ktxStats.Missing) > 0 {
-				return printBlocked("missing_asset", "图片缺失，拒绝交付残缺PDF", len(ktxStats.Missing))
-			}
-			if len(ktxStats.FontErrors) > 0 {
-				return printBlocked("missing_asset", "本地字体加载失败", len(ktxStats.FontErrors))
 			}
 			// 完印门禁与 WebView2 一致：行间/行内越界或单元格重叠禁止发布为成功成品。
 			if ktxStats.OverflowCount > 0 || len(ktxStats.Overflow) > 0 ||
@@ -648,6 +646,20 @@ func writeStagedPDF(path string, data io.Reader) (err error) {
 		return err
 	}
 	return f.Sync()
+}
+
+// validateHTMLPrintAssets 在 HTML 打印导出前核验公式引擎、图片资源与本地字体是否就绪，缺失时阻断交付。
+func validateHTMLPrintAssets(total int, katexLoaded bool, missing, fontErrors []string) error {
+	if total > 0 && !katexLoaded {
+		return printBlocked("missing_asset", "KaTeX 公式引擎脚本未就绪，拒绝交付残缺PDF", total)
+	}
+	if len(missing) > 0 {
+		return printBlocked("missing_asset", "图片缺失，拒绝交付残缺PDF", len(missing))
+	}
+	if len(fontErrors) > 0 {
+		return printBlocked("missing_asset", "本地字体加载失败", len(fontErrors))
+	}
+	return nil
 }
 
 // KaTeX diagnostics include surrounding TeX (and sometimes paths). Retain

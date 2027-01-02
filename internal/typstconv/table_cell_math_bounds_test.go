@@ -76,5 +76,5 @@ func TestBatchBP03TableCellLongMathBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Convert monster failed: %v", err)
 	}
-	assertTypstPanicAtHelper(t, typstBin, resMon.Typst, "LIT-TBL-NEED-LANDSCAPE", "#let fitcellmath(")
+	assertTypstPanicAtHelper(t, typstBin, resMon.Typst, "LIT-TBL-NEED-LANDSCAPE", "#let needlandscape(")
 }

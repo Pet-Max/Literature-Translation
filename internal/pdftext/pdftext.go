@@ -26,6 +26,7 @@ import (
 	"github.com/klippa-app/go-pdfium/enums"
 	"github.com/klippa-app/go-pdfium/references"
 	"github.com/klippa-app/go-pdfium/requests"
+	"github.com/klippa-app/go-pdfium/structs"
 	"github.com/klippa-app/go-pdfium/webassembly"
 )
 
@@ -137,6 +138,283 @@ func PageCount(pdfPath string) (int, error) {
 	return pages, err
 }
 
+// IsScannedPDF 通过检测前 8 页是否存在覆盖页内面积 ≥ 70% 的全页光栅图像（且缺乏显著可见原生文本层），
+// 判定 PDF 是否为扫描件（含内嵌 OCR 隐藏文本层的扫描件）。当抽样页中至少 50% 符合扫描页特征时返回 true。
+// 用途：扫描件的内嵌 OCR 文本层往往噪声较高，管线据此自动关闭词级拼写校准防反向污染。
+func IsScannedPDF(pdfPath string) (bool, error) {
+	scanned := false
+	err := withDocument(pdfPath, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error {
+		scanned = inspectScannedPages(instance, doc, pageCount)
+		return nil
+	})
+	return scanned, err
+}
+
+// ExtractTextForRepair 在单次打开文档内同时抽取全篇文本层与执行前 8 页扫描件判定，
+// 供校准流水线复用，避免同一份 PDF 两次建库读盘。
+func ExtractTextForRepair(pdfPath string) (string, bool, error) {
+	var pages []string
+	var scanned bool
+	err := withDocument(pdfPath, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error {
+		var extractErr error
+		pages, extractErr = extractAllPages(instance, doc, pageCount)
+		if extractErr != nil {
+			return extractErr
+		}
+		scanned = inspectScannedPages(instance, doc, pageCount)
+		return nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return normalizeText(pages), scanned, nil
+}
+
+// extractAllPages 逐页抽取文本层并按统一规则归一化，返回按页序的文本切片。
+func extractAllPages(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) ([]string, error) {
+	raw := make([]string, pageCount)
+	for i := 0; i < pageCount; i++ {
+		txt, err := extractPageText(instance, doc, i)
+		if err != nil {
+			return nil, err
+		}
+		raw[i] = normalizePageText(txt)
+	}
+	return raw, nil
+}
+
+const maxFormObjScanDepth = 4
+
+// inspectScannedPages 检查前 8 页（不足则全部）：某页存在覆盖面积 ≥ 70% 页面的光栅图像、
+// 且未被后续不透明全页光栅图遮挡的可见文本对象少于 15 个时计为扫描页；抽样页中至少半数符合即判为扫描件。
+// 页面边界通过 FPDF_GetPageBoundingBox 获取（位于未旋转页面用户坐标系，天然兼容 /Rotate 90°/270°
+// 与非零 MediaBox/CropBox 原点），按 PDF 绘制顺序（Z-order）跟踪底层 OCR 文本被不透明扫描图遮盖的情形，
+// Form XObject 最多递归 maxFormObjScanDepth 层。
+func inspectScannedPages(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) bool {
+	if pageCount <= 0 {
+		return false
+	}
+	checkPages := pageCount
+	if checkPages > 8 {
+		checkPages = 8
+	}
+	scannedPages := 0
+	validPages := 0
+	for i := 0; i < checkPages; i++ {
+		page, err := instance.FPDF_LoadPage(&requests.FPDF_LoadPage{Document: doc, Index: i})
+		if err != nil {
+			continue
+		}
+		byRef := requests.Page{ByReference: &page.Page}
+		var pageBox textBounds
+		if bb, err := instance.FPDF_GetPageBoundingBox(&requests.FPDF_GetPageBoundingBox{Page: byRef}); err == nil {
+			pageBox = textBounds{
+				left:   float64(bb.Rect.Left),
+				bottom: float64(bb.Rect.Bottom),
+				right:  float64(bb.Rect.Right),
+				top:    float64(bb.Rect.Top),
+			}
+		}
+		if !pageBox.valid() || pageBox.right <= pageBox.left || pageBox.top <= pageBox.bottom {
+			size, err := instance.FPDF_GetPageSizeByIndexF(&requests.FPDF_GetPageSizeByIndexF{Document: doc, Index: i})
+			if err != nil {
+				_, _ = instance.FPDF_ClosePage(&requests.FPDF_ClosePage{Page: page.Page})
+				continue
+			}
+			w, h := float64(size.Size.Width), float64(size.Size.Height)
+			if rot, err := instance.FPDFPage_GetRotation(&requests.FPDFPage_GetRotation{Page: byRef}); err == nil &&
+				(rot.PageRotation == enums.FPDF_PAGE_ROTATION_90_CW || rot.PageRotation == enums.FPDF_PAGE_ROTATION_270_CW) {
+				w, h = h, w
+			}
+			pageBox = textBounds{left: 0, bottom: 0, right: w, top: h}
+		}
+		pageArea := (pageBox.right - pageBox.left) * (pageBox.top - pageBox.bottom)
+		if pageArea <= 0 {
+			_, _ = instance.FPDF_ClosePage(&requests.FPDF_ClosePage{Page: page.Page})
+			continue
+		}
+		validPages++
+		objects, err := instance.FPDFPage_CountObjects(&requests.FPDFPage_CountObjects{Page: byRef})
+		var state scanPageState
+		identity := structs.FPDF_FS_MATRIX{A: 1, D: 1}
+		if err == nil {
+			for k := 0; k < objects.Count; k++ {
+				obj, err := instance.FPDFPage_GetObject(&requests.FPDFPage_GetObject{Page: byRef, Index: k})
+				if err != nil {
+					continue
+				}
+				inspectPageObjectForScan(instance, obj.PageObject, identity, pageBox, pageArea, 0, false, &state)
+			}
+		}
+		_, _ = instance.FPDF_ClosePage(&requests.FPDF_ClosePage{Page: page.Page})
+		if state.hasFullRaster && len(state.visibleTexts) < 15 {
+			scannedPages++
+		}
+	}
+	return validPages > 0 && scannedPages*2 >= validPages
+}
+
+type scanTextObj struct {
+	box       textBounds
+	hasBounds bool
+}
+
+type scanPageState struct {
+	hasFullRaster bool
+	visibleTexts  []scanTextObj
+}
+
+// mulMatrix 返回先应用 inner 再应用 outer 的复合矩阵（PDF 仿射矩阵乘法）。
+func mulMatrix(outer, inner structs.FPDF_FS_MATRIX) structs.FPDF_FS_MATRIX {
+	return structs.FPDF_FS_MATRIX{
+		A: outer.A*inner.A + outer.C*inner.B,
+		B: outer.B*inner.A + outer.D*inner.B,
+		C: outer.A*inner.C + outer.C*inner.D,
+		D: outer.B*inner.C + outer.D*inner.D,
+		E: outer.A*inner.E + outer.C*inner.F + outer.E,
+		F: outer.B*inner.E + outer.D*inner.F + outer.F,
+	}
+}
+
+// transformBounds 用矩阵 m 变换矩形 b 的四个角点，返回变换后的轴对齐外接矩形（左、右、下、上）。
+// 结果位于矩阵所映射到的坐标系；扫描件判定中即页面未旋转坐标系，原点在左下角。
+func transformBounds(m structs.FPDF_FS_MATRIX, b structs.FPDF_FS_RECTF) (x0, x1, y0, y1 float64) {
+	xs := [4]float64{
+		float64(m.A*b.Left + m.C*b.Bottom + m.E),
+		float64(m.A*b.Left + m.C*b.Top + m.E),
+		float64(m.A*b.Right + m.C*b.Bottom + m.E),
+		float64(m.A*b.Right + m.C*b.Top + m.E),
+	}
+	ys := [4]float64{
+		float64(m.B*b.Left + m.D*b.Bottom + m.F),
+		float64(m.B*b.Left + m.D*b.Top + m.F),
+		float64(m.B*b.Right + m.D*b.Bottom + m.F),
+		float64(m.B*b.Right + m.D*b.Top + m.F),
+	}
+	x0, x1 = xs[0], xs[0]
+	y0, y1 = ys[0], ys[0]
+	for i := 1; i < 4; i++ {
+		if xs[i] < x0 {
+			x0 = xs[i]
+		}
+		if xs[i] > x1 {
+			x1 = xs[i]
+		}
+		if ys[i] < y0 {
+			y0 = ys[i]
+		}
+		if ys[i] > y1 {
+			y1 = ys[i]
+		}
+	}
+	return x0, x1, y0, y1
+}
+
+// inspectPageObjectForScan 按绘制顺序（Z-order）递归检查页面对象与嵌套 Form XObject 内的
+// 光栅图像与可见文本对象；遇到不透明的全页光栅图时，剔除其之前绘制且中心落入该图区域的被遮挡文本。
+func inspectPageObjectForScan(
+	instance pdfium.Pdfium,
+	pageObj references.FPDF_PAGEOBJECT,
+	ctm structs.FPDF_FS_MATRIX,
+	pageBox textBounds,
+	pageArea float64,
+	depth int,
+	inTransparentForm bool,
+	state *scanPageState,
+) {
+	kind, err := instance.FPDFPageObj_GetType(&requests.FPDFPageObj_GetType{PageObject: pageObj})
+	if err != nil {
+		return
+	}
+	switch kind.Type {
+	case enums.FPDF_PAGEOBJ_IMAGE:
+		b, err := instance.FPDFPageObj_GetBounds(&requests.FPDFPageObj_GetBounds{PageObject: pageObj})
+		if err != nil {
+			return
+		}
+		x0, x1, y0, y1 := transformBounds(ctm, structs.FPDF_FS_RECTF{
+			Left: b.Left, Top: b.Top, Right: b.Right, Bottom: b.Bottom,
+		})
+		if x0 < pageBox.left {
+			x0 = pageBox.left
+		}
+		if y0 < pageBox.bottom {
+			y0 = pageBox.bottom
+		}
+		if x1 > pageBox.right {
+			x1 = pageBox.right
+		}
+		if y1 > pageBox.top {
+			y1 = pageBox.top
+		}
+		if x1 > x0 && y1 > y0 && (x1-x0)*(y1-y0) >= 0.70*pageArea {
+			state.hasFullRaster = true
+			if !inTransparentForm && len(state.visibleTexts) > 0 {
+				if tr, err := instance.FPDFPageObj_HasTransparency(&requests.FPDFPageObj_HasTransparency{PageObject: pageObj}); err == nil && !tr.HasTransparency {
+					kept := state.visibleTexts[:0]
+					for _, t := range state.visibleTexts {
+						if t.hasBounds {
+							cx := (t.box.left + t.box.right) / 2
+							cy := (t.box.bottom + t.box.top) / 2
+							if cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1 {
+								continue
+							}
+						}
+						kept = append(kept, t)
+					}
+					state.visibleTexts = kept
+				}
+			}
+		}
+	case enums.FPDF_PAGEOBJ_TEXT:
+		rm, err := instance.FPDFTextObj_GetTextRenderMode(&requests.FPDFTextObj_GetTextRenderMode{PageObject: pageObj})
+		if err == nil &&
+			rm.TextRenderMode != enums.FPDF_TEXTRENDERMODE_INVISIBLE &&
+			rm.TextRenderMode != enums.FPDF_TEXTRENDERMODE_CLIP &&
+			rm.TextRenderMode != enums.FPDF_TEXTRENDERMODE_UNKNOWN {
+			entry := scanTextObj{}
+			if b, err := instance.FPDFPageObj_GetBounds(&requests.FPDFPageObj_GetBounds{PageObject: pageObj}); err == nil {
+				tx0, tx1, ty0, ty1 := transformBounds(ctm, structs.FPDF_FS_RECTF{
+					Left: b.Left, Top: b.Top, Right: b.Right, Bottom: b.Bottom,
+				})
+				entry = scanTextObj{
+					box:       textBounds{left: tx0, bottom: ty0, right: tx1, top: ty1},
+					hasBounds: true,
+				}
+			}
+			state.visibleTexts = append(state.visibleTexts, entry)
+		}
+	case enums.FPDF_PAGEOBJ_FORM:
+		if depth >= maxFormObjScanDepth {
+			return
+		}
+		formTransparent := inTransparentForm
+		if !formTransparent {
+			if tr, err := instance.FPDFPageObj_HasTransparency(&requests.FPDFPageObj_HasTransparency{PageObject: pageObj}); err == nil && tr.HasTransparency {
+				formTransparent = true
+			}
+		}
+		nextCTM := ctm
+		if gm, err := instance.FPDFPageObj_GetMatrix(&requests.FPDFPageObj_GetMatrix{PageObject: pageObj}); err == nil {
+			nextCTM = mulMatrix(ctm, gm.Matrix)
+		}
+		subCount, err := instance.FPDFFormObj_CountObjects(&requests.FPDFFormObj_CountObjects{PageObject: pageObj})
+		if err != nil {
+			return
+		}
+		for i := 0; i < subCount.Count; i++ {
+			sub, err := instance.FPDFFormObj_GetObject(&requests.FPDFFormObj_GetObject{
+				PageObject: pageObj,
+				Index:      uint64(i),
+			})
+			if err != nil {
+				continue
+			}
+			inspectPageObjectForScan(instance, sub.PageObject, nextCTM, pageBox, pageArea, depth+1, formTransparent, state)
+		}
+	}
+}
+
 const (
 	// InspectPDF 的提前停止阈值：至少采满 3 个非空页且累计至少 4000 个非空白字符后
 	// 即可稳定判定语言，避免对长篇文献无谓继续抽样。
@@ -222,7 +500,8 @@ var ligatures = strings.NewReplacer(
 	"\ufb03", "ffi", "\ufb04", "ffl", "\ufb05", "st", "\ufb06", "st",
 )
 
-// ExtractText 抽取 PDF 文本层全文。
+// ExtractText 抽取 PDF 文本层全文，供测试与离线脚本读取成品的文字层；
+// 生产校准路径使用 ExtractTextForRepair，在同一次打开文档内一并完成扫描件判定。
 func ExtractText(pdfPath string) (string, error) {
 	pages, err := ExtractPages(pdfPath)
 	if err != nil {
@@ -235,16 +514,9 @@ func ExtractText(pdfPath string) (string, error) {
 func ExtractPages(pdfPath string) ([]string, error) {
 	var pages []string
 	err := withDocument(pdfPath, func(instance pdfium.Pdfium, doc references.FPDF_DOCUMENT, pageCount int) error {
-		raw := make([]string, pageCount)
-		for i := 0; i < pageCount; i++ {
-			txt, err := extractPageText(instance, doc, i)
-			if err != nil {
-				return err
-			}
-			raw[i] = normalizePageText(txt)
-		}
-		pages = raw
-		return nil
+		var err error
+		pages, err = extractAllPages(instance, doc, pageCount)
+		return err
 	})
 	return pages, err
 }

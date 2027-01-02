@@ -66,8 +66,9 @@ const GeneralRules = "你是通用学术文献翻译助手，面向理工、医�
 
 // stockRulesVersion 标记出厂规则自动升版与多学科追加的已完成代数，确保一次性迁移：
 //   - 1：历史物理/通用学术原稿一次性升版；
-//   - 2：升级未改写的「物理」与「通用学术」并无损追加 7 套具体学科预设（绝不复活已删旧预设）。
-const stockRulesVersion = 2
+//   - 2：升级未改写的「物理」与「通用学术」并无损追加 7 套具体学科预设（绝不复活已删旧预设）；
+//   - 3：升级全部 9 套未改写的出厂学科预设至现行共享条款（仅 v0/v1 补齐 7 套具体学科，v2→v3 绝不复活已删预设）。
+const stockRulesVersion = 3
 
 // 历史各发行版未编辑原稿的 SHA-256 摘要（CRLF 归一为 LF 后计算），
 // 用于一次性自动升级未自定义的旧预设正文，避免覆盖用户自编辑规则。
@@ -77,11 +78,22 @@ var (
 		"9b1f974c8d9f83f4190ac325bac091b7c4ba81ac802d6a844aa7ea97c4b8ab68": true, // v1.1.0–v1.2.4
 		"eda43fff16754df4233f391b45f0f5a7c3ba2626f21caa59149650f65935dff3": true, // v1.2.5–v1.4.1
 		"658f7d8406ff4ad5d43fe9168328ed610dfc52cee280d0cd82f4efc825cad6f4": true, // v1.4.2–v1.6.1
+		"abdbd40f44d24b54f2ce86392d30bcf4fde8c54ff61512715dce9a62b0924426": true, // v1.6.2
 	}
 	legacyGeneralRuleHashes = map[string]bool{
 		"6a93c334014c8fca0ba79a7ecb7fe9d169ee6f4a8840d4e555df4d148781da15": true, // v1.2.1–v1.2.4
 		"5320532a65d39c03f3d5847ad2cdf53578e389b13a291a856933c0a6fd69b7e1": true, // v1.2.5–v1.4.1
 		"e802112d8daa2b8db24341ec40c1cb06de22a6c2dad7a14a241e73adffc4c182": true, // v1.4.2–v1.6.1
+		"c47033cb8f89476584dd42340492e3f9356db7ccef5bc02134722f92c2dce1d7": true, // v1.6.2
+	}
+	legacyDisciplineRuleHashes = map[string]map[string]bool{
+		"计算机":  {"541b5686173d6313bd51d8f98c4e1f0c523afacfb1a2bae208030290c48704d9": true}, // v1.6.2
+		"生物医学": {"20abad3b72ce21a13cdb32305f7459952ee380623f0900fa382c0e7e138fdced": true}, // v1.6.2
+		"化学材料": {"112a2c73662a31aa31a05bd3eb55d53aeab91347752d8fba61d574cf0fd85229": true}, // v1.6.2
+		"数学统计": {"eaa727ffa226d50f00089db8420d6b17d1b2c25ac84ffc2b9f67770cd6109b57": true}, // v1.6.2
+		"工程技术": {"2eb849fa4c6c03e84aadf7608ab332f33781905e56e9196b82c7cd07e0da447e": true}, // v1.6.2
+		"经管社科": {"6df04446929bb466d21ebe0bc5ea7bcbe7b57a1c6f8e43e2cb9dc41b09622d75": true}, // v1.6.2
+		"人文语言": {"27fcf3853f80d3bccb2437dcca0728b92de6da4115289fabef3ec6823742cc07": true}, // v1.6.2
 	}
 )
 
@@ -100,6 +112,15 @@ func isLegacyPhysicsStock(text string) bool {
 // isLegacyGeneralStock 判断正文是否严格匹配历史发行版内置通用学术原稿。
 func isLegacyGeneralStock(text string) bool {
 	return legacyGeneralRuleHashes[ruleTextHash(text)]
+}
+
+// isLegacyDisciplineStock 判断正文是否严格匹配对应学科历史发行版内置原稿。
+func isLegacyDisciplineStock(name, text string) bool {
+	hashes := legacyDisciplineRuleHashes[name]
+	if len(hashes) == 0 {
+		return false
+	}
+	return hashes[ruleTextHash(text)]
 }
 
 // RulePreset 一套可切换的翻译规则预设（正文为发给模型的完整规则）。
@@ -171,13 +192,15 @@ func migrateLegacyDefaultPreset(r *Rules) {
 }
 
 // migrateStockRulePresets 执行一次性出厂规则迁移：
-// 当 StockVersion < stockRulesVersion 时，将出厂原名且内容严格匹配历史原稿的「物理」「默认」「通用学术」
-// 升级至现行文案，并无损追加尚无同名项的 7 套具体学科预设（绝不覆盖用户同名自定义、绝不改 Active/DraftText，
-// 也绝不复活老用户主动删除的旧预设）。迁移完成后置位 StockVersion，天然幂等。
+// 当 StockVersion < stockRulesVersion 时，将出厂原名且内容严格匹配历史原稿的内置学科预设
+// 升级至现行文案；仅当 StockVersion < 2 时无损追加尚无同名项的 7 套具体学科预设（绝不覆盖
+// 用户同名自定义、绝不改 Active/DraftText，也绝不复活老用户主动删除的预设）。迁移完成后
+// 置位 StockVersion，天然幂等。
 func migrateStockRulePresets(r *Rules) {
 	if r.StockVersion >= stockRulesVersion {
 		return
 	}
+	needAppendExtra := r.StockVersion < 2
 	existing := make(map[string]bool, len(r.Presets))
 	for i := range r.Presets {
 		existing[r.Presets[i].Name] = true
@@ -186,12 +209,18 @@ func migrateStockRulePresets(r *Rules) {
 			r.Presets[i].Text = DefaultRules
 		case r.Presets[i].Name == "通用学术" && isLegacyGeneralStock(r.Presets[i].Text):
 			r.Presets[i].Text = GeneralRules
+		case isLegacyDisciplineStock(r.Presets[i].Name, r.Presets[i].Text):
+			if stockText, ok := StockRuleText(r.Presets[i].Name); ok {
+				r.Presets[i].Text = stockText
+			}
 		}
 	}
-	for _, extra := range extraDisciplinePresets() {
-		if !existing[extra.Name] {
-			r.Presets = append(r.Presets, extra)
-			existing[extra.Name] = true
+	if needAppendExtra {
+		for _, extra := range extraDisciplinePresets() {
+			if !existing[extra.Name] {
+				r.Presets = append(r.Presets, extra)
+				existing[extra.Name] = true
+			}
 		}
 	}
 	r.StockVersion = stockRulesVersion

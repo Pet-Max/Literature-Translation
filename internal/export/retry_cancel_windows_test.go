@@ -148,7 +148,7 @@ func TestRetryCancelAndClassificationContracts(t *testing.T) {
 		repTbl.Engine = EngineTypst
 		runOwnedCommandFn = origRun
 		repTbl, tblErr := runTypstMarkdownWorker(context.Background(), workerRequest{
-			Kind: "markdown", Input: bigTableMD, WorkDir: dir, OutPDF: filepath.Join(dir, "tbl.pdf"),
+			Kind: "markdown", Input: bigTableMD, WorkDir: dir, Root: filepath.Join(dir, "root"), OutPDF: filepath.Join(dir, "tbl.pdf"),
 			Options: MarkdownOptions{Engine: EngineTypst},
 		}, &repTbl, func(string) {}, func(string) {})
 		if tblErr == nil {

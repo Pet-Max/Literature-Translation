@@ -66,9 +66,12 @@ func usage() {
 
 用法:
   literature-translation check                预检配置与环境
-  literature-translation run <paper.pdf>      全流程：解析 → 校准 → 翻译 → 导出
-  literature-translation translate <doc.md>   翻译已有 MD 并导出（跳过解析）
-  literature-translation print <doc.md>       仅排版导出 PDF（不翻译）
+  literature-translation run [-o outdir] [-mode pipeline|vlm] [-concurrency N] <paper.pdf>
+                                              全流程：解析 → 校准 → 翻译 → 导出
+  literature-translation translate [-o out.pdf] [-concurrency N] <doc.md>
+                                              翻译已有 MD 并导出（跳过解析）
+  literature-translation print [-engine webview2|typst|legacy] [-toc] [-twocolumn] [-typst-formula-fallback] [-o out.pdf] <doc.md>
+                                              仅排版导出 PDF（不翻译）
   literature-translation calibrate <doc.md> <paper.pdf>
                                               离线重跑拼写/符号校准（改写 MD，
                                               原文备份为 .bak；不烧 MinerU 配额）
@@ -164,15 +167,20 @@ func runCmd(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	out := fs.String("o", "", "成品输出目录（默认 PDF 同目录的 literature_<名称>/）")
 	mode := fs.String("mode", "", "覆盖解析模式：pipeline（文本层优先）或 vlm（视觉重识别）")
+	concurrency := fs.Int("concurrency", 0, "仅本次覆盖翻译并发段数（>0 生效，不改写配置文件）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("用法: literature-translation run [-o outdir] paper.pdf")
+		return fmt.Errorf("用法: literature-translation run [-o outdir] [-mode vlm|pipeline] [-concurrency N] paper.pdf")
 	}
 	cfg := cfgLoad()
 	if *mode != "" {
 		cfg.MinerU.ModelVersion = *mode
+		cfg.Normalize()
+	}
+	if *concurrency > 0 {
+		cfg.LLM.Concurrency = *concurrency
 		cfg.Normalize()
 	}
 	reportMissing(cfg)
@@ -219,16 +227,21 @@ func exitOnMissing(missing []string) {
 func translateCmd(args []string) error {
 	fs := flag.NewFlagSet("translate", flag.ContinueOnError)
 	out := fs.String("o", "", "输出 PDF 路径（默认 MD 同目录的 <名称>_zh.pdf）")
+	concurrency := fs.Int("concurrency", 0, "仅本次覆盖翻译并发段数（>0 生效，不改写配置文件）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return fmt.Errorf("用法: literature-translation translate [-o out.pdf] doc.md")
+		return fmt.Errorf("用法: literature-translation translate [-o out.pdf] [-concurrency N] doc.md")
 	}
 	if strings.ContainsAny(fs.Arg(0), "\n\r") {
 		return fmt.Errorf("路径参数包含换行（可能同时匹配到了原文与 *_zh.md）: %q", fs.Arg(0))
 	}
 	cfg := cfgLoad()
+	if *concurrency > 0 {
+		cfg.LLM.Concurrency = *concurrency
+		cfg.Normalize()
+	}
 	reportMissingLLM(cfg)
 	if strings.HasSuffix(strings.ToLower(fs.Arg(0)), "_zh.md") {
 		return fmt.Errorf("传入的是译文文件（*_zh.md）——请传入原文 MD，译文会自动生成")
@@ -255,7 +268,7 @@ func translateCmd(args []string) error {
 
 // ---------------------------------------------------------------- calibrate
 
-// calibrateCmd 对已解析英文 MD 离线重跑校准：修复拼写/真词/符号损伤。
+// calibrateCmd 对已解析英文 MD 离线重跑校准：修复拼写、真词、表格、算法伪代码及符号/数学区损伤。
 // 不需要 MinerU 与 LLM 配置，只依赖内置 Go 引擎抽文本层。
 func calibrateCmd(args []string) error {
 	fs := flag.NewFlagSet("calibrate", flag.ContinueOnError)
@@ -277,8 +290,8 @@ func calibrateCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("✓ 校准完成：修正 %d，合并 %d，拆分 %d，符号 %d，上下文 %d，表格 %d，重音符 %d，控制码 %d，行间公式 %d，上下标 %d，数学区 %d（原文备份 %s.bak）\n",
-		st.Fixed, st.Merged, st.Split, st.Syms, st.Ctx, st.Tables, st.Accents, st.Ctrl, st.Display, st.SupSub, st.MathFix, fs.Arg(0))
+	fmt.Printf("✓ 校准完成：修正 %d，合并 %d，拆分 %d，符号 %d，上下文 %d，表格 %d，算法 %d，重音符 %d，控制码 %d，行间公式 %d，上下标 %d，数学区 %d（原文备份 %s.bak）\n",
+		st.Fixed, st.Merged, st.Split, st.Syms, st.Ctx, st.Tables, st.AlgoBlocks, st.Accents, st.Ctrl, st.Display, st.SupSub, st.MathFix, fs.Arg(0))
 	for _, d := range st.Details {
 		fmt.Println("   ", d)
 	}

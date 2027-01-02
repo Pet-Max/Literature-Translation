@@ -1,29 +1,30 @@
-// Package repair 用原 PDF 文本层校准 MinerU 解析 MD 的三类损伤。
+// Package repair 用原 PDF 文本层校准解析 MD 的结构损伤、字符/词级损伤与数学区伪影：
 //
-//  1. 拼写损伤：MinerU 云端（vlm 与 pipeline 皆然）对页面重新做文字识别，
-//     衬线体 "ff" 常被误读为单个 f（different→diferent、diffusion→difusion），
-//     行尾连字符偶尔合并不当（timedomain、one-toone、configura tion）。
+//  1. 结构与标签还原（NormalizeStructure）：在冻结与分段前将 HTML 表格转为 Markdown 管道表格、
+//     <eq> 转为 $…$、还原表格残余反斜杠与换行，并清理 C0/DEL/C1 损坏控制符、行间公式残余与误包上下标。
+//  2. 拼写损伤：部分 OCR/解析流程对页面重新做文字识别，衬线体 "ff" 常被误读为单个 f
+//     （different→diferent、diffusion→difusion），行尾连字符偶尔合并不当
+//     （timedomain、one-toone、configura tion）。
 //     以原 PDF 文本层为词表：
 //     - 词在词表中 → 保留；
 //     - 词不在词表，但与相邻非词拼接后成词（configura+tion）→ 合并；
 //     - 词不在词表，但可拆成两个词表词（timedomain→time domain）→ 拆分；
 //     - 词不在词表，但词表中恰有一个编辑距离 ≤1 的候选（diferent→different）→ 替换；
 //     - 其余不动并记录（避免误伤）。
-//  2. 真词损伤：连字误读恰好产出合法英文词（offer→over、fields→yields、
+//  3. 真词损伤：连字误读恰好产出合法英文词（offer→over、fields→yields、
 //     off-diagonal→of-diagonal），词表法原理上拦不住。改用上下文锚定：
 //     MD 与原文的分词序列近似平行，分歧块为"MD 单词 ↔ 原文唯一词表候选"
 //     且编辑距离 ≤2 时替换（anchorRepair）。
-//  3. 符号损伤：MinerU 丢失或误写数学符号——|00⟩ 丢成 |00i、⟩⟨ 误写成
-//     \right.\left.、行内公式丢 →、LaTeX 引号被误认为公式。按白名单规则
-//     修复（normalizeSymbols）；凡涉及具体内容的替换，一律先在原文文本层
-//     找到锚点才落笔，找不到只记录不动。
+//  4. 符号、算法块与数学区归一：按白名单规则修复符号缺失、替换符（U+FFFD）与算法伪代码块
+//     （mineru-algorithm），并对裂开间距宏、公式引用撕裂、伪上标与无括号重音字体宏做词法级归一；
+//     凡涉及具体内容的替换，一律先在原文文本层找到锚点才落笔，找不到只记录不动。
 //
 // 原 PDF 文本层先经 normalizeOrig 归一（CM 字体连字 ﬀﬁﬂ 等还原为字母
 // 序列）再建词表，否则 "eﬀects" 会被切成 "e"+"ects" 毒化词表，拼写校准
 // 对 ff/fi 类损伤整体失效。
 //
-// 公式 $…$、代码块、行内代码、URL 与内联 HTML 标签在词级修复阶段受冻结保护，不做改写
-// （HTML 表格与残余 <eq> 会先无损转换为 Markdown 结构后再参与符号校准）。
+// 公式 $…$ / \(…\) / \[…\]、代码块、行内代码、URL 与内联 HTML 标签在词级修复阶段受冻结保护，
+// 不做改写（算法块与数学区归一在进入自由正文词级修复前完成）。
 //
 // 规则准入不变量（修改任何规则前必须同时满足，由 invariants_test.go 锁定）：
 //  1. 清洁恒等性：输入与原 PDF 文本层完全一致时不得误伤合法跨学科文本；
@@ -49,21 +50,23 @@ type TableRejection struct {
 
 // Stats 是一次校准的统计。
 type Stats struct {
-	Fixed          int              // 编辑距离替换
-	Merged         int              // 相邻合并
-	Split          int              // 一词拆二
-	Ctx            int              // 上下文锚定替换（真词损伤）
-	Syms           int              // 符号修复（ket/bra/公式内定界符/引号/箭头/<eq>）
-	Tables         int              // HTML 表格转 Markdown 表格
-	AlgoBlocks     int              // MinerU 算法/例句 div 块无损解包
-	Accents        int              // 分离重音符合成（H¨anggi→Hänggi）
-	Ctrl           int              // 控制码还原为希腊字母等（PDF 文本层锚定）
-	Display        int              // 伪行间公式 $…$ 升级为 $$…$$
-	SupSub         int              // 散文级 HTML 上下标解包（MinerU 误包整句为下标）
-	MathFix        int              // 数学区伪影归一（间距宏/排版引号/引用撕裂/伪上标/冗余残片）
-	Kept           []string         // 存疑未动的词（去重，供日志）
-	Details        []string         // 逐条修改记录（供 calibrate 命令人工抽查，封顶 maxDetails）
-	RejectedTables []TableRejection // 超出硬上限被迫截断的表格（禁止作为完整成品交付）
+	Fixed            int              // 编辑距离替换
+	Merged           int              // 相邻合并
+	Split            int              // 一词拆二
+	Ctx              int              // 上下文锚定替换（真词损伤）
+	Syms             int              // 符号修复（ket/bra/公式内定界符/引号/箭头/<eq>）
+	Tables           int              // HTML 表格转 Markdown 表格
+	AlgoBlocks       int              // 算法/例句 HTML div 块无损解包
+	Accents          int              // 分离重音符合成（H¨anggi→Hänggi）
+	Ctrl             int              // 控制码还原为希腊字母等（PDF 文本层锚定）
+	Display          int              // 伪行间公式 $…$ 升级为 $$…$$
+	SupSub           int              // 散文级 HTML 上下标解包（误包整句为下标）
+	MathFix          int              // 数学区伪影归一（间距宏/排版引号/引用撕裂/伪上标/冗余残片）
+	ReplacementChars int              // 残余 U+FFFD 替换符计数（非阻断诊断，提示源 PDF 字体编码或上游 OCR 缺失）
+	PUAChars         int              // 残余 Unicode 私用区（PUA）字符计数（非阻断诊断，提示源 PDF 私有字体映射缺失）
+	Kept             []string         // 存疑未动的词（去重，供日志）
+	Details          []string         // 逐条修改记录（供 calibrate 命令人工抽查，封顶 maxDetails）
+	RejectedTables   []TableRejection // 超出硬上限被迫截断的表格（禁止作为完整成品交付）
 }
 
 // BlockingError 若存在截断/拒绝的表格则返回阻断错误；否则返回 nil。
@@ -85,17 +88,33 @@ func (st *Stats) detail(msg string) {
 
 // wordRe 只匹配 ASCII 字母串；公式记号、URL、hex 哈希不受影响。
 var (
-	wordRe     = regexp.MustCompile(`[A-Za-z]{2,}`)
-	dispRe     = regexp.MustCompile(`(?s)\$\$.+?\$\$`)
-	inlineRe   = regexp.MustCompile(`\$[^$\n]+?\$`)
-	tagRe      = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
+	wordRe   = regexp.MustCompile(`[A-Za-z]{2,}`)
+	dispRe   = regexp.MustCompile(`(?s)\$\$.+?\$\$`)
+	inlineRe = regexp.MustCompile(`\$[^$\n]+?\$`)
+	// tagRe 仅匹配单行合法 HTML 标签或 Markdown 自动链接（含邮箱自动链接），防止跨行或单行散文比较表达式（如 "<junior high ... >"）被误冻结。
+	tagRe      = regexp.MustCompile(`<(?:(?:https?://|mailto:|www\.)[^<>\s]+|[A-Za-z0-9.!#$%&'*+/=?^_` + "`" + `{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)>|</[A-Za-z][A-Za-z0-9:-]*\s*>|<[A-Za-z][A-Za-z0-9:-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|[^\s"'=<>` + "`" + `\n]+))?)*\s*/?>`)
 	litTblRe   = regexp.MustCompile(`<!--\s*lit-table:[^\n]*?-->`)
 	tokenSplit = regexp.MustCompile(`[^A-Za-z]+`)
 )
 
-// urlRe 匹配 Markdown 链接/图片及裸 URL。链接域名中的短词（如
-// example.org.cn 的 "org"）绝不能进入词级修复。
-var urlRe = regexp.MustCompile(`!?\[[^\]]*\]\([^)]*\)|https?://[^\s)<>"']+`)
+// urlRe 匹配单行 Markdown 图片、不含行内公式且目标为真实链接（明确 URL/路径/锚点或常见文件后缀）的 Markdown 链接及裸 URL。
+// 限制单行并校核链接目标形态，防止跨行并入数学区（如 [n] ... (1)）或误冻结数学函数记号（如 $T[f](x)$）。
+var (
+	urlRe = regexp.MustCompile(`!\[[^\[\]\n]*\]\([^)\n]*\)|\[[^\[\]\n$]*\]\((?:(?:https?://|mailto:|#|/|\.\.?/)[^)\n]*|[^)\n\s]+\.(?i:pdf|md|html?|txt|png|jpe?g|svg|gif|webp|csv|xlsx|docx|zip)(?:[?#][^)\n]*)?)\)|https?://[^\s)<>"'{}]+|(?i:\bdoi:\s*10\.\d{4,9}/[^\s)<>"'{}]*[^\s)<>"'{}.,;:]|\barxiv:[A-Za-z0-9._/-]*[A-Za-z0-9])`)
+	// mdLinkTargetAfterMathRe 冻结含行内公式的 Markdown 链接目标（如 [$\alpha$](https://...)），
+	// 在数学区冻结后执行，不并入公式，并保护链接目标不被词级改写。
+	mdLinkTargetAfterMathRe = regexp.MustCompile(`\]\((?:(?:https?://|mailto:|#|/|\.\.?/)[^)\n]*|[^)\n\s]+\.(?i:pdf|md|html?|txt|png|jpe?g|svg|gif|webp|csv|xlsx|docx|zip)(?:[?#][^)\n]*)?)\)`)
+)
+
+// freezeLinksAndURLsBeforeMath 在数学区切分前冻结图片、普通链接与裸 URL，防止内部词元被误改。
+func freezeLinksAndURLsBeforeMath(text string, keep func(string) string) string {
+	return urlRe.ReplaceAllStringFunc(text, keep)
+}
+
+// freezeLinkTargetsAfterMath 在数学区冻结后再冻结含行内公式的链接目标，避免提前并入公式文本。
+func freezeLinkTargetsAfterMath(text string, keep func(string) string) string {
+	return mdLinkTargetAfterMathRe.ReplaceAllStringFunc(text, keep)
+}
 
 // Options 控制启用哪些校准层，两层独立开关：
 // 符号层修 |00⟩、公式定界符/箭头等记号损伤；词级层修拼写与真词损伤
@@ -177,6 +196,11 @@ func normalizeStructureWithStats(md string, st *Stats) string {
 	}
 	text := mapMarkdownSpansAt(md, spans, func(start int, raw string, k SpanKind) string {
 		if k != ScriptSpan && strings.Contains(raw, "<") {
+			// HTML 表格内单元格的未闭合货币 `$`（如 "$billion"）或跨格 `$$` / `\[` 不得跨越 </td><td>/</tr><tr>
+			// 冻结成单条跨格“行内/行间公式”，否则整段 HTML 结构会粘进单一 Markdown 单元格。
+			if (k == InlineMath || k == DisplayMath) && posInRanges(start, tableRanges) && htmlTableCellBreakRe.MatchString(raw) {
+				return raw
+			}
 			return keep(raw)
 		}
 		if (k == DisplayMath || k == CodeSpan) && strings.ContainsRune(raw, '\n') && posInRanges(start, algoRanges) {
@@ -222,6 +246,9 @@ func mapMarkdownSpansAt(md string, spans []mdSpanDetail, fn func(start int, raw 
 // htmlTableStructTagRe 匹配以表格结构标签开头的文本（已去掉行首引用标记、空白与前导 HTML 注释）。
 // 标签名不分大小写，与 tableOpenRe 的找表口径一致。
 var htmlTableStructTagRe = regexp.MustCompile(`(?i)^</?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)(?:[\s/>]|$)`)
+
+// htmlTableCellBreakRe 匹配散落在一串文本任意位置处的完整 HTML 表格结构标签，用于拦截伪跨格行内公式。
+var htmlTableCellBreakRe = regexp.MustCompile(`(?i)</?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)(?:\s[^<>]*)?/?>`)
 
 // htmlLeadingCommentRe 匹配行首的一条单行 HTML 注释（“<!-- 说明 --><tr …” 这种写法）。
 var htmlLeadingCommentRe = regexp.MustCompile(`^<!--.*?-->`)
@@ -485,38 +512,91 @@ func Calibrate(md, origText string, opt Options) (Result, error) {
 	//    固定顺序（先全局/局部真词锚定，再拼写合并/拆分/edit1），不可随意调换；
 	//    符号箭头补扫仅在文本确有改动且 Symbols 开启时执行，保证单次调用即收敛幂等。
 	if !opt.Spelling {
-		return Result{Text: restore(text), Stats: st}, nil
+		return finalizeSymbolRepair(text, orig, false, opt, &st, restore), nil
+	}
+	// 1.8) 词表锚定基线抖动 <sup>/<sub> 拆词还原（需整篇 ≥5 处独立词中碎裂锚定，防误伤正常角标）：
+	//      先冻结代码/URL/公式（不冻结 HTML 标签）再解包，确保解包后的词继续进入词级修复。
+	preJitter := text
+	// 首次基线抖动修复后，在同一校准调用内持续保留已建立的整篇证据。
+	jitterEvidence := false
+	if len(vocab) > 0 && (strings.Contains(text, "<sup>") || strings.Contains(text, "<sub>")) {
+		text = unwrapBaselineJitterInProse(text, orig, vocab, &st, &jitterEvidence)
 	}
 	origPairs := buildOrigPairs(orig)
-	frozen, protect := freeze(text, true)
-	// 将外层科学公式占位符映射（⟦:N⟧ → raw）透传一份到上下文检查表，
-	// 使 adjacentFormulaHasLetters 对 \(...\) / \[...\] 同样生效，同时不污染 unfreeze。
-	ctxProtect := protect
-	if len(sciProt) > 0 {
-		ctxProtect = make(map[string]string, len(protect)+len(sciProt))
-		for k, v := range protect {
-			ctxProtect[k] = v
+	var repaired string
+	for {
+		frozen, protect := freeze(text, true)
+		// 将外层科学公式占位符映射（⟦:N⟧ → raw）透传一份到上下文检查表，
+		// 使 adjacentFormulaHasLetters 对 \(...\) / \[...\] 同样生效，同时不污染 unfreeze。
+		ctxProtect := protect
+		if len(sciProt) > 0 {
+			ctxProtect = make(map[string]string, len(protect)+len(sciProt))
+			for k, v := range protect {
+				ctxProtect[k] = v
+			}
+			for k, v := range sciProt {
+				ctxProtect[k] = v
+			}
 		}
-		for k, v := range sciProt {
-			ctxProtect[k] = v
+		for pass := 0; pass < 3; pass++ {
+			before := frozen
+			var suspect map[int]bool
+			frozen, suspect = anchorRepair(frozen, orig, vocab, ctxProtect, &st)
+			frozen = localContextRepair(frozen, orig, vocab, ctxProtect, &st, suspect)
+			frozen = repairProse(frozen, vocab, origPairs, ctxProtect, &st)
+			if frozen == before {
+				break
+			}
 		}
-	}
-	for pass := 0; pass < 3; pass++ {
-		before := frozen
-		var suspect map[int]bool
-		frozen, suspect = anchorRepair(frozen, orig, vocab, ctxProtect, &st)
-		frozen = localContextRepair(frozen, orig, vocab, ctxProtect, &st, suspect)
-		frozen = repairProse(frozen, vocab, origPairs, &st)
-		if frozen == before {
+		repaired = unfreeze(frozen, protect)
+		// 拼写校准可能为拆词候选补全所需的局部原文词；仅当实际剥除了标签时才重入下一轮，
+		// 保证每轮都有明确的结构推进，且普通文档保持既定单轮路径。
+		next := repaired
+		if strings.Contains(repaired, "<sup>") || strings.Contains(repaired, "<sub>") {
+			next = unwrapBaselineJitterInProse(repaired, orig, vocab, &st, &jitterEvidence)
+		}
+		if next == repaired {
 			break
 		}
+		if strings.Count(next, "<sup>")+strings.Count(next, "<sub>") >= strings.Count(repaired, "<sup>")+strings.Count(repaired, "<sub>") {
+			break
+		}
+		text = next
 	}
 	st.Kept = dedupStrings(st.Kept)
-	repaired := unfreeze(frozen, protect)
-	if opt.Symbols && repaired != text {
-		repaired = fixArrowsInMarkdown(repaired, orig, &st)
+	return finalizeSymbolRepair(repaired, orig, repaired != preJitter, opt, &st, restore), nil
+}
+
+// finalizeSymbolRepair 在两条出口共用的收尾步骤：先按需补扫公式箭头，再锚定恢复 U+FFFD；
+// 若 U+FFFD 恢复实际改写了文本，则补收敛一次箭头、数学伪影与伪行间公式升级，保证 Calibrate 单趟幂等。
+func finalizeSymbolRepair(text, orig string, spellingChanged bool, opt Options, st *Stats, restore func(string) string) Result {
+	if opt.Symbols {
+		if spellingChanged {
+			text = fixArrowsInMarkdown(text, orig, st)
+		}
+		beforeRepl := text
+		text = fixReplacementChars(text, orig, st)
+		if text != beforeRepl {
+			text = fixArrowsInMarkdown(text, orig, st)
+			text = fixMathArtifacts(text, st)
+			text = promoteDisplayMath(text, st)
+		}
 	}
-	return Result{Text: restore(repaired), Stats: st}, nil
+	finalText := restore(text)
+	st.ReplacementChars = strings.Count(finalText, "\uFFFD")
+	st.PUAChars = countPUARunes(finalText)
+	return Result{Text: finalText, Stats: *st}
+}
+
+// countPUARunes 统计文本中残余的 Unicode 私用区（BMP / Plane 15 / Plane 16）字符数。
+func countPUARunes(s string) int {
+	n := 0
+	for _, r := range s {
+		if (r >= 0xE000 && r <= 0xF8FF) || (r >= 0xF0000 && r <= 0xFFFFD) || (r >= 0x100000 && r <= 0x10FFFD) {
+			n++
+		}
+	}
+	return n
 }
 
 // Markdown 仅拼写校准（合并/拆分/编辑距离三规则），供测试直接验证词级
@@ -524,7 +604,7 @@ func Calibrate(md, origText string, opt Options) (Result, error) {
 func Markdown(md string, vocab map[string]struct{}) (Result, error) {
 	var st Stats
 	frozen, protect := freeze(md, true)
-	frozen = repairProse(frozen, vocab, nil, &st)
+	frozen = repairProse(frozen, vocab, nil, protect, &st)
 	st.Kept = dedupStrings(st.Kept)
 	text := unfreeze(frozen, protect)
 	return Result{Text: text, Stats: st}, nil
@@ -580,17 +660,66 @@ func freeze(md string, freezeInline bool) (string, map[string]string) {
 		protect[key] = s
 		return key
 	}
+	urlKeys := map[string]bool{}
+	keepURL := func(s string) string {
+		k := keep(s)
+		if k != s {
+			urlKeys[k] = true
+		}
+		return k
+	}
+	keepMath := func(s string) string {
+		if !strings.ContainsRune(s, 0) {
+			return keep(s)
+		}
+		// 仅当内部占位符全部来自 URL/DOI/arXiv 冻结（如 $\href{https://...}{\alpha}$）时允许外层公式嵌套冻结；
+		// unfreeze 会按键号从大到小先恢复外层公式再恢复内层 URL。
+		if !containsOnlyKeys(s, urlKeys) {
+			return s
+		}
+		n++
+		key := fmt.Sprintf("\x00%d\x00", n)
+		protect[key] = s
+		return key
+	}
 	text := protectCode(md, keep)
-	text = urlRe.ReplaceAllStringFunc(text, keep)
+	text = freezeLinksAndURLsBeforeMath(text, keepURL)
 	text = mapMarkdownSpans(text, func(raw string, k SpanKind) string {
 		if k == DisplayMath || k == InlineMath && (freezeInline || !simpleDollarMath(raw, k)) {
-			return keep(raw)
+			return keepMath(raw)
 		}
 		return raw
 	})
+	text = freezeLinkTargetsAfterMath(text, keep)
 	text = tagRe.ReplaceAllStringFunc(text, keep)
 	text = litTblRe.ReplaceAllStringFunc(text, keep)
 	return text, protect
+}
+
+// containsOnlyKeys 报告 s 中的全部 NUL 字节是否都成对组成 allowed 中的占位符键。
+func containsOnlyKeys(s string, allowed map[string]bool) bool {
+	if len(allowed) == 0 {
+		return false
+	}
+	found := false
+	for i := 0; i < len(s); {
+		idx := strings.IndexByte(s[i:], 0)
+		if idx < 0 {
+			break
+		}
+		start := i + idx
+		endRel := strings.IndexByte(s[start+1:], 0)
+		if endRel < 0 {
+			return false
+		}
+		end := start + 1 + endRel + 1
+		if !allowed[s[start:end]] {
+			return false
+		}
+		found = true
+		i = end
+	}
+	return found
 }
 
 var simpleSlot = regexp.MustCompile(`\x00[A-Z]?[0-9]+\x00`)

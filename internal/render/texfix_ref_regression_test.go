@@ -85,16 +85,19 @@ func TestQendTextSuperscriptAndGuards(t *testing.T) {
 		`f (A ^ {k}, B ^ {i}) = \left\{ \begin{array}{l l} 2 & B ^ {i} \text {is symmetric and $A^{k}$ is positive} \\ 1 & \text {otherwise} \end{array} \right.\tag{A1}`,
 	)
 	mustEq(t, `\text{dose 10^{-3} mg m^{-2} and ^{14}C}`, `\text{dose $10^{-3}$ mg $m^{-2}$ and $^{14}$C}`)
-	// 反例禁区：含下划线 _ 的文本/变量、未带花括号的 ^、数学模式本身、\ce 化学式及损坏控制词绝不猜改
+	mustEq(t, `\text{A^k and B_{i}^{j}}`, `\text{A^k and $B_{i}^{j}$}`)
+	// 反例禁区：无花括号下划线标识符、未带花括号的 ^、数学模式本身、\ce 化学式及损坏控制词均不改写
 	for _, keep := range []string{
 		`\text{model_v1}`,
 		`\text{model_v1^{2}}`,
-		`\text{A^k and B_{i}^{j}}`,
+		`\text{A^k}`,
 		`\text{$A^{k}$ already wrapped}`,
 		`\text{\ce{SO4^{2-}}}`,
 		`x ^ {2} + A^{k}`,
 		`\hat{I}_{j} \equivq`,
 		`\kappa _ g _ {3}`,
+		`\text{\mathbf{x $y$}}`,
+		`\text{\stackrel{a $b$}{c}}`,
 	} {
 		mustSame(t, keep)
 	}
@@ -150,6 +153,9 @@ func TestHasResidualFormulaDamageGuards(t *testing.T) {
 		`\hat{I}_{j} \equivq`,
 		`\begin{array}{l} a = b`,
 		`a + ` + "\ufffd",
+		`\begingroup x + y`,
+		`x + y \endgroup`,
+		`x + \qend`,
 	}
 	for _, tex := range damaged {
 		if !HasResidualFormulaDamage(tex) {

@@ -743,11 +743,34 @@ done:
 	case op != nil:
 		code = renderOp(op, p.style, sup, sub)
 	case base.atom && !isString(code):
+		if needsSideScripts(base) {
+			code = "scripts(" + code + ")"
+		}
 		code += scriptSuffix(sup, sub)
 	default:
 		code = "attach(" + content(base) + ", " + scriptArgs(sup, sub) + ")"
 	}
 	return texVal{code: code, atom: true, group: base.group}
+}
+
+// needsSideScripts 报告一个非 op 原子在 Typst 里附着上下标时是否需要显式包一层 scripts(...)，
+// 防止 Typst 把关系符（=、→、\mid 等）或含 limits(...) 的堆叠基座（\overset/\underset/\stackrel）
+// 的外层上下标错误地排到正上方/正下方。
+func needsSideScripts(base texVal) bool {
+	if base.cls == "rel" {
+		return true
+	}
+	if strings.Contains(base.code, "limits(") || strings.Contains(base.code, `"relation"`) {
+		return true
+	}
+	switch base.sym {
+	case "=", "<", ">", "≤", "≥", "→", "←", "↔", "⇒", "⇐", "⇔", "↦",
+		"∼", "≈", "≡", "≠", "∝", "⊂", "⊃", "⊆", "⊇", "∈", "∉", "∋",
+		"⊢", "⊣", "⊨", "⊥", "⊤", "≝", "≜", "≔", "≕",
+		"⟶", "⟵", "⟷", "⟹", "⟸", "⟺", "⟼":
+		return true
+	}
+	return false
 }
 
 // scriptStart 报告 t 是不是上下标、撇号（含 \rq）的开头（前面没有对象时也允许出现）。
@@ -767,14 +790,14 @@ func scriptSuffix(sup, sub string) string {
 	return b.String()
 }
 
-// scriptArgs 是 attach 的上下标参数。
+// scriptArgs 是 attach 的上下标参数（使用 tr/br 固定在右上/右下，避免 Typst 对非原子基座堆叠到正上下）。
 func scriptArgs(sup, sub string) string {
 	var parts []string
 	if sup != "" {
-		parts = append(parts, "t: "+sup)
+		parts = append(parts, "tr: "+sup)
 	}
 	if sub != "" {
-		parts = append(parts, "b: "+sub)
+		parts = append(parts, "br: "+sub)
 	}
 	return strings.Join(parts, ", ")
 }
@@ -973,6 +996,9 @@ func (p *texParser) readArg(cmd token, mode texMode, what string) (texVal, bool)
 	if atEndToken(t) || isRowBreak(t) || (mode == modeText && isChar(t, "$")) {
 		p.red(t.pos, what+"后面缺少内容")
 	}
+	if mode == modeMath && (isChar(t, "_") || isChar(t, "^")) {
+		p.red(t.pos, what+"不能以脚标记号开头")
+	}
 	if t.kind == tokCtrl {
 		switch t.text {
 		case "begin", "left", "middle", "right":
@@ -1029,6 +1055,9 @@ func (p *texParser) readItem(cmd token, what string, primitive bool) texVal {
 	t := p.peek()
 	if t.kind == tokEOF || atEndToken(t) || isRowBreak(t) {
 		p.red(cmd.pos, what+"没有写完")
+	}
+	if p.mode == modeMath && (isChar(t, "_") || isChar(t, "^")) {
+		p.red(t.pos, what+"不能以脚标记号开头")
 	}
 	if isChar(t, "{") {
 		p.next()
@@ -1222,10 +1251,22 @@ func (p *texParser) mathChar(t token) texVal {
 func isDigit(s string) bool { return len(s) == 1 && s[0] >= '0' && s[0] <= '9' }
 
 // leaf 是一个按内嵌 KaTeX排法给出的符号：套上当前数学字体和它的间距类别。
+// 非关系类（cls != "rel"）的 ∣ (U+2223) / ∥ (U+2225) 统一映射为 | (U+007C) / ‖ (U+2016)，
+// 避免 Typst 把 |、\vert、\lvert、\rvert、\|、\Vert、\lVert、\rVert 当成关系符并把上下标堆到正上方/正下方；
+// 真正的关系符 \mid / \parallel（cls == "rel"）保留原字形与关系间距。
 func (p *texParser) leaf(text, variant, cls string) texVal {
+	origSym := text
+	if cls != "rel" {
+		switch text {
+		case "∣":
+			text = "|"
+		case "∥":
+			text = "‖"
+		}
+	}
 	class := leafClass(text, variant)
 	code := p.fontCode(class, symbolCode(text, variant))
-	return texVal{code: withClass(code, text, cls, class), sym: text, cls: cls, atom: true}
+	return texVal{code: withClass(code, text, cls, class), sym: origSym, cls: cls, atom: true}
 }
 
 // namedLeaf 同 leaf，并记下它在 TeX 源里的记号：\genfrac 的定界符参数只认单独一个记号。

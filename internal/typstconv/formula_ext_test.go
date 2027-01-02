@@ -1087,7 +1087,7 @@ func TestVerbNoLiteralQuotesAndBracketDelims(t *testing.T) {
 	if out2.Stats.FormulaErrors != 0 || out2.Stats.SpanCheckAccounted != out2.Stats.SpanCheckTotal {
 		t.Fatalf("unexpected md2 stats: %+v\ntypst:\n%s", out2.Stats, out2.Typst)
 	}
-	if !strings.Contains(out2.Typst, "#super[a#super[$z$]b]") {
+	if !strings.Contains(out2.Typst, "#super[a#super[$z$];b];") {
 		t.Fatalf("nested sup broken in Typst output:\n%s", out2.Typst)
 	}
 

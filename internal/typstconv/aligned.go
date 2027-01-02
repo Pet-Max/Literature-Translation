@@ -17,13 +17,12 @@ const sharedAlignment = `
   let sz = measure(bcell)
   (body: bcell, w: sz.width, h: sz.height)
 }
-#let alignrows(rows, pairgap) = context {
+#let alignrows(rows, pairgap, raw: none) = context {
   let cols = range(calc.max(..rows.map(r => r.cells.len())))
   let grid = rows.map(r => cols.map(j => celldims(r.cells.at(j, default: []))))
   let widths = cols.map(j => calc.max(..grid.map(rc => rc.at(j).w)))
   let tagw = calc.max(..rows.map(r => measure(r.tag).width))
-  for (i, row) in rows.enumerate() {
-    row.before
+  let built = rows.enumerate().map(((i, row)) => {
     let rcells = grid.at(i)
     let body = box(cols.map(j => {
       let even = calc.rem(j, 2) == 0
@@ -38,8 +37,16 @@ const sharedAlignment = `
       gap + inner
     }).join())
     let tag = if tagw > 0pt { box(width: tagw, align(right, row.tag)) } else { none }
-    fitdisp(body, tag: tag)
-    row.after
+    (before: row.before, body: body, tag: tag, after: row.after)
+  })
+  if raw != none {
+    fitdisprows(built, raw)
+  } else {
+    for item in built {
+      item.before
+      fitdisp(item.body, tag: item.tag)
+      item.after
+    }
   }
 }
 `
@@ -57,7 +64,7 @@ func (c *docCtx) rowTag(row FormulaRow) string {
 	return "none"
 }
 
-func (c *docCtx) emitAligned(b *strings.Builder, indent string, res FormulaResult, e texEnvSpec) bool {
+func (c *docCtx) emitAligned(b *strings.Builder, indent string, res FormulaResult, e texEnvSpec, raw string) bool {
 	if e.kind != envAlign || len(res.Rows) < 2 {
 		return false
 	}
@@ -97,12 +104,15 @@ func (c *docCtx) emitAligned(b *strings.Builder, indent string, res FormulaResul
 		if i+1 < len(res.Rows) && row.Gap != 0 {
 			b.WriteString("#v(" + emLength(row.Gap) + ")")
 		}
+		if i+1 == len(res.Rows) && len(res.Rows) < len(res.Hlines) {
+			emitEnvHlines(b, "", res.Hlines[len(res.Rows)])
+		}
 		b.WriteString("]),\n")
 	}
-	b.WriteString(indent + "), " + emLength(envGapBefore(e, 2)) + ")\n")
-	if len(res.Rows) < len(res.Hlines) {
-		emitEnvHlines(b, indent, res.Hlines[len(res.Rows)])
+	rawArg := ""
+	if c.opt.FormulaFallback && raw != "" {
+		rawArg = ", raw: " + typstStringPreserveLF(raw)
 	}
-	b.WriteString("\n")
+	b.WriteString(indent + "), " + emLength(envGapBefore(e, 2)) + rawArg + ")\n\n")
 	return true
 }
