@@ -42,7 +42,7 @@
 
 ### 下载安装
 
-前往 [GitHub Releases](https://github.com/Pet-Max/Literature-Translation/releases) ，可按需下载：
+前往 [GitHub Releases](https://github.com/Pet-Max/Literature-Translation/releases)，可按需下载：
 
 - **安装版** `Literature-Translation-Setup-*-windows-amd64.exe`：带安装向导与卸载程序
 - **便携版** `Literature-Translation-*-windows-amd64-portable.zip`：解压即用
@@ -59,7 +59,7 @@
 
 ### 开始使用
 
-- 点击上传区域或拖入 **PDF 与 MD** ，支持多选
+- 点击上传区域或拖入 **PDF 与 MD**，支持多选
 
 - 按需切换入队模式：自动 / 翻译 / 导出
 
@@ -69,7 +69,7 @@
 
 ### 翻译规则预设
 
-**设置 → 翻译规则**内置 9 套学科翻译规则预设，默认启用**物理**并折叠展示前 2 套。点**展开全部预设**可查看全部，按需切换或新建自定义预设
+**设置 → 翻译规则**按学科内置多套预设规则，默认启用**物理**并默认折叠收起。点**展开全部预设**可查看全部，按需切换、修改或新建自定义预设
 
 | 预设名 | 适用学科 |
 |---|---|
@@ -105,10 +105,10 @@
 - **双击 exe 没反应？** 通常是缺少 WebView2 运行时，界面和默认导出都依赖它。可先运行[依赖检测脚本](https://github.com/Pet-Max/Literature-Translation/blob/main/scripts/depscheck.bat)确认，再按网络情况安装[在线引导安装器](https://go.microsoft.com/fwlink/p/?LinkId=2124703)或[离线 X64 包](https://go.microsoft.com/fwlink/p/?linkid=2124701)，装完无需重启。若安装时提示主文件缺失，重新运行安装器覆盖修复即可
 - **翻译报错，或 MinerU 报 A0202 / A0211？** 翻译报错先核对模型 API 地址、API Key 和模型名。MinerU 报 A0202 / A0211 表示 Token 无效或过期，到 [mineru.net「API 管理」](https://mineru.net/apiManage/token)重新生成并替换即可
 - **翻译卡住或个别段失败？** 打开「日志」视图看具体报错。个别段失败会保留英文原文，未改翻译配置时重跑可直接断点续译失败段。如果全部正文段都失败，任务会直接报错中止
-- **Typst 导出失败怎么办？** 先检查程序同级的 `typst/` 目录是否完整。遇到公式不支持、缺主字体或版面超限等 Typst 报错时，若任务卡出现「用 WebView2 重新导出」按钮，点它即可复用已有内容重排，不会重新解析或翻译
+- **Typst 导出失败怎么办？** 先检查程序同级的 `typst/` 目录是否完整。遇到公式不支持、缺字或版面超限等报错时，只要任务卡出现「用 WebView2 重新导出」按钮，点击即可复用已有内容直接重排，无需重新解析或翻译
 - **Typst 遇到异常公式，为什么有时红字继续、有时直接中止？** 分两种情况：
-  - **KaTeX 本身不认识的写法** 如 TikZ、PGFPlots 或 `\draw`、`\abs`：三种导出方式处理一致，直接红字保留原文并继续导出，任务卡会显示数量
-  - **Typst 无法转换的公式，如 `\def`、`\newcommand` 等宏定义或表内排不下的超宽公式**：默认会中止导出。若想继续生成 PDF，可在「设置 → 排版选项」选 Typst 并开启「异常公式标红继续导出」，这类公式会以红色原文保留并继续导出，红字部分需自行核对，缺图、缺字体、文件读取和普通排版越界仍会中止。命令行 `print` 可用 `-typst-formula-fallback` 或 `-typst-formula-fallback=false` 临时开关
+  - **KaTeX 本身不认识的写法** 例如 TikZ、PGFPlots 或 `\draw`、`\abs`：各类导出方式处理一致，红字保留原文并继续导出，任务卡会提示异常数量
+  - **Typst 转换受限或版面放不下的公式** 例如部分自定义宏定义，或超宽行间、表内与多行环境公式：默认中止导出。若想继续生成 PDF，可在「设置 → 排版选项」选 Typst 并开启「异常公式标红继续导出」。开启后这类公式会以红色原文保留并继续导出，红字部分需自行核对。如果同时存在缺图、缺必要字体、文件读取异常，或者普通版面越界与文字裁切，导出仍会中止。命令行 `print` 可用 `-typst-formula-fallback` 临时开关
 - **提示找不到 Edge 或 Chrome？** 只有手动切到「Edge / Chrome 兼容」时才需要，不影响默认的 WebView2 和内置 Typst。要用兼容模式可[安装 Edge](https://www.microsoft.com/edge/download)
 
 ## 隐私与安全
@@ -119,7 +119,7 @@
 
 ## 开发与构建
 
-需 Windows 10 或 11 64 位与 Go 1.26.4+，编译与运行无需 Python
+需 Windows 10 或 11 64 位，并安装符合 [go.mod](go.mod) 版本要求的 Go。编译与运行无需 Python
 
 | 用途 | 命令 |
 |------|------|
@@ -137,13 +137,14 @@
 
 ```bash
 literature-translation check                       # 预检配置与所选导出引擎
-literature-translation run paper.pdf               # 全流程解析、校准、翻译并导出
-literature-translation translate doc.md            # 跳过解析直接翻译 MD 并导出
-literature-translation print doc.md                # 仅排版导出，支持 -engine webview2|typst|legacy
-literature-translation print -engine typst -typst-formula-fallback doc.md  # 仅本次开启异常公式标红继续导出（=false 临时关闭）
-literature-translation calibrate doc.md paper.pdf  # 离线重跑校准并留存 .bak 备份
+literature-translation run paper.pdf               # 解析 PDF 并翻译导出，支持 -mode、-concurrency 与 -o
+literature-translation translate doc.md            # 跳过解析直接翻译 MD 并导出，支持 -concurrency 与 -o
+literature-translation print doc.md                # 仅排版导出，支持 -engine、-toc、-twocolumn、-typst-formula-fallback 与 -o
+literature-translation calibrate doc.md paper.pdf  # 离线重跑校准并留存 .bak 备份，扫描件会自动跳过词级改写
 literature-translation font add|list|use|remove    # 管理自定义字体，use 支持 -engine
 ```
+
+不带参数直接运行可查看子命令概览。各子命令后加 `-h` 可查看当前版本支持的全部参数与说明
 
 ### 代码结构与贡献
 
